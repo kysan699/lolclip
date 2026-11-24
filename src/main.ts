@@ -91,17 +91,52 @@ function renderGames() {
       <div class="stat"><b>${(total / 3600).toFixed(1)} h</b><span>De vidéo</span></div>
     </div>
     <div class="rows">${games.map(g => `
-      <button class="row ${rc(g)}" data-id="${esc(g.id)}">
+      <div class="row ${rc(g)}" role="button" tabindex="0" data-id="${esc(g.id)}">
         <span class="bar"></span>${avatar(g)}
         <span class="name"><b>${esc(g.champion)}</b><small>${when(g.started_at)}</small></span>
         <span class="res ${rc(g)}">${rt(g)}</span>
         <span class="n right">${fmt(g.duration)}</span>
         <span class="kda right">${g.kills} / ${g.deaths} / ${g.assists}<small>${g.events.filter(e => e.kind === "kill").length} kills</small></span>
-      </button>`).join("")}</div>`;
+        <button class="del" title="Supprimer la partie" aria-label="Supprimer la partie">${TRASH}</button>
+      </div>`).join("")}</div>`;
   fixImgs(pg);
-  pg.querySelectorAll<HTMLElement>(".row").forEach(r => (r.onclick = () => {
-    const g = games.find(x => x.id === r.dataset.id); if (g) openGame(g);
-  }));
+  pg.querySelectorAll<HTMLElement>(".row").forEach(r => {
+    const g = games.find(x => x.id === r.dataset.id)!;
+    r.onclick = () => openGame(g);
+    r.onkeydown = e => { if (e.key === "Enter" && e.target === r) openGame(g); };
+    r.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDelete(g); };
+  });
+}
+
+const TRASH = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
+
+/* ---- Suppression d'une partie (confirmation, puis video + JSON effaces) ---- */
+function askDelete(g: Game) {
+  const m = document.createElement("div");
+  m.className = "modal";
+  m.innerHTML = `<div class="box dlg" role="dialog" aria-modal="true">
+    <h2>Supprimer cette partie ?</h2>
+    <p><b>${esc(g.champion)}</b> · ${when(g.started_at)} · ${g.kills} / ${g.deaths} / ${g.assists}</p>
+    <p class="sub">La vidéo et ses moments forts seront effacés définitivement du disque. Les clips déjà créés sont conservés.</p>
+    <div class="dact"><button class="btn" id="dn">Annuler</button><button class="btn danger" id="dy">Supprimer</button></div></div>`;
+  const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+  const close = () => { m.remove(); document.removeEventListener("keydown", onKey); };
+  document.addEventListener("keydown", onKey);
+  m.onclick = e => { if (e.target === m) close(); };
+  document.body.appendChild(m);
+  const yes = m.querySelector<HTMLButtonElement>("#dy")!;
+  m.querySelector<HTMLElement>("#dn")!.onclick = close;
+  m.querySelector<HTMLElement>("#dn")!.focus();
+  yes.onclick = async () => {
+    yes.disabled = true;
+    try {
+      await invoke("delete_game", { id: g.id });
+      games = games.filter(x => x.id !== g.id);   // mise a jour immediate, sans rechargement
+      close();
+      renderGames();
+      toast("Partie supprimée");
+    } catch (e) { close(); toast("Suppression impossible : " + String(e)); }
+  };
 }
 
 /* ---- Detail d'une partie : lecteur ---- */
