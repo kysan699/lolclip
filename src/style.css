@@ -40,7 +40,7 @@ h1 { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
 .stat.win b { color: var(--win); }
 
 .rows { display: flex; flex-direction: column; gap: 8px; }
-.row { display: grid; grid-template-columns: 4px 48px 1.3fr 1fr 90px 120px; gap: 14px; align-items: center; width: 100%;
+.row { display: grid; grid-template-columns: 4px 48px 1.3fr 1fr 90px 120px 34px; cursor: pointer; gap: 14px; align-items: center; width: 100%;
   background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 10px 16px 10px 0; text-align: left; overflow: hidden; }
 .row:hover { background: var(--hover); border-color: #2a3b61; }
 .bar { align-self: stretch; background: var(--mu); }
@@ -141,3 +141,15 @@ h1 { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
 .seg { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 3px; flex: none; }
 .seg button { background: none; border: 0; border-radius: 7px; padding: 6px 12px; color: var(--mu); font-size: 13px; }
 .seg button.on { background: var(--ac); color: #fff; font-weight: 600; }
+
+/* Suppression */
+.del { background: none; border: 0; border-radius: 8px; width: 32px; height: 32px; display: grid; place-items: center; color: var(--mu); opacity: 0; }
+.row:hover .del, .row:focus-within .del, .del:focus-visible { opacity: 1; }
+.del:hover { color: var(--lose); background: rgba(251,113,133,.12); }
+.dlg { width: min(430px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 22px 22px 18px; }
+.dlg h2 { font-size: 18px; margin-bottom: 10px; }
+.dlg p { margin-bottom: 8px; }
+.dlg .sub { margin: 10px 0 18px; font-size: 13px; }
+.dact { display: flex; justify-content: flex-end; gap: 10px; }
+.btn.danger { background: var(--lose); border-color: var(--lose); color: #1a0a0d; font-weight: 600; }
+.btn.danger:hover { filter: brightness(1.08); }
