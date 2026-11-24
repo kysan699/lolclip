@@ -65,8 +65,6 @@ h1 { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
 .head { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
 .head h1 { margin: 0; }
 .detail { display: grid; grid-template-columns: 1fr 290px; gap: 18px; align-items: start; }
-.player { background: #000; border-radius: 14px; overflow: hidden; aspect-ratio: 16/9; display: grid; }
-video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 .ctrl { display: flex; align-items: center; gap: 10px; margin: 12px 0; flex-wrap: wrap; }
 #time { color: var(--mu); font-variant-numeric: tabular-nums; }
 .sp { flex: 1; }
@@ -123,3 +121,23 @@ video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 #toast.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
 @media (max-width: 1000px) { .detail { grid-template-columns: 1fr; } .stats { grid-template-columns: repeat(2, 1fr); } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* Lecteur */
+.pc { background: #000; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; }
+.pc video { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #000; display: block; cursor: pointer; }
+.ctl { background: var(--panel); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; transition: opacity .2s; }
+.crow { display: flex; align-items: center; gap: 6px; }
+.ib { background: none; border: 0; border-radius: 8px; width: 34px; height: 30px; display: grid; place-items: center; color: var(--tx); }
+.ib:hover { background: var(--hover); }
+#vol { width: 84px; accent-color: var(--ac); }
+#spd { background: var(--hover); color: var(--tx); border: 1px solid var(--line); border-radius: 8px; padding: 4px 6px; font: inherit; }
+.pc:fullscreen { border-radius: 0; border: 0; justify-content: flex-end; position: relative; }
+.pc:fullscreen video { position: absolute; inset: 0; width: 100%; height: 100%; aspect-ratio: auto; }
+.pc:fullscreen .ctl { position: relative; background: linear-gradient(transparent, rgba(0,0,0,.85)); padding: 30px 20px 14px; }
+.pc:fullscreen.idle .ctl { opacity: 0; }
+.pc:fullscreen.idle { cursor: none; }
+.ctrl { display: flex; gap: 8px; margin: 12px 0 0; flex-wrap: wrap; }
+#tl { height: 26px; }
+.seg { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 3px; flex: none; }
+.seg button { background: none; border: 0; border-radius: 7px; padding: 6px 12px; color: var(--mu); font-size: 13px; }
+.seg button.on { background: var(--ac); color: #fff; font-weight: 600; }

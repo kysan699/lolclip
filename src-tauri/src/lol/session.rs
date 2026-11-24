@@ -1,6 +1,6 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicBool, Ordering}, Arc},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use anyhow::{bail, Result};
@@ -8,14 +8,14 @@ use tauri::{AppHandle, Emitter};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
 use super::{client::{LiveClient, Snapshot}, events::classify, process::Watcher};
-use crate::{models::GameMeta, recorder::{self, Recorder, RecorderConfig}};
+use crate::{models::{AudioMode, GameMeta, Settings}, recorder::{self, Recorder, RecorderConfig}};
 
 const POLL: Duration = Duration::from_secs(1);
 const TAIL: Duration = Duration::from_secs(4);
 /// Delai demarrage ffmpeg -> premiere image. A ajuster si les marqueurs sont decales.
 const STARTUP_LATENCY: f64 = 0.6;
 
-pub async fn supervisor(app: AppHandle, auto: Arc<AtomicBool>, dir: PathBuf) {
+pub async fn supervisor(app: AppHandle, auto: Arc<AtomicBool>, settings: Arc<RwLock<Settings>>, dir: PathBuf) {
     recorder::init().await;
     let mut watcher = Watcher::new();
     let Ok(api) = LiveClient::new() else { return };
@@ -24,14 +24,14 @@ pub async fn supervisor(app: AppHandle, auto: Arc<AtomicBool>, dir: PathBuf) {
         sleep(Duration::from_secs(3)).await;
         if !auto.load(Ordering::Relaxed) || !watcher.lol_running() { continue; }
 
-        if let Err(e) = record_game(&app, &api, &mut watcher, &dir).await {
+        if let Err(e) = record_game(&app, &api, &mut watcher, &dir, &settings).await {
             eprintln!("[session] {e:#}");
         }
         while watcher.lol_running() { sleep(Duration::from_secs(5)).await; }
     }
 }
 
-async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &Path) -> Result<()> {
+async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &Path, settings: &Arc<RwLock<Settings>>) -> Result<()> {
     // 1. Attendre le debut reel de la partie (l'API ne repond qu'en jeu)
     loop {
         if !w.lol_running() { bail!("process termine avant le debut de partie"); }
@@ -44,7 +44,13 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let id = format!("game_{started_at}");
     let video = dir.join(format!("{id}.mp4"));
-    let rec = Recorder::start(&RecorderConfig::default(), &video).await?;
+    // Reglages lus a chaque partie : un changement est pris en compte sans redemarrer l'app.
+    let cfg = RecorderConfig::from_settings(&Settings::snapshot(settings));
+    let pid = w.lol_pid();
+    let rec = Recorder::start(&cfg, &video, pid).await?;
+    if cfg.audio == AudioMode::Game && rec.audio_isolated() == Some(false) {
+        let _ = app.emit("audio-fallback", ());
+    }
     let g1 = api.game_time().await?;
     let offset = g1 - (rec.elapsed().as_secs_f64() - STARTUP_LATENCY);
 

@@ -28,12 +28,11 @@ pub async fn export_clip(state: State<'_, AppState>, video: String, start: f64, 
 #[tauri::command]
 pub fn reveal(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let root = state.dir.canonicalize().map_err(|e| e.to_string())?;
-    let empty = path.is_empty();
-    let target = if empty { root.clone() } else { PathBuf::from(path).canonicalize().map_err(|e| e.to_string())? };
+    let target = if path.is_empty() { root.clone() } else { PathBuf::from(path).canonicalize().map_err(|e| e.to_string())? };
     if !target.starts_with(&root) { return Err("Chemin refuse".into()); }
     let clean = target.to_string_lossy().trim_start_matches(r"\\?\").to_string();
     let mut c = StdCommand::new("explorer");
-    if empty { c.arg(clean); } else { c.arg(format!("/select,{clean}")); }
+    if path.is_empty() { c.arg(clean); } else { c.arg(format!("/select,{clean}")); }
     c.spawn().map_err(|e| e.to_string())?;
     Ok(())
 }

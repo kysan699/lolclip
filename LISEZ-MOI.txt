@@ -12,3 +12,8 @@ IMPORTANT : dans League of Legends, Parametres > Video > Mode fenetre : "Sans bo
 Tes videos sont dans le dossier Videos\LoLClip.
 Si Windows affiche "Windows a protege votre ordinateur" : Informations complementaires > Executer quand meme.
 Demarrer avec Windows : touche Windows + R, tape shell:startup, mets-y un raccourci vers lolclip.exe.
+
+Reglages (menu Reglages de l'app) : source audio (jeu seul / audio du PC), zone capturee
+(fenetre du jeu / ecran entier), couleurs (exactes / rapide GPU). Actifs des la prochaine partie.
+Lecteur : Espace lecture, fleches +-5 s, J L +-10 s, "," et ";" image par image, haut/bas volume,
+M muet, F plein ecran, N / B moment suivant / precedent, I / O / E pour creer un clip.

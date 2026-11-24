@@ -29,3 +29,23 @@ pub struct GameMeta {
 
 #[derive(Serialize)]
 pub struct ClipInfo { pub path: String, pub name: String, pub created: u64, pub size: u64 }
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode { #[default] Game, Global }
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorMode { #[default] Exact, Fast }
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode { #[default] Window, Screen }
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Settings { pub audio: AudioMode, pub colors: ColorMode, pub capture: CaptureMode }
+
+impl Settings {
+    pub fn snapshot(l: &std::sync::RwLock<Settings>) -> Settings { l.read().map(|g| g.clone()).unwrap_or_default() }
+}

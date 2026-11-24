@@ -11,4 +11,10 @@ impl Watcher {
         self.0.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
         self.0.processes_by_exact_name(OsStr::new("League of Legends.exe")).next().is_some()
     }
+
+    /// PID du jeu (pour isoler son audio).
+    pub fn lol_pid(&mut self) -> Option<u32> {
+        self.0.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        self.0.processes_by_exact_name(OsStr::new("League of Legends.exe")).next().map(|p| p.pid().as_u32())
+    }
 }

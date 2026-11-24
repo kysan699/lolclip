@@ -1,6 +1,7 @@
 use std::{sync::atomic::Ordering, time::UNIX_EPOCH};
 use tauri::State;
-use crate::{models::{ClipInfo, GameMeta}, AppState};
+use serde::Serialize;
+use crate::{models::{ClipInfo, GameMeta, Settings}, recorder, AppState};
 
 #[tauri::command]
 pub fn list_games(state: State<AppState>) -> Vec<GameMeta> {
@@ -37,4 +38,24 @@ pub fn get_auto(state: State<AppState>) -> bool { state.auto.load(Ordering::Rela
 pub fn set_auto(state: State<AppState>, on: bool) {
     state.auto.store(on, Ordering::Relaxed);
     if let Some(i) = state.auto_item.get() { let _ = i.set_checked(on); }
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<AppState>) -> Settings { Settings::snapshot(&state.settings) }
+
+/// Pris en compte des le prochain enregistrement, sans redemarrer l'app.
+#[tauri::command]
+pub fn set_settings(state: State<AppState>, settings: Settings) -> Result<(), String> {
+    if let Ok(mut w) = state.settings.write() { *w = settings.clone(); }
+    let json = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::write(state.dir.join("settings.cfg"), json).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+pub struct Status { pub encoder: Option<String>, pub window_capture: Option<bool> }
+
+#[tauri::command]
+pub fn get_status() -> Status {
+    let (encoder, window_capture) = recorder::status();
+    Status { encoder, window_capture }
 }

@@ -63,6 +63,8 @@ $("#app").innerHTML = `
 document.querySelectorAll<HTMLElement>(".nav").forEach(b => (b.onclick = () => go(b.dataset.p as Page)));
 
 function go(p: Page) {
+  if (cur && v) { v.pause(); v.removeAttribute("src"); v.load(); }
+  if (document.fullscreenElement) document.exitFullscreen();
   page = p; cur = null;
   document.querySelectorAll<HTMLElement>(".nav").forEach(b => b.classList.toggle("on", b.dataset.p === p));
   $("#rec").classList.toggle("on", auto);
@@ -102,7 +104,19 @@ function renderGames() {
   }));
 }
 
-/* ---- Detail d'une partie ---- */
+/* ---- Detail d'une partie : lecteur ---- */
+const FPS = 60;
+const SVG = (d: string) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">${d}</svg>`;
+const I = {
+  play: SVG('<path d="M8 5v14l11-7z"/>'), pause: SVG('<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>'),
+  bk: SVG('<path d="M6 6h2v12H6zM20 6v12L9.5 12z"/>'), fw: SVG('<path d="M16 6h2v12h-2zM4 6v12l10.5-6z"/>'),
+  vol: SVG('<path d="M3 10v4h4l5 4V6L7 10zM15 8a5 5 0 010 8l-1.2-1.4a3 3 0 000-5.2z"/>'),
+  mute: SVG('<path d="M3 10v4h4l5 4V6L7 10zM16 9l5 6m0-6l-5 6" stroke="currentColor" stroke-width="2" fill="none"/>'),
+  fs: SVG('<path d="M4 4h6v2H6v4H4zM14 4h6v6h-2V6h-4zM4 14h2v4h4v2H4zM18 14h2v6h-6v-2h4z"/>'),
+};
+const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
+let volume = Number(localStorage.getItem("vol") ?? 1), muted = localStorage.getItem("muted") === "1";
+
 function openGame(g: Game) {
   cur = g; tIn = tOut = null;
   const pg = $("#page");
@@ -112,18 +126,29 @@ function openGame(g: Game) {
       <span class="kda">${g.kills} / ${g.deaths} / ${g.assists}</span><span class="res ${rc(g)}">${rt(g)}</span></div>
     <div class="detail">
       <section>
-        <div class="player"><video id="v" preload="metadata"></video></div>
-        <div class="ctrl">
-          <button class="btn" id="play">Lecture</button><span id="time">0:00 / ${fmt(g.duration)}</span><span class="sp"></span>
-          ${CHIPS.map(([c, l]) => `<button class="chip ${shown.has(c) ? "on" : ""}" data-c="${c}">${l}</button>`).join("")}
+        <div class="pc" id="pc">
+          <video id="v" preload="auto"></video>
+          <div class="ctl">
+            <div id="tl"><div id="trim"></div><div id="prog"></div><div id="marks"></div></div>
+            <div class="crow">
+              <button class="ib" id="play" title="Lecture / Pause (Espace)"></button>
+              <button class="ib" id="bk" title="Image précédente ( , )">${I.bk}</button>
+              <button class="ib" id="fw" title="Image suivante ( ; )">${I.fw}</button>
+              <span id="time">0:00 / ${fmt(g.duration)}</span><span class="sp"></span>
+              <button class="ib" id="mute" title="Muet (M)"></button>
+              <input id="vol" type="range" min="0" max="1" step="0.01" aria-label="Volume">
+              <select id="spd" title="Vitesse de lecture">${SPEEDS.map(x => `<option value="${x}"${x === 1 ? " selected" : ""}>${x}×</option>`).join("")}</select>
+              <button class="ib" id="fs" title="Plein écran (F)">${I.fs}</button>
+            </div>
+          </div>
         </div>
-        <div id="tl"><div id="trim"></div><div id="prog"></div><div id="marks"></div></div>
+        <div class="ctrl">${CHIPS.map(([c, l]) => `<button class="chip ${shown.has(c) ? "on" : ""}" data-c="${c}">${l}</button>`).join("")}</div>
         <div class="clipbar">
           <span>Clip : <b id="range">non défini</b></span><span class="sp"></span>
           <button class="btn" id="setin">Début</button><button class="btn" id="setout">Fin</button>
           <button class="btn pri" id="export">Créer le clip</button>
         </div>
-        <p class="hint">Raccourcis : Espace lecture · ← → ±5 s · ↑ ↓ événement suivant · I début · O fin · E créer le clip</p>
+        <p class="hint">Espace lecture · ← → ±5 s · J L ±10 s · , ; image par image · ↑ ↓ volume · M muet · F plein écran · N B moment suivant / précédent · I O E clip</p>
       </section>
       <aside class="evs" id="evs"></aside>
     </div>`;
@@ -132,34 +157,89 @@ function openGame(g: Game) {
 
   v = $<HTMLVideoElement>("#v");
   v.src = convertFileSrc(g.video);
-  const play = $("#play"), tl = $("#tl");
-  const toggle = () => (v.paused ? v.play() : v.pause());
-  play.onclick = v.onclick = toggle;
-  v.onplay = () => (play.textContent = "Pause");
-  v.onpause = () => (play.textContent = "Lecture");
-  v.ontimeupdate = v.onloadedmetadata = () => {
-    $("#time").textContent = `${fmt(v.currentTime)} / ${fmt(dur())}`;
-    $("#prog").style.width = `${(v.currentTime / dur()) * 100}%`;
+  const pc = $("#pc"), tl = $("#tl"), vol = $<HTMLInputElement>("#vol"), spd = $<HTMLSelectElement>("#spd");
+
+  /* affichage */
+  const ui = (t = v.currentTime) => {
+    $("#time").textContent = `${fmt(t)} / ${fmt(dur())}`;
+    $("#prog").style.width = `${clamp(t / dur(), 0, 1) * 100}%`;
   };
+  const icon = () => ($("#play").innerHTML = v.paused ? I.play : I.pause);
+  let raf = 0;
+  const loop = () => { ui(); raf = v.paused ? 0 : requestAnimationFrame(loop); };
+  v.onplay = () => { icon(); cancelAnimationFrame(raf); raf = requestAnimationFrame(loop); };
+  v.onpause = () => { icon(); ui(); };
+  v.onseeked = v.onloadedmetadata = v.ontimeupdate = () => { if (!dragging) ui(); };
+  icon();
+
+  /* lecture */
+  $("#play").onclick = togglePlay; v.onclick = togglePlay;
+  v.ondblclick = toggleFs; $("#fs").onclick = toggleFs;
+  $("#bk").onclick = () => step(-1); $("#fw").onclick = () => step(1);
+
+  /* volume (memorise) */
+  const applyVol = () => {
+    v.volume = volume; v.muted = muted || volume === 0; vol.value = String(muted ? 0 : volume);
+    $("#mute").innerHTML = v.muted ? I.mute : I.vol;
+  };
+  vol.oninput = () => { volume = Number(vol.value); muted = false; save(); applyVol(); };
+  vol.onchange = () => vol.blur();
+  $("#mute").onclick = toggleMute;
+  applyVol();
+
+  /* vitesse */
+  spd.onchange = () => { v.playbackRate = Number(spd.value); spd.blur(); };
+
+  /* barre de progression : scrubbing fluide (un seek a la fois, synchronise sur l'ecran) */
+  let dragging = false, pend: number | null = null;
+  const pump = () => {
+    if (pend !== null && !v.seeking) { v.currentTime = pend; pend = null; }
+    if (dragging || pend !== null) requestAnimationFrame(pump);
+  };
+  const at = (e: PointerEvent) => {
+    const r = tl.getBoundingClientRect();
+    pend = clamp((e.clientX - r.left) / r.width, 0, 1) * dur();
+    ui(pend);
+  };
+  tl.onpointerdown = e => {
+    if ((e.target as HTMLElement).closest(".mk")) return;
+    dragging = true; tl.setPointerCapture(e.pointerId); at(e); requestAnimationFrame(pump);
+  };
+  tl.onpointermove = e => { if (dragging) at(e); };
+  tl.onpointerup = tl.onpointercancel = () => { dragging = false; };
+
+  /* plein ecran : controles masques apres 2,5 s d'inactivite */
+  let idle = 0;
+  pc.onmousemove = () => { pc.classList.remove("idle"); clearTimeout(idle); idle = window.setTimeout(() => pc.classList.add("idle"), 2500); };
+  pc.onfullscreenchange = () => pc.classList.toggle("fs", document.fullscreenElement === pc);
+
   document.querySelectorAll<HTMLElement>(".chip").forEach(b => (b.onclick = () => {
     const c = b.dataset.c!;
     shown.has(c) ? shown.delete(c) : shown.add(c);
     b.classList.toggle("on", shown.has(c));
     drawMarks(); drawEvents();
   }));
-  const seekAt = (e: PointerEvent) => {
-    const r = tl.getBoundingClientRect();
-    v.currentTime = clamp((e.clientX - r.left) / r.width, 0, 1) * dur();
-  };
-  tl.onpointerdown = e => {
-    if ((e.target as HTMLElement).closest(".mk")) return;
-    tl.setPointerCapture(e.pointerId); seekAt(e); tl.onpointermove = seekAt;
-  };
-  tl.onpointerup = () => (tl.onpointermove = null);
   $("#setin").onclick = setIn; $("#setout").onclick = setOut; $("#export").onclick = () => doExport();
   drawMarks(); drawEvents(); drawTrim();
 }
 
+const save = () => { localStorage.setItem("vol", String(volume)); localStorage.setItem("muted", muted ? "1" : "0"); };
+function applyVolume() {
+  v.volume = volume; v.muted = muted || volume === 0;
+  const s = document.querySelector<HTMLInputElement>("#vol"), m = document.querySelector<HTMLElement>("#mute");
+  if (s) s.value = String(muted ? 0 : volume);
+  if (m) m.innerHTML = v.muted ? I.mute : I.vol;
+}
+function togglePlay() { v.paused ? v.play() : v.pause(); }
+function toggleMute() { muted = !muted; save(); applyVolume(); }
+function toggleFs() { const pc = $("#pc"); document.fullscreenElement ? document.exitFullscreen() : pc.requestFullscreen(); }
+function step(n: number) { v.pause(); v.currentTime = clamp(v.currentTime + n / FPS, 0, dur()); }
+function seekBy(d: number) { v.currentTime = clamp(v.currentTime + d, 0, dur()); }
+function jump(dir: 1 | -1) {
+  const evs = visible(), t = v.currentTime;
+  const e = dir === 1 ? evs.find(x => x.video_time - 3 > t + 0.5) : [...evs].reverse().find(x => x.video_time - 3 < t - 1.5);
+  if (e) v.currentTime = Math.max(0, e.video_time - 3);
+}
 function setIn() { tIn = v.currentTime; if (tOut !== null && tOut <= tIn) tOut = null; drawTrim(); }
 function setOut() { tOut = v.currentTime; if (tIn !== null && tIn >= tOut) tIn = null; drawTrim(); }
 const tip = (e: Ev) => `${LABEL[e.kind]}${e.detail ? " · " + e.detail : ""} · ${fmt(e.video_time)}`;
@@ -229,15 +309,31 @@ function playClip(c: ClipInfo) {
 }
 
 /* ---- Page Reglages ---- */
-function renderSettings() {
+interface Settings { audio: "game" | "global"; colors: "exact" | "fast"; capture: "window" | "screen" }
+let settings: Settings = { audio: "game", colors: "exact", capture: "window" };
+const ENC: Record<string, string> = { Nvenc: "NVIDIA NVENC", Amf: "AMD AMF", Qsv: "Intel QuickSync", Software: "Processeur (x264)" };
+const seg = (k: keyof Settings, opts: [string, string][]) =>
+  `<div class="seg" data-k="${k}">${opts.map(([val, l]) => `<button data-v="${val}" class="${settings[k] === val ? "on" : ""}">${l}</button>`).join("")}</div>`;
+
+async function renderSettings() {
   const pg = $("#page");
-  pg.innerHTML = `<h1>Réglages</h1><p class="sub">Tout est automatique, il n'y a presque rien à régler.</p>
+  const st = await invoke<{ encoder: string | null; window_capture: boolean | null }>("get_status");
+  pg.innerHTML = `<h1>Réglages</h1><p class="sub">Les changements s'appliquent dès la prochaine partie, sans redémarrer l'app.</p>
     <div class="card">
-      <div class="set"><div><b>Enregistrement automatique</b><small>Filme chaque partie de League of Legends dès qu'elle commence.</small></div>
+      <div class="set"><div><b>Enregistrement automatique</b><small>Filme chaque partie dès qu'elle commence.</small></div>
         <button class="switch ${auto ? "on" : ""}" id="sw" aria-label="Enregistrement automatique" aria-pressed="${auto}"></button></div>
+      <div class="set"><div><b>Source audio</b><small>« Jeu uniquement » ignore Discord, le navigateur et les autres sons.</small></div>
+        ${seg("audio", [["game", "Jeu uniquement"], ["global", "Audio du PC"]])}</div>
+      <div class="set"><div><b>Zone capturée</b><small>La fenêtre du jeu seule, ou l'écran entier.</small></div>
+        ${seg("capture", [["window", "Fenêtre du jeu"], ["screen", "Écran entier"]])}</div>
+      <div class="set"><div><b>Couleurs</b><small>« Exactes » : conversion Rec.709 précise (léger coût CPU). « Rapide » : tout sur le GPU.</small></div>
+        ${seg("colors", [["exact", "Exactes"], ["fast", "Rapide (GPU)"]])}</div>
       <div class="set"><div><b>Dossier des vidéos</b><small>Dans Vidéos\\LoLClip</small></div>
         <button class="btn" id="fold">Ouvrir</button></div>
     </div>
+    <div class="card"><div class="set"><div><b>État de la capture</b>
+      <small>Encodeur : ${st.encoder ? ENC[st.encoder] ?? st.encoder : "détection en cours…"}<br>
+      Capture de la fenêtre du jeu : ${st.window_capture === null ? "vérification…" : st.window_capture ? "disponible" : "indisponible (l'écran entier sera utilisé)"}</small></div></div></div>
     <ul class="tips">
       <li>Dans League of Legends, règle Vidéo → Mode fenêtre sur « Sans bordure ».</li>
       <li>Fermer cette fenêtre ne coupe pas l'enregistrement : l'app reste dans la barre des tâches.</li>
@@ -245,21 +341,36 @@ function renderSettings() {
     </ul>`;
   $("#sw").onclick = async () => { auto = !auto; await invoke("set_auto", { on: auto }); go("settings"); };
   $("#fold").onclick = () => invoke("reveal", { path: "" });
+  document.querySelectorAll<HTMLElement>(".seg button").forEach(b => (b.onclick = async () => {
+    const k = (b.parentElement as HTMLElement).dataset.k as keyof Settings;
+    (settings as any)[k] = b.dataset.v;
+    await invoke("set_settings", { settings });
+    renderSettings();
+    toast("Réglage enregistré : actif dès la prochaine partie.");
+  }));
 }
 
 /* ---- Raccourcis ---- */
 document.addEventListener("keydown", e => {
   if (!cur || !v) return;
+  const tg = e.target as HTMLElement;
+  if (tg.tagName === "INPUT" || tg.tagName === "SELECT") return;
   const k = e.key.toLowerCase();
-  if (k === " ") { e.preventDefault(); v.paused ? v.play() : v.pause(); }
-  else if (k === "arrowleft") v.currentTime = Math.max(0, v.currentTime - 5);
-  else if (k === "arrowright") v.currentTime = Math.min(dur(), v.currentTime + 5);
-  else if (k === "arrowdown" || k === "arrowup") {
-    e.preventDefault();
-    const evs = visible(), t = v.currentTime;
-    const nx = k === "arrowdown" ? evs.find(x => x.video_time - 3 > t + 0.5) : [...evs].reverse().find(x => x.video_time - 3 < t - 1.5);
-    if (nx) v.currentTime = Math.max(0, nx.video_time - 3);
-  } else if (k === "i") setIn();
+  const setVol = (d: number) => { volume = clamp(volume + d, 0, 1); muted = false; save(); applyVolume(); };
+  if (k === " " || k === "k") { e.preventDefault(); togglePlay(); }
+  else if (k === "arrowleft") { e.preventDefault(); seekBy(-5); }
+  else if (k === "arrowright") { e.preventDefault(); seekBy(5); }
+  else if (k === "j") seekBy(-10);
+  else if (k === "l") seekBy(10);
+  else if (k === "arrowup") { e.preventDefault(); setVol(0.05); }
+  else if (k === "arrowdown") { e.preventDefault(); setVol(-0.05); }
+  else if (k === "m") toggleMute();
+  else if (k === "f") toggleFs();
+  else if (k === ",") step(-1);
+  else if (k === ";" || k === ".") step(1);
+  else if (k === "n") jump(1);
+  else if (k === "b") jump(-1);
+  else if (k === "i") setIn();
   else if (k === "o") setOut();
   else if (k === "e") doExport();
 });
@@ -281,7 +392,9 @@ async function refresh() {
   if (!cur) go(page);
 }
 auto = await invoke<boolean>("get_auto");
+settings = await invoke<Settings>("get_settings");
 await refresh();
 await listen("game-saved", refresh);
+await listen("audio-fallback", () => toast("Audio du jeu isolé indisponible : l'audio global a été enregistré."));
 fetch("https://ddragon.leagueoflegends.com/api/versions.json").then(r => r.json())
   .then((vs: string[]) => { ddv = vs[0]; if (!cur && page === "games") renderGames(); }).catch(() => {});
