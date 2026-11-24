@@ -59,3 +59,25 @@ pub fn get_status() -> Status {
     let (encoder, window_capture) = recorder::status();
     Status { encoder, window_capture }
 }
+
+fn rm(p: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(p) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{} : {e}", p.display())),
+    }
+}
+
+/// Supprime la video ET ses metadonnees. Si la video ne peut pas etre effacee (fichier utilise),
+/// le JSON est conserve : la partie reste visible et rien ne devient orphelin.
+#[tauri::command]
+pub fn delete_game(state: State<AppState>, id: String) -> Result<(), String> {
+    // L'id vient de l'interface : on n'accepte que "game_<chiffres>" (aucun chemin possible).
+    if !id.starts_with("game_") || id.len() < 6 || !id[5..].chars().all(|c| c.is_ascii_digit()) {
+        return Err("Identifiant invalide".into());
+    }
+    rm(&state.dir.join(format!("{id}.mp4")))?;
+    let _ = rm(&state.dir.join(format!("{id}.tmp.mp4")));
+    let _ = rm(&state.dir.join(format!("{id}.log")));
+    rm(&state.dir.join(format!("{id}.json")))
+}
