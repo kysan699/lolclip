@@ -1,0 +1,31 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind { Kill, Death, Assist, Dragon, Baron, Herald, Turret, Inhibitor, Multikill }
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GameEvent {
+    pub kind: EventKind,
+    pub game_time: f64,
+    pub video_time: f64,
+    pub mine: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct GameMeta {
+    pub id: String,
+    pub video: String,
+    pub started_at: u64,
+    pub duration: f64,
+    pub champion: String,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub result: Option<String>,
+    pub events: Vec<GameEvent>,
+}
+
+#[derive(Serialize)]
+pub struct ClipInfo { pub path: String, pub name: String, pub created: u64, pub size: u64 }

@@ -1,0 +1,14 @@
+LoL Clip - demarrage en 3 etapes
+================================
+1. Dezippe le dossier ou tu veux (Bureau, Documents...).
+2. Ouvre-le.
+3. Double-clique sur lolclip.exe  (garde ffmpeg.exe a cote de lui).
+
+La fenetre s'ouvre. Ferme-la quand tu veux : l'app continue dans la barre des taches
+(fleche ^ pres de l'horloge) et enregistre automatiquement chaque partie de League of Legends.
+Clic droit sur l'icone = menu (Ouvrir / Enregistrement auto / Quitter).
+
+IMPORTANT : dans League of Legends, Parametres > Video > Mode fenetre : "Sans bordure".
+Tes videos sont dans le dossier Videos\LoLClip.
+Si Windows affiche "Windows a protege votre ordinateur" : Informations complementaires > Executer quand meme.
+Demarrer avec Windows : touche Windows + R, tape shell:startup, mets-y un raccourci vers lolclip.exe.
