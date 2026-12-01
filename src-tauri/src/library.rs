@@ -15,18 +15,20 @@ pub fn list_games(state: State<AppState>) -> Vec<GameMeta> {
 
 #[tauri::command]
 pub fn list_clips(state: State<AppState>) -> Vec<ClipInfo> {
-    let mut v: Vec<ClipInfo> = std::fs::read_dir(state.dir.join("Clips")).into_iter().flatten().flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            let created = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-            Some(ClipInfo {
-                path: e.path().to_string_lossy().into_owned(),
-                name: e.file_name().to_string_lossy().into_owned(),
-                created, size: m.len(),
-            })
-        })
-        .collect();
+    let mut v: Vec<ClipInfo> = Vec::new();
+    for (sub, short) in [("Clips", false), ("Shorts", true)] {
+        v.extend(std::fs::read_dir(state.dir.join(sub)).into_iter().flatten().flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                let created = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+                Some(ClipInfo {
+                    path: e.path().to_string_lossy().into_owned(),
+                    name: e.file_name().to_string_lossy().into_owned(),
+                    created, size: m.len(), short,
+                })
+            }));
+    }
     v.sort_by(|a, b| b.created.cmp(&a.created));
     v
 }

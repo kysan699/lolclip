@@ -72,6 +72,11 @@ fn enc_args(enc: Encoder) -> Vec<&'static str> {
     }
 }
 
+/// Options de l'encodeur materiel detecte, reutilisees pour l'export des Shorts.
+pub fn export_encoder() -> Vec<&'static str> {
+    enc_args(ENCODER.get().copied().unwrap_or(Encoder::Software))
+}
+
 struct AudioIn { fmt: AudioFormat, port: u16 }
 
 fn args(graph: String, enc: Encoder, c: &RecorderConfig, out: &Path, au: Option<&AudioIn>) -> Vec<String> {

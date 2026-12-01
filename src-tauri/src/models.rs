@@ -28,7 +28,7 @@ pub struct GameMeta {
 }
 
 #[derive(Serialize)]
-pub struct ClipInfo { pub path: String, pub name: String, pub created: u64, pub size: u64 }
+pub struct ClipInfo { pub path: String, pub name: String, pub created: u64, pub size: u64, pub short: bool }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]

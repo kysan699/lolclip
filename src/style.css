@@ -153,3 +153,56 @@ h1 { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
 .dact { display: flex; justify-content: flex-end; gap: 10px; }
 .btn.danger { background: var(--lose); border-color: var(--lose); color: #1a0a0d; font-weight: 600; }
 .btn.danger:hover { filter: brightness(1.08); }
+
+/* Editeur vertical */
+.ed .edtop { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
+.ed .edtop h1 { margin: 0; } .mu, .ed small { color: var(--mu); } .ed .warn { color: var(--o); }
+.edgrid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 18px; align-items: start; }
+.srcw { position: relative; background: #000; border-radius: 12px; overflow: hidden; width: 100%; aspect-ratio: 16 / 9; user-select: none; }
+.srcw video { width: 100%; height: 100%; display: block; }
+#boxes { position: absolute; inset: 0; }
+.cb { position: absolute; border: 2px solid var(--ac); box-shadow: 0 0 0 9999px rgba(0,0,0,.45); cursor: move; touch-action: none; }
+.cb.B { border-color: var(--o); box-shadow: none; }
+.cb:not(.act) { opacity: .55; }
+.cb i { position: absolute; left: 4px; top: 2px; font: 700 12px/1 "Segoe UI"; color: #fff; text-shadow: 0 0 3px #000; }
+.cb .hd { position: absolute; right: -7px; bottom: -7px; width: 14px; height: 14px; background: #fff; border: 2px solid var(--ac); border-radius: 3px; cursor: nwse-resize; }
+.edrow { display: flex; align-items: center; gap: 8px; margin: 10px 0; flex-wrap: wrap; }
+.btn.s { padding: 3px 9px; font-size: 12.5px; } .btn.wide { width: 100%; margin: 12px 0 8px; padding: 10px; }
+.lbl { font-size: 12.5px; color: var(--mu); margin: 12px 0 6px; }
+#ovw, #cb { position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; touch-action: none; user-select: none; }
+#ovw { height: 40px; cursor: pointer; } #cb { height: 56px; cursor: pointer; overflow: hidden; }
+#ovw .m { position: absolute; top: 8px; bottom: 8px; width: 2px; background: var(--c); opacity: .9; pointer-events: none; }
+#cb .m { position: absolute; top: 4px; height: 14px; width: 3px; margin-left: -1px; background: var(--c); border-radius: 2px; pointer-events: none; }
+.m.k, .chip2.k { --c: var(--k); } .m.d, .chip2.d { --c: var(--d); } .m.a { --c: var(--a); } .m.o, .chip2.o { --c: var(--o); }
+.m.p, .chip2.p { --c: #fb923c; } .m.u, .chip2.u { --c: #fff; }
+.sel { position: absolute; top: 0; bottom: 0; background: rgba(91,140,255,.22); border: 2px solid var(--ac); border-radius: 8px; cursor: grab; }
+.sel .hl, .sel .hr { position: absolute; top: -2px; bottom: -2px; width: 12px; background: var(--ac); cursor: ew-resize; }
+.sel .hl { left: -8px; border-radius: 6px 0 0 6px; } .sel .hr { right: -8px; border-radius: 0 6px 6px 0; }
+.cap { position: absolute; bottom: 4px; height: 24px; background: rgba(167,139,250,.35); border: 1px solid var(--a); border-radius: 6px; font: 500 11.5px/22px "Segoe UI"; padding: 0 6px; overflow: hidden; white-space: nowrap; pointer-events: none; }
+#ph { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; pointer-events: none; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 96px; overflow-y: auto; }
+.chip2 { background: none; border: 1px solid var(--c, var(--line)); color: var(--c, var(--tx)); border-radius: 999px; padding: 3px 10px; font-size: 12.5px; }
+.chip2:hover { background: var(--hover); } .chip2 .rm { margin-left: 4px; opacity: .7; }
+.edr { position: sticky; top: 0; }
+#cv { width: 100%; aspect-ratio: 9 / 16; background: #000; border-radius: 14px; border: 1px solid var(--line); display: block; max-height: 54vh; margin: 0 auto; object-fit: contain; }
+.prog { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; padding: 6px 8px; }
+.prog[hidden] { display: none; } .prog #ebar { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(91,140,255,.35); border-radius: 9px; } .prog span, .prog button { position: relative; }
+.prog span { flex: 1; font-variant-numeric: tabular-nums; }
+.tabs { display: flex; gap: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 3px; margin-bottom: 10px; }
+.tabs button { flex: 1; background: none; border: 0; border-radius: 7px; padding: 6px; color: var(--mu); font-size: 13px; } .tabs button.on { background: var(--hover); color: var(--tx); }
+.grp { margin-bottom: 12px; }
+.lay { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.lay button { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 4px; font-size: 12px; color: var(--mu); display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.lay button.on { border-color: var(--ac); color: var(--tx); }
+.lg { width: 22px; height: 38px; border: 2px solid currentColor; border-radius: 4px; position: relative; display: block; }
+.lg.center { background: currentColor; opacity: .7; } .lg.blur { background: linear-gradient(currentColor 0 30%, transparent 30% 70%, currentColor 70%); }
+.lg.split { background: linear-gradient(currentColor 0 35%, transparent 35%); }
+#pn textarea, #pn .tx, #pn select { width: 100%; background: var(--panel); color: var(--tx); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font: inherit; }
+#pn textarea { resize: vertical; margin-bottom: 6px; }
+#pn input[type=range] { width: 100%; accent-color: var(--ac); }
+.srow { display: grid; grid-template-columns: 1fr 140px; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; }
+.srow input[type=color] { width: 44px; height: 28px; padding: 0; border: 1px solid var(--line); background: none; border-radius: 6px; justify-self: end; }
+.cr { display: grid; grid-template-columns: 52px 52px 1fr 24px; gap: 4px; margin-bottom: 5px; }
+.cr .n { width: 100%; background: var(--panel); color: var(--tx); border: 1px solid var(--line); border-radius: 6px; padding: 4px; font: inherit; font-size: 12px; }
+.cr .tx { padding: 4px 6px; } .cr .x { background: none; border: 0; color: var(--lose); font-size: 16px; }
+@media (max-width: 1100px) { .edgrid { grid-template-columns: 1fr; } .edr { position: static; } }

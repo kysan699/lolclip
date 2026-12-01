@@ -1,12 +1,13 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { openEditor, closeEditor } from "./editor";
 import "./style.css";
 
 type Kind = "kill" | "death" | "assist" | "dragon" | "baron" | "herald" | "turret" | "inhibitor" | "multikill";
 interface Ev { kind: Kind; game_time: number; video_time: number; mine: boolean; detail?: string | null }
 interface Game { id: string; video: string; started_at: number; duration: number; champion: string;
   kills: number; deaths: number; assists: number; result?: string | null; events: Ev[] }
-interface ClipInfo { path: string; name: string; created: number; size: number }
+interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean }
 type Page = "games" | "clips" | "settings";
 
 const LABEL: Record<Kind, string> = { kill: "Kill", death: "Mort", assist: "Assist", dragon: "Dragon", baron: "Baron",
@@ -63,6 +64,7 @@ $("#app").innerHTML = `
 document.querySelectorAll<HTMLElement>(".nav").forEach(b => (b.onclick = () => go(b.dataset.p as Page)));
 
 function go(p: Page) {
+  closeEditor();
   if (cur && v) { v.pause(); v.removeAttribute("src"); v.load(); }
   if (document.fullscreenElement) document.exitFullscreen();
   page = p; cur = null;
@@ -181,6 +183,7 @@ function openGame(g: Game) {
         <div class="clipbar">
           <span>Clip : <b id="range">non défini</b></span><span class="sp"></span>
           <button class="btn" id="setin">Début</button><button class="btn" id="setout">Fin</button>
+          <button class="btn" id="vert">Éditeur vertical 9:16</button>
           <button class="btn pri" id="export">Créer le clip</button>
         </div>
         <p class="hint">Espace lecture · ← → ±5 s · J L ±10 s · , ; image par image · ↑ ↓ volume · M muet · F plein écran · N B moment suivant / précédent · I O E clip</p>
@@ -255,6 +258,10 @@ function openGame(g: Game) {
     drawMarks(); drawEvents();
   }));
   $("#setin").onclick = setIn; $("#setout").onclick = setOut; $("#export").onclick = () => doExport();
+  $("#vert").onclick = () => {
+    const t = v.currentTime; v.pause(); v.removeAttribute("src"); v.load(); cur = null;
+    openEditor(g, { toast, back: () => openGame(g) }, tIn ?? Math.max(0, t - 8));
+  };
   drawMarks(); drawEvents(); drawTrim();
 }
 
@@ -324,7 +331,7 @@ function renderClips() {
     ? `<div class="rows">${clips.map((c, i) => `
         <button class="row clip" data-i="${i}" style="grid-template-columns:4px 1fr 110px 90px">
           <span class="bar" style="background:var(--ac)"></span>
-          <span class="name"><b>${esc(c.name)}</b><small>${when(c.created)}</small></span>
+          <span class="name"><b>${esc(c.name)}</b><small>${when(c.created)}${c.short ? " · Short 9:16" : ""}</small></span>
           <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Lire</span>
         </button>`).join("")}</div>`
     : `<div class="empty"><b>Pas encore de clip</b>Ouvre une partie, puis clique sur « Clip » à côté d'un moment fort.</div>`);
