@@ -1,6 +1,6 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openEditor, closeEditor } from "./editor";
+import { openEditor, closeEditor, isEditorOpen, EdGame } from "./editor";
 import "./style.css";
 
 type Kind = "kill" | "death" | "assist" | "dragon" | "baron" | "herald" | "turret" | "inhibitor" | "multikill";
@@ -8,7 +8,7 @@ interface Ev { kind: Kind; game_time: number; video_time: number; mine: boolean;
 interface Game { id: string; video: string; started_at: number; duration: number; champion: string;
   kills: number; deaths: number; assists: number; result?: string | null; events: Ev[] }
 interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean }
-type Page = "games" | "clips" | "settings";
+type Page = "games" | "clips" | "editor" | "settings";
 
 const LABEL: Record<Kind, string> = { kill: "Kill", death: "Mort", assist: "Assist", dragon: "Dragon", baron: "Baron",
   herald: "Héraut", turret: "Tourelle", inhibitor: "Inhibiteur", multikill: "Multikill" };
@@ -17,6 +17,7 @@ const cat = (k: Kind) => k === "kill" || k === "multikill" ? "k" : k === "death"
 const ICON = {
   games: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M10 9l5 3-5 3z"/><path d="M8 21h8"/></svg>',
   clips: '<svg viewBox="0 0 24 24"><path d="M4 4l16 16M4 20L20 4"/><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/></svg>',
+  editor: '<svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M10 9l4 3-4 3z"/></svg>',
   settings: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>',
 };
 
@@ -55,6 +56,7 @@ $("#app").innerHTML = `
       <div class="brand"><span class="logo"></span>LoL Clip</div>
       <button class="nav" data-p="games">${ICON.games}Parties</button>
       <button class="nav" data-p="clips">${ICON.clips}Clips</button>
+      <button class="nav" data-p="editor">${ICON.editor}Éditeur</button>
       <button class="nav" data-p="settings">${ICON.settings}Réglages</button>
       <span class="grow"></span>
       <div class="rec" id="rec"><span class="dot"></span><span id="rect"></span></div>
@@ -71,7 +73,7 @@ function go(p: Page) {
   document.querySelectorAll<HTMLElement>(".nav").forEach(b => b.classList.toggle("on", b.dataset.p === p));
   $("#rec").classList.toggle("on", auto);
   $("#rect").textContent = auto ? "Enregistrement auto activé" : "Enregistrement auto coupé";
-  if (p === "games") renderGames(); else if (p === "clips") renderClips(); else renderSettings();
+  if (p === "games") renderGames(); else if (p === "clips") renderClips(); else if (p === "editor") renderEditorHome(); else renderSettings();
 }
 
 /* ---- Page Parties ---- */
@@ -260,7 +262,7 @@ function openGame(g: Game) {
   $("#setin").onclick = setIn; $("#setout").onclick = setOut; $("#export").onclick = () => doExport();
   $("#vert").onclick = () => {
     const t = v.currentTime; v.pause(); v.removeAttribute("src"); v.load(); cur = null;
-    openEditor(g, { toast, back: () => openGame(g) }, tIn ?? Math.max(0, t - 8));
+    openEditor(g, { toast, back: () => openGame(g), changed: () => { refresh(); } }, tIn ?? Math.max(0, t - 8));
   };
   drawMarks(); drawEvents(); drawTrim();
 }
@@ -321,6 +323,7 @@ async function doExport(a = tIn, b = tOut) {
   try {
     const path = await invoke<string>("export_clip", { video: cur.video, start: a, end: b });
     toast("Clip créé", path);
+    refresh(); // le clip est tout de suite disponible dans l'onglet Éditeur
   } catch (e) { toast("Échec du clip : " + String(e)); }
 }
 
@@ -348,6 +351,39 @@ function playClip(c: ClipInfo) {
   document.body.appendChild(m);
   m.querySelector<HTMLElement>("#mc")!.onclick = close;
   m.querySelector<HTMLElement>("#mr")!.onclick = () => invoke("reveal", { path: c.path });
+}
+
+/* ---- Page Editeur : choix de la video source ---- */
+async function renderEditorHome() {
+  [games, clips] = await Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
+  if (page !== "editor" || isEditorOpen()) return;
+  const pg = $("#page"), src = clips.filter(c => !c.short);
+  const ctx = { toast, back: () => go("editor"), changed: () => { refresh(); } };
+  pg.innerHTML = `<h1>Éditeur vertical</h1>
+    <p class="sub">Choisis une vidéo : elle s'ouvre dans l'éditeur 9:16 (recadrage, sous-titres, export TikTok / Shorts / Reels).</p>
+    <h3 class="sec">Clips (${src.length})</h3>
+    ${src.length ? `<div class="rows">${src.map((c, i) => `
+      <button class="row" data-c="${i}" style="grid-template-columns:4px 1fr 100px 90px">
+        <span class="bar" style="background:var(--ac)"></span>
+        <span class="name"><b>${esc(c.name)}</b><small>${when(c.created)}</small></span>
+        <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Éditer</span>
+      </button>`).join("")}</div>` : `<p class="hint">Aucun clip. Crée-en depuis une partie : il apparaîtra ici automatiquement.</p>`}
+    <h3 class="sec">Parties enregistrées (${games.length})</h3>
+    ${games.length ? `<div class="rows">${games.map((g, i) => `
+      <button class="row ${rc(g)}" data-g="${i}" style="grid-template-columns:4px 48px 1fr 100px 90px">
+        <span class="bar"></span>${avatar(g)}
+        <span class="name"><b>${esc(g.champion)}</b><small>${when(g.started_at)}</small></span>
+        <span class="right">${fmt(g.duration)}</span><span class="right" style="color:var(--ac2)">Éditer</span>
+      </button>`).join("")}</div>` : `<p class="hint">Aucune partie enregistrée pour l'instant.</p>`}`;
+  fixImgs(pg);
+  pg.querySelectorAll<HTMLElement>("[data-c]").forEach(b => (b.onclick = () => {
+    const c = src[+b.dataset.c!];
+    openEditor({ id: c.name, video: c.path, duration: 0, champion: c.name, events: [] } as EdGame, ctx, 0);
+  }));
+  pg.querySelectorAll<HTMLElement>("[data-g]").forEach(b => (b.onclick = () => {
+    const g = games[+b.dataset.g!], k = g.events.find(e => e.mine && e.kind === "kill");
+    openEditor(g, ctx, Math.max(0, (k?.video_time ?? 12) - 12));
+  }));
 }
 
 /* ---- Page Reglages ---- */
@@ -431,7 +467,7 @@ function toast(msg: string, path?: string) {
 /* ---- Demarrage ---- */
 async function refresh() {
   [games, clips] = await Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
-  if (!cur) go(page);
+  if (!cur && !isEditorOpen()) go(page);
 }
 auto = await invoke<boolean>("get_auto");
 settings = await invoke<Settings>("get_settings");

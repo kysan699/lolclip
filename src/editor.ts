@@ -5,7 +5,8 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 
 export interface EdGame { id: string; video: string; duration: number; champion: string;
   events: { kind: string; video_time: number; mine: boolean; detail?: string | null }[] }
-export interface Ctx { toast: (m: string, path?: string) => void; back: () => void }
+export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
+export const isEditorOpen = () => alive;
 interface Box { x: number; y: number; w: number; h: number }
 interface Cap { s: number; e: number; t: string }
 interface Style { font: string; size: number; color: string; hl: string; outline: string; outlineW: number; shadow: number; anim: "none" | "word" | "highlight"; pos: number }
@@ -50,12 +51,12 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   g = game; ctx = c; alive = true; layout = "blur"; active = "A"; tab = "layout";
   peaks = []; manual = []; caps = []; exporting = false; dirty = true;
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
-  const fi = Math.max(0, Math.min(at, dur() - 3));
-  t0 = fi; t1 = Math.min(dur(), fi + 30);
+  t0 = Math.max(0, g.duration ? Math.min(at, g.duration - 3) : at);
+  t1 = g.duration ? Math.min(g.duration, t0 + 30) : t0 + 30; // duree inconnue (clip) : corrigee au chargement
 
   $("#page").innerHTML = `
   <div class="ed">
-    <div class="edtop"><button class="back" id="eback">← Retour à la partie</button><h1>Éditeur vertical</h1><small>${esc(g.champion)} · 9:16 · 1080×1920 · 60 fps</small></div>
+    <div class="edtop"><button class="back" id="eback">← Retour</button><h1>Éditeur vertical</h1><small>${esc(g.champion)} · 9:16 · 1080×1920 · 60 fps</small></div>
     <div class="edgrid">
       <section class="edl">
         <div class="srcw" id="srcw"><video id="ev" preload="auto"></video><div id="boxes"></div></div>
@@ -96,6 +97,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   v.src = convertFileSrc(g.video);
   v.onloadedmetadata = () => {
     SW = v.videoWidth || 1920; SH = v.videoHeight || 1080;
+    if (!g.duration) { g.duration = v.duration; t0 = clamp(t0, 0, Math.max(0, g.duration - 3)); t1 = Math.min(g.duration, t0 + 30); }
     $("#srcw").style.aspectRatio = `${SW} / ${SH}`;
     resetBoxes(); buildBoxes(); v.currentTime = t0; update();
   };
@@ -435,7 +437,7 @@ async function exportNow() {
   const btn = $<HTMLButtonElement>("#eexp"), pg = $("#eprog");
   btn.disabled = true; pg.hidden = false; $("#ebar").style.width = "0%"; $("#epct").textContent = "0 %";
   const spec = { video: g.video, start: t0, end: t1, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss() };
-  try { const p = await invoke<string>("render_vertical", { spec }); ctx.toast("Short exporté (1080×1920, 60 fps)", p); }
+  try { const p = await invoke<string>("render_vertical", { spec }); ctx.toast("Short exporté (1080×1920, 60 fps)", p); ctx.changed?.(); }
   catch (e) { ctx.toast(String(e)); }
   exporting = false; btn.disabled = false; pg.hidden = true;
 }
