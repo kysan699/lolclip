@@ -11,7 +11,14 @@ pub struct GameEvent {
     pub video_time: f64,
     pub mine: bool,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub killer: Option<String>,
+    #[serde(default)]
+    pub victim: Option<String>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct PlayerInfo { pub name: String, pub champion: String, pub team: String }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct GameMeta {
@@ -25,6 +32,10 @@ pub struct GameMeta {
     pub assists: u32,
     pub result: Option<String>,
     pub events: Vec<GameEvent>,
+    #[serde(default)]
+    pub players: Vec<PlayerInfo>,
+    #[serde(default)]
+    pub my_team: Option<String>,
 }
 
 #[derive(Serialize)]

@@ -22,6 +22,7 @@ pub struct AppState {
 
 fn main() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::open_window(app)))
         .invoke_handler(tauri::generate_handler![
             library::list_games, library::list_clips, library::get_auto, library::set_auto,

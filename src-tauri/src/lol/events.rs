@@ -28,5 +28,5 @@ pub fn classify(ev: &Value, me: &str, offset: f64) -> Option<GameEvent> {
             (EventKind::Multikill, true, ev["KillStreak"].as_u64().map(|n| n.to_string())),
         _ => return None,
     };
-    Some(GameEvent { kind, game_time: t, video_time: (t - offset).max(0.0), mine, detail })
+    Some(GameEvent { kind, game_time: t, video_time: (t - offset).max(0.0), mine, detail, killer: s("KillerName"), victim: s("VictimName") })
 }

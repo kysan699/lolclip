@@ -1,6 +1,7 @@
-//! Editeur de Shorts 9:16 : export FFmpeg (layouts, sous-titres ASS) et detection des pics audio.
+//! Editeur de Shorts 9:16 : montage multi-sequences (coupes, transitions, vitesse, zoom), audio additionnel,
+//! stickers, sous-titres ASS, export FFmpeg et detection des pics audio.
 //! Aucun code ne tourne tant que l'utilisateur n'utilise pas l'editeur.
-use std::{path::PathBuf, process::Stdio, sync::atomic::{AtomicBool, Ordering}, time::{SystemTime, UNIX_EPOCH}};
+use std::{path::{Path, PathBuf}, process::Stdio, sync::atomic::{AtomicBool, Ordering}, time::{SystemTime, UNIX_EPOCH}};
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -15,54 +16,104 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 pub struct Box4 { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
 
 impl Box4 {
-    fn clamped(&self) -> Box4 {
+    fn crop(&self) -> String {
         let w = self.w.clamp(0.02, 1.0);
         let h = self.h.clamp(0.02, 1.0);
-        Box4 { w, h, x: self.x.clamp(0.0, 1.0 - w), y: self.y.clamp(0.0, 1.0 - h) }
-    }
-    fn crop(&self) -> String {
-        let b = self.clamped();
-        format!("crop=w=iw*{:.5}:h=ih*{:.5}:x=iw*{:.5}:y=ih*{:.5}", b.w, b.h, b.x, b.y)
+        let (x, y) = (self.x.clamp(0.0, 1.0 - w), self.y.clamp(0.0, 1.0 - h));
+        format!("crop=w=iw*{w:.5}:h=ih*{h:.5}:x=iw*{x:.5}:y=ih*{y:.5}")
     }
 }
+
+/// Une sequence de la timeline : un extrait de la source, sa vitesse, son zoom et la transition d'entree.
+#[derive(Deserialize)]
+pub struct SegSpec { pub start: f64, pub end: f64, pub speed: f64, pub zoom: f64, pub anim: bool, pub tr: String, pub trd: f64 }
+
+#[derive(Deserialize)]
+pub struct AudioSpec { pub path: String, pub at: f64, pub vol: f64 }
+
+#[derive(Deserialize)]
+pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, pub start: f64, pub end: f64 }
 
 #[derive(Deserialize)]
 pub struct ShortSpec {
     pub video: String,
-    pub start: f64,
-    pub end: f64,
     pub layout: String,        // "center" | "blur" | "split"
     pub a: Box4,
     pub b: Option<Box4>,
     pub pip_top: bool,
     pub pip_ratio: f64,
-    pub ass: Option<String>,   // sous-titres (format ASS), temps relatifs au debut du clip
+    pub ass: Option<String>,   // sous-titres + textes (ASS), temps = temps de la timeline de sortie
+    pub segs: Vec<SegSpec>,
+    pub main_vol: f64,
+    pub audios: Vec<AudioSpec>,
+    pub stickers: Vec<StickerSpec>,
 }
 
-fn graph(s: &ShortSpec) -> Result<String, String> {
+/// Mise en page 9:16 de la sequence i (entree [i:v], sortie [c{i}]).
+fn composite(s: &ShortSpec, i: usize) -> Result<String, String> {
+    let a = &s.a;
     match s.layout.as_str() {
-        // Plein cadre : la zone choisie remplit tout l'ecran vertical.
-        "center" => Ok(format!("[0:v]{},scale=1080:1920:flags=lanczos,setsar=1[v0]", s.a.crop())),
-        // Fond flou : meme flux zoome et flou (calcule en petit puis agrandi = leger) + zone nette au centre.
+        "center" => Ok(format!("[{i}:v]{},scale=1080:1920:flags=lanczos,setsar=1[c{i}]", a.crop())),
         "blur" => Ok(format!(
-            "[0:v]split=2[a][b];\
-             [a]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,gblur=sigma=5,scale=1080:1920:flags=bilinear,eq=brightness=-0.1[bg];\
-             [b]{},scale=1080:-2:flags=lanczos,setsar=1[fg];\
-             [bg][fg]overlay=(W-w)/2:(H-h)/2[v0]", s.a.crop())),
-        // Split / PiP : zone principale + seconde zone (minimap, HUD...) empilees.
+            "[{i}:v]split=2[a{i}][b{i}];\
+             [a{i}]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,gblur=sigma=5,scale=1080:1920:flags=bilinear,eq=brightness=-0.1[g{i}];\
+             [b{i}]{},scale=1080:-2:flags=lanczos,setsar=1[f{i}];\
+             [g{i}][f{i}]overlay=(W-w)/2:(H-h)/2[c{i}]", a.crop())),
         "split" => {
             let b = s.b.as_ref().ok_or("Seconde zone manquante")?;
             let hb = ((1920.0 * s.pip_ratio.clamp(0.2, 0.5) / 2.0).round() as i32) * 2;
             let ha = 1920 - hb;
-            let stack = if s.pip_top { "[mb][ma]vstack" } else { "[ma][mb]vstack" };
+            let stack = if s.pip_top { format!("[mb{i}][ma{i}]vstack") } else { format!("[ma{i}][mb{i}]vstack") };
             Ok(format!(
-                "[0:v]split=2[a][b];\
-                 [a]{},scale=1080:{ha}:flags=lanczos,setsar=1[ma];\
-                 [b]{},scale=1080:{hb}:flags=lanczos,setsar=1[mb];\
-                 {stack}[v0]", s.a.crop(), b.crop()))
+                "[{i}:v]split=2[a{i}][b{i}];\
+                 [a{i}]{},scale=1080:{ha}:flags=lanczos,setsar=1[ma{i}];\
+                 [b{i}]{},scale=1080:{hb}:flags=lanczos,setsar=1[mb{i}];\
+                 {stack}[c{i}]", a.crop(), b.crop()))
         }
         _ => Err("Mise en page inconnue".into()),
     }
+}
+
+/// Video d'une sequence : mise en page, vitesse, zoom (fixe ou anime), 60 fps -> [sv{i}].
+fn seg_video(s: &ShortSpec, i: usize, g: &SegSpec, len: f64) -> Result<String, String> {
+    let mut f = format!("{};[c{i}]setpts=(PTS-STARTPTS)/{:.4},fps=60", composite(s, i)?, g.speed);
+    if g.zoom > 1.001 {
+        if g.anim {
+            // zoom progressif de x1 vers x{zoom} sur toute la sequence (centre du cadre)
+            f += &format!(",zoompan=z='1+({:.4}-1)*min(1,on/{:.1})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=60",
+                          g.zoom, (len * 60.0).max(1.0));
+        } else {
+            // punch-in fixe
+            f += &format!(",crop=w=trunc(1080/{z:.4}/2)*2:h=trunc(1920/{z:.4}/2)*2,scale=1080:1920:flags=lanczos", z = g.zoom);
+        }
+    }
+    f += &format!(",format=yuv420p,setsar=1[sv{i}]");
+    Ok(f)
+}
+
+fn atempo(speed: f64) -> String {
+    if (speed - 1.0).abs() < 1e-3 { return String::new(); }
+    let (mut s, mut out) = (speed, String::new());
+    while s > 2.0 { out += ",atempo=2.0"; s /= 2.0; }
+    while s < 0.5 { out += ",atempo=0.5"; s *= 2.0; }
+    out + &format!(",atempo={s:.4}")
+}
+
+/// Audio d'une sequence -> [sa{i}] (silence genere si la source n'a pas de piste audio).
+fn seg_audio(i: usize, has_a: bool, speed: f64, len: f64) -> String {
+    if has_a {
+        format!("[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{},asetpts=PTS-STARTPTS[sa{i}]", atempo(speed))
+    } else {
+        format!("anullsrc=r=48000:cl=stereo,atrim=duration={len:.3},asetpts=PTS-STARTPTS[sa{i}]")
+    }
+}
+
+fn trans_name(t: &str) -> Option<&'static str> {
+    Some(match t {
+        "fade" => "fade", "fadeblack" => "fadeblack", "slideleft" => "slideleft", "wipeleft" => "wipeleft",
+        "circleopen" => "circleopen", "zoomin" => "zoomin", "pixelize" => "pixelize",
+        _ => return None,
+    })
 }
 
 fn checked(dir: &PathBuf, video: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -70,6 +121,11 @@ fn checked(dir: &PathBuf, video: &str) -> Result<(PathBuf, PathBuf), String> {
     let src = PathBuf::from(video).canonicalize().map_err(|e| e.to_string())?;
     if !src.starts_with(&root) { return Err("Chemin refuse".into()); }
     Ok((root, src))
+}
+
+async fn has_audio(src: &Path) -> bool {
+    ffmpeg_cmd().args(["-hide_banner", "-i"]).arg(src).stdin(Stdio::null()).output().await
+        .map(|o| String::from_utf8_lossy(&o.stderr).contains("Audio:")).unwrap_or(false)
 }
 
 #[tauri::command]
@@ -87,39 +143,102 @@ pub fn cancel_export() { CANCEL.store(true, Ordering::SeqCst); }
 
 async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String, String> {
     let (root, src) = checked(&dir, &spec.video)?;
-    let dur = spec.end - spec.start;
-    if spec.start < 0.0 || !(1.0..=120.0).contains(&dur) { return Err("Duree invalide".into()); }
+    let n = spec.segs.len();
+    if n == 0 || n > 30 { return Err("Aucune sequence a exporter".into()); }
+    let segs: Vec<SegSpec> = spec.segs.iter().map(|g| SegSpec {
+        start: g.start.max(0.0), end: g.end, speed: g.speed.clamp(0.25, 4.0), zoom: g.zoom.clamp(1.0, 2.5),
+        anim: g.anim, tr: g.tr.clone(), trd: g.trd.clamp(0.0, 1.5),
+    }).collect();
+    if segs.iter().any(|g| !(g.end - g.start >= 0.2 && g.end - g.start <= 180.0)) { return Err("Sequence invalide".into()); }
+    for a in &spec.audios { if !Path::new(&a.path).is_file() { return Err(format!("Fichier audio introuvable : {}", a.path)); } }
+    if spec.stickers.iter().any(|s| s.png.len() > 4_000_000) { return Err("Sticker trop lourd".into()); }
 
+    let has_a = has_audio(&src).await;
+    let lens: Vec<f64> = segs.iter().map(|g| (g.end - g.start) / g.speed).collect();
+
+    // --- graphe : sequences, puis assemblage (coupe franche ou transition) ---
+    let mut parts: Vec<String> = Vec::new();
+    for (i, g) in segs.iter().enumerate() {
+        parts.push(seg_video(&spec, i, g, lens[i])?);
+        parts.push(seg_audio(i, has_a, g.speed, lens[i]));
+    }
+    let (mut cv, mut ca, mut cur) = ("sv0".to_string(), "sa0".to_string(), lens[0]);
+    for i in 1..n {
+        let d = segs[i].trd.min(0.5 * cur.min(lens[i]));
+        match trans_name(&segs[i].tr) {
+            Some(t) if d >= 0.05 => {
+                parts.push(format!("[{cv}][sv{i}]xfade=transition={t}:duration={d:.3}:offset={:.3}[xv{i}]", cur - d));
+                parts.push(format!("[{ca}][sa{i}]acrossfade=d={d:.3}:c1=tri:c2=tri[xa{i}]"));
+                cur += lens[i] - d;
+            }
+            _ => {
+                parts.push(format!("[{cv}][sv{i}]concat=n=2:v=1:a=0,settb=1/60,fps=60[xv{i}]"));
+                parts.push(format!("[{ca}][sa{i}]concat=n=2:v=0:a=1[xa{i}]"));
+                cur += lens[i];
+            }
+        }
+        cv = format!("xv{i}");
+        ca = format!("xa{i}");
+    }
+    let total = cur;
+    if !(1.0..=180.0).contains(&total) { return Err("Duree totale invalide (1 a 180 s)".into()); }
+
+    // --- fichiers temporaires : sous-titres et stickers (lus par nom relatif, cwd = dossier temporaire) ---
+    let tmp = std::env::temp_dir().join("lolclip_export");
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let mut vl = cv.clone();
+    if let Some(a) = spec.ass.as_ref().filter(|a| !a.trim().is_empty()) {
+        std::fs::write(tmp.join("cap.ass"), a).map_err(|e| e.to_string())?;
+        parts.push(format!("[{vl}]ass=cap.ass[va]"));
+        vl = "va".into();
+    }
+    let m = spec.audios.len();
+    for (k, st) in spec.stickers.iter().enumerate() {
+        std::fs::write(tmp.join(format!("stk{k}.png")), &st.png).map_err(|e| e.to_string())?;
+        let (cx, cy) = (st.x.clamp(0.0, 1.0) * 1080.0, st.y.clamp(0.0, 1.0) * 1920.0);
+        parts.push(format!(
+            "[{}:v]scale={:.0}:-1,format=rgba[st{k}];[{vl}][st{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:enable='between(t,{:.3},{:.3})'[vs{k}]",
+            n + m + k, st.w.clamp(40.0, 1080.0), st.start.max(0.0), st.end));
+        vl = format!("vs{k}");
+    }
+    parts.push(format!("[{vl}]format=yuv420p[v]"));
+
+    // --- audio : piste principale (volume) + pistes additionnelles (decalage + volume), melangees ---
+    parts.push(format!("[{ca}]volume={:.3}[am]", spec.main_vol.clamp(0.0, 2.0)));
+    let mut mix = String::from("[am]");
+    for (j, a) in spec.audios.iter().enumerate() {
+        let ms = (a.at.max(0.0) * 1000.0) as i64;
+        parts.push(format!(
+            "[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={ms}|{ms},volume={:.3}[ax{j}]",
+            n + j, a.vol.clamp(0.0, 2.0)));
+        mix += &format!("[ax{j}]");
+    }
+    if m > 0 { parts.push(format!("{mix}amix=inputs={}:duration=first:normalize=0[aout]", m + 1)); }
+    else { parts.push("[am]anull[aout]".into()); }
+
+    // --- commande ---
     let out_dir = root.join("Shorts");
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let out = out_dir.join(format!("short_{ts}.mp4"));
 
-    // Le fichier de sous-titres est lu par nom relatif (cwd = dossier temporaire) : pas d'echappement de chemin.
-    let tmp = std::env::temp_dir().join("lolclip_export");
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let sub = match &spec.ass {
-        Some(a) if !a.trim().is_empty() => {
-            std::fs::write(tmp.join("cap.ass"), a).map_err(|e| e.to_string())?;
-            "ass=cap.ass,"
-        }
-        _ => "",
-    };
-    let vf = format!("{};[v0]{sub}fps=60,format=yuv420p[v]", graph(&spec)?);
-
-    let mut child = ffmpeg_cmd()
-        .current_dir(&tmp)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats",
-               "-ss", &format!("{:.3}", spec.start), "-t", &format!("{dur:.3}"), "-i"]).arg(&src)
-        .arg("-filter_complex").arg(&vf)
-        .args(["-map", "[v]", "-map", "0:a?", "-c:a", "aac", "-b:a", "192k"])
+    let mut cmd = ffmpeg_cmd();
+    cmd.current_dir(&tmp).args(["-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats"]);
+    for g in &segs {
+        cmd.args(["-ss", &format!("{:.3}", g.start), "-t", &format!("{:.3}", g.end - g.start), "-i"]).arg(&src);
+    }
+    for a in &spec.audios { cmd.arg("-i").arg(&a.path); }
+    for k in 0..spec.stickers.len() {
+        cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{total:.3}"), "-i"]).arg(format!("stk{k}.png"));
+    }
+    cmd.arg("-filter_complex").arg(parts.join(";"))
+        .args(["-map", "[v]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
         .args(export_encoder())
         .args(["-b:v", "14000k", "-colorspace", "bt709", "-color_primaries", "bt709",
-               "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart"])
+               "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart", "-t", &format!("{total:.3}")])
         .arg(&out)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn().map_err(|e| e.to_string())?;
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
 
     let err_task = {
         let mut e = child.stderr.take();
@@ -139,7 +258,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
         }
         if let Some(v) = l.strip_prefix("out_time_us=").or_else(|| l.strip_prefix("out_time_ms=")) {
             if let Ok(us) = v.trim().parse::<f64>() {
-                let _ = app.emit("export-progress", (us / 1e6 / dur).clamp(0.0, 1.0));
+                let _ = app.emit("export-progress", (us / 1e6 / total).clamp(0.0, 1.0));
             }
         }
     }

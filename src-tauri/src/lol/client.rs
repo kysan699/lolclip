@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde_json::Value;
+use crate::models::PlayerInfo;
 use std::time::Duration;
 
 const BASE: &str = "https://127.0.0.1:2999/liveclientdata";
@@ -41,6 +42,17 @@ impl LiveClient {
     pub async fn active_player(&self) -> Result<String> {
         let v = self.get("activeplayername").await?;
         v.as_str().map(str::to_owned).ok_or_else(|| anyhow!("joueur actif introuvable"))
+    }
+
+    /// Tous les joueurs de la partie : pseudo -> champion + equipe (pour afficher des noms de champions).
+    pub async fn roster(&self) -> Result<Vec<PlayerInfo>> {
+        let v = self.get("playerlist").await?;
+        Ok(v.as_array().map(|a| a.iter().map(|p| PlayerInfo {
+            name: ["riotIdGameName", "riotId", "summonerName"].iter()
+                .find_map(|k| p[*k].as_str().filter(|s| !s.is_empty())).unwrap_or("").to_string(),
+            champion: p["championName"].as_str().unwrap_or("?").to_string(),
+            team: p["team"].as_str().unwrap_or("").to_string(),
+        }).collect()).unwrap_or_default())
     }
 
     pub async fn snapshot(&self, me: &str) -> Result<Snapshot> {

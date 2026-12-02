@@ -1,9 +1,9 @@
 use std::{path::PathBuf, process::{Command as StdCommand, Stdio}, time::{SystemTime, UNIX_EPOCH}};
 use tauri::State;
-use crate::{recorder::ffmpeg_cmd, AppState};
+use crate::{recorder::{export_encoder, ffmpeg_cmd}, AppState};
 
 #[tauri::command]
-pub async fn export_clip(state: State<'_, AppState>, video: String, start: f64, end: f64) -> Result<String, String> {
+pub async fn export_clip(state: State<'_, AppState>, video: String, start: f64, end: f64, precise: Option<bool>) -> Result<String, String> {
     if !(end > start && start >= 0.0) { return Err("Plage invalide".into()); }
     let root = state.dir.canonicalize().map_err(|e| e.to_string())?;
     let src = PathBuf::from(video).canonicalize().map_err(|e| e.to_string())?;
@@ -14,12 +14,21 @@ pub async fn export_clip(state: State<'_, AppState>, video: String, start: f64, 
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let out = out_dir.join(format!("clip_{ts}.mp4"));
 
-    // -c copy : aucun re-encodage, export instantane (precision ~1 s, sur image-cle)
-    let st = ffmpeg_cmd()
-        .args(["-y", "-v", "error", "-ss", &format!("{start:.3}"), "-i"]).arg(&src)
-        .args(["-t", &format!("{:.3}", end - start), "-c", "copy",
-               "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"])
-        .arg(&out).stdout(Stdio::null()).stderr(Stdio::null())
+    let mut c = ffmpeg_cmd();
+    if precise.unwrap_or(false) {
+        // Mode precis : re-encodage materiel, coupe exacte a l'image pres.
+        c.args(["-y", "-v", "error", "-ss", &format!("{start:.3}"), "-i"]).arg(&src)
+            .args(["-t", &format!("{:.3}", end - start)])
+            .args(export_encoder())
+            .args(["-b:v", "14000k", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                   "-color_range", "tv", "-c:a", "copy", "-movflags", "+faststart"]);
+    } else {
+        // Mode rapide : -c copy, instantane (coupe sur image-cle, ~0,5 s).
+        c.args(["-y", "-v", "error", "-ss", &format!("{start:.3}"), "-i"]).arg(&src)
+            .args(["-t", &format!("{:.3}", end - start), "-c", "copy",
+                   "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+    }
+    let st = c.arg(&out).stdout(Stdio::null()).stderr(Stdio::null())
         .status().await.map_err(|e| e.to_string())?;
     if st.success() { Ok(out.to_string_lossy().into_owned()) } else { Err(format!("ffmpeg a echoue ({st})")) }
 }

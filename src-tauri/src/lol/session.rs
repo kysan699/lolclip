@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use tauri::{AppHandle, Emitter};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
-use super::{client::{LiveClient, Snapshot}, events::classify, process::Watcher};
+use super::{client::{same_player, LiveClient, Snapshot}, events::classify, process::Watcher};
 use crate::{models::{AudioMode, GameMeta, Settings}, recorder::{self, Recorder, RecorderConfig}};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -39,6 +39,8 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
         sleep(POLL).await;
     }
     let me = api.active_player().await?;
+    let players = api.roster().await.unwrap_or_default();
+    let my_team = players.iter().find(|p| same_player(&p.name, &me)).map(|p| p.team.clone());
 
     // 2. Demarrer l'enregistrement et calibrer temps de jeu -> temps video
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -93,7 +95,7 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
     let meta = GameMeta {
         id: id.clone(), video: video.to_string_lossy().into_owned(), started_at, duration,
         champion: snap.champion, kills: snap.kills, deaths: snap.deaths, assists: snap.assists,
-        result, events,
+        result, events, players, my_team,
     };
     std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec_pretty(&meta)?)?;
     let _ = app.emit("game-saved", &id);

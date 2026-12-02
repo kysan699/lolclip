@@ -1,12 +1,14 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openEditor, closeEditor, isEditorOpen, EdGame } from "./editor";
+import { label } from "./labels";
 import "./style.css";
 
 type Kind = "kill" | "death" | "assist" | "dragon" | "baron" | "herald" | "turret" | "inhibitor" | "multikill";
-interface Ev { kind: Kind; game_time: number; video_time: number; mine: boolean; detail?: string | null }
+interface Ev { kind: Kind; game_time: number; video_time: number; mine: boolean; detail?: string | null; killer?: string | null; victim?: string | null }
 interface Game { id: string; video: string; started_at: number; duration: number; champion: string;
-  kills: number; deaths: number; assists: number; result?: string | null; events: Ev[] }
+  kills: number; deaths: number; assists: number; result?: string | null; events: Ev[];
+  players?: { name: string; champion: string; team: string }[]; my_team?: string | null }
 interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean }
 type Page = "games" | "clips" | "editor" | "settings";
 
@@ -143,7 +145,7 @@ function askDelete(g: Game) {
   };
 }
 
-/* ---- Detail d'une partie : lecteur ---- */
+/* ---- Detail d'une partie : lecteur + decoupage precis ---- */
 const FPS = 60;
 const SVG = (d: string) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">${d}</svg>`;
 const I = {
@@ -155,10 +157,26 @@ const I = {
 };
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
 let volume = Number(localStorage.getItem("vol") ?? 1), muted = localStorage.getItem("muted") === "1";
+let vw = { a: 0, b: 1 };                    // fenetre visible de la timeline (zoom)
+let previewing = false, dragging = false, dragMode: "" | "scrub" | "in" | "out" = "", pend: number | null = null;
+let precise = localStorage.getItem("precise") === "1", loopPrev = localStorage.getItem("loop") !== "0";
+const px = (t: number) => (t - vw.a) / Math.max(0.001, vw.b - vw.a);
+const fmtp = (t: number) => { const c = Math.round(Math.max(0, t) * 100); return `${Math.floor(c / 6000)}:${String(Math.floor((c % 6000) / 100)).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`; };
+
+const ui = (t = v.currentTime) => {
+  $("#time").textContent = `${fmt(t)} / ${fmt(dur())}`;
+  $("#prog").style.width = `${clamp(px(t), 0, 1) * 100}%`;
+};
+const redraw = () => { drawMarks(); drawTrim(); ui(); };
 
 function openGame(g: Game) {
-  cur = g; tIn = tOut = null;
+  cur = g; tIn = tOut = null; previewing = false; vw = { a: 0, b: g.duration || 1 };
   const pg = $("#page");
+  const nudgeRow = (w: "in" | "out", name: string) => `
+    <div class="trow"><b>${name}</b><span class="tv" id="t${w}">—</span>
+      <button class="btn s" data-n="${w}:-1">−1 s</button><button class="btn s" data-n="${w}:-f">−1 img</button>
+      <button class="btn s" data-n="${w}:f">+1 img</button><button class="btn s" data-n="${w}:1">+1 s</button>
+      <span class="sp"></span><button class="btn s" id="go${w}">Aller au point</button><button class="btn s" id="set${w}">Définir ici (${w === "in" ? "I" : "O"})</button></div>`;
   pg.innerHTML = `
     <button class="back" id="back">← Retour aux parties</button>
     <div class="head">${avatar(g, "sm")}<h1>${esc(g.champion)}</h1>
@@ -168,7 +186,7 @@ function openGame(g: Game) {
         <div class="pc" id="pc">
           <video id="v" preload="auto"></video>
           <div class="ctl">
-            <div id="tl"><div id="trim"></div><div id="prog"></div><div id="marks"></div></div>
+            <div id="tl"><div id="trim"><span class="th l" title="Début du clip"></span><span class="th r" title="Fin du clip"></span></div><div id="prog"></div><div id="marks"></div></div>
             <div class="crow">
               <button class="ib" id="play" title="Lecture / Pause (Espace)"></button>
               <button class="ib" id="bk" title="Image précédente ( , )">${I.bk}</button>
@@ -181,14 +199,21 @@ function openGame(g: Game) {
             </div>
           </div>
         </div>
-        <div class="ctrl">${CHIPS.map(([c, l]) => `<button class="chip ${shown.has(c) ? "on" : ""}" data-c="${c}">${l}</button>`).join("")}</div>
-        <div class="clipbar">
-          <span>Clip : <b id="range">non défini</b></span><span class="sp"></span>
-          <button class="btn" id="setin">Début</button><button class="btn" id="setout">Fin</button>
-          <button class="btn" id="vert">Éditeur vertical 9:16</button>
-          <button class="btn pri" id="export">Créer le clip</button>
+        <div class="zrow"><span class="mu">Zoom de la timeline</span>
+          <button class="btn s" id="zout">−</button><button class="btn s" id="zin">+</button>
+          <button class="btn s" id="zall">Tout</button><button class="btn s" id="zsel">Sur le clip</button>
+          <span class="sp"></span><div class="ctrl" style="margin:0">${CHIPS.map(([c, l]) => `<button class="chip ${shown.has(c) ? "on" : ""}" data-c="${c}">${l}</button>`).join("")}</div></div>
+        <div class="trim">
+          ${nudgeRow("in", "Début")}${nudgeRow("out", "Fin")}
+          <div class="trow"><span>Durée <b id="tdur" class="tv">—</b></span><span class="sp"></span>
+            <label class="chk"><input type="checkbox" id="loopc"> Boucle</label>
+            <button class="btn" id="prev">Aperçu (P)</button>
+            <div class="seg" title="Rapide : instantané, coupe sur image-clé (~0,5 s). Précis : ré-encodage, coupe à l'image près.">
+              <button data-pm="0">Rapide</button><button data-pm="1">Précis</button></div>
+            <button class="btn" id="vert">Éditeur 9:16</button>
+            <button class="btn pri" id="export">Créer le clip</button></div>
         </div>
-        <p class="hint">Espace lecture · ← → ±5 s · J L ±10 s · , ; image par image · ↑ ↓ volume · M muet · F plein écran · N B moment suivant / précédent · I O E clip</p>
+        <p class="hint">Molette sur la timeline = zoom · glisse les poignées bleues · I / O début / fin · P aperçu · E créer · Espace lecture · ← → ±5 s · Maj+← → image par image · ↑ ↓ volume · F plein écran · N B moment suivant / précédent</p>
       </section>
       <aside class="evs" id="evs"></aside>
     </div>`;
@@ -199,74 +224,87 @@ function openGame(g: Game) {
   v.src = convertFileSrc(g.video);
   const pc = $("#pc"), tl = $("#tl"), vol = $<HTMLInputElement>("#vol"), spd = $<HTMLSelectElement>("#spd");
 
-  /* affichage */
-  const ui = (t = v.currentTime) => {
-    $("#time").textContent = `${fmt(t)} / ${fmt(dur())}`;
-    $("#prog").style.width = `${clamp(t / dur(), 0, 1) * 100}%`;
-  };
+  /* lecture + apercu de la selection */
   const icon = () => ($("#play").innerHTML = v.paused ? I.play : I.pause);
   let raf = 0;
-  const loop = () => { ui(); raf = v.paused ? 0 : requestAnimationFrame(loop); };
+  const loop = () => {
+    ui(); follow();
+    if (previewing && tOut !== null && v.currentTime >= tOut) {
+      if (loopPrev) v.currentTime = tIn ?? 0; else { previewing = false; v.pause(); }
+    }
+    raf = v.paused ? 0 : requestAnimationFrame(loop);
+  };
   v.onplay = () => { icon(); cancelAnimationFrame(raf); raf = requestAnimationFrame(loop); };
-  v.onpause = () => { icon(); ui(); };
+  v.onpause = () => { icon(); ui(); if (!dragging) previewing = false; };
   v.onseeked = v.onloadedmetadata = v.ontimeupdate = () => { if (!dragging) ui(); };
   icon();
-
-  /* lecture */
-  $("#play").onclick = togglePlay; v.onclick = togglePlay;
-  v.ondblclick = toggleFs; $("#fs").onclick = toggleFs;
+  $("#play").onclick = togglePlay; v.onclick = togglePlay; v.ondblclick = toggleFs; $("#fs").onclick = toggleFs;
   $("#bk").onclick = () => step(-1); $("#fw").onclick = () => step(1);
 
-  /* volume (memorise) */
-  const applyVol = () => {
-    v.volume = volume; v.muted = muted || volume === 0; vol.value = String(muted ? 0 : volume);
-    $("#mute").innerHTML = v.muted ? I.mute : I.vol;
-  };
-  vol.oninput = () => { volume = Number(vol.value); muted = false; save(); applyVol(); };
+  /* volume (memorise) et vitesse */
+  vol.oninput = () => { volume = Number(vol.value); muted = false; save(); applyVolume(); };
   vol.onchange = () => vol.blur();
-  $("#mute").onclick = toggleMute;
-  applyVol();
-
-  /* vitesse */
+  $("#mute").onclick = toggleMute; applyVolume();
   spd.onchange = () => { v.playbackRate = Number(spd.value); spd.blur(); };
 
-  /* barre de progression : scrubbing fluide (un seek a la fois, synchronise sur l'ecran) */
-  let dragging = false, pend: number | null = null;
-  const pump = () => {
-    if (pend !== null && !v.seeking) { v.currentTime = pend; pend = null; }
-    if (dragging || pend !== null) requestAnimationFrame(pump);
-  };
-  const at = (e: PointerEvent) => {
-    const r = tl.getBoundingClientRect();
-    pend = clamp((e.clientX - r.left) / r.width, 0, 1) * dur();
-    ui(pend);
+  /* timeline : scrubbing fluide, poignees de debut / fin, zoom molette */
+  const tAtX = (x: number) => { const r = tl.getBoundingClientRect(); return vw.a + clamp((x - r.left) / r.width, 0, 1) * (vw.b - vw.a); };
+  const mv = (e: PointerEvent) => {
+    const t = tAtX(e.clientX);
+    if (dragMode === "in") { tIn = clamp(t, 0, (tOut ?? dur()) - 0.05); pend = tIn; drawTrim(); }
+    else if (dragMode === "out") { tOut = clamp(t, (tIn ?? 0) + 0.05, dur()); pend = Math.max(0, tOut - 1 / FPS); drawTrim(); }
+    else pend = t;
+    ui(pend ?? t); requestAnimationFrame(pump);
   };
   tl.onpointerdown = e => {
-    if ((e.target as HTMLElement).closest(".mk")) return;
-    dragging = true; tl.setPointerCapture(e.pointerId); at(e); requestAnimationFrame(pump);
+    const tg = e.target as HTMLElement; if (tg.closest(".mk")) return;
+    dragging = true; previewing = false;
+    dragMode = tg.classList.contains("th") ? (tg.classList.contains("l") ? "in" : "out") : "scrub";
+    tl.setPointerCapture(e.pointerId); mv(e);
   };
-  tl.onpointermove = e => { if (dragging) at(e); };
-  tl.onpointerup = tl.onpointercancel = () => { dragging = false; };
+  tl.onpointermove = e => { if (dragging) mv(e); };
+  tl.onpointerup = tl.onpointercancel = () => { dragging = false; dragMode = ""; };
+  tl.onwheel = e => { e.preventDefault(); zoomBy(e.deltaY < 0 ? 0.8 : 1.25, tAtX(e.clientX)); };
+  $("#zin").onclick = () => zoomBy(0.6, v.currentTime); $("#zout").onclick = () => zoomBy(1.6, v.currentTime);
+  $("#zall").onclick = () => { vw = { a: 0, b: dur() }; redraw(); }; $("#zsel").onclick = zoomSel;
 
   /* plein ecran : controles masques apres 2,5 s d'inactivite */
   let idle = 0;
   pc.onmousemove = () => { pc.classList.remove("idle"); clearTimeout(idle); idle = window.setTimeout(() => pc.classList.add("idle"), 2500); };
   pc.onfullscreenchange = () => pc.classList.toggle("fs", document.fullscreenElement === pc);
 
+  /* decoupage : points d'entree / sortie, ajustement fin, apercu, mode d'export */
   document.querySelectorAll<HTMLElement>(".chip").forEach(b => (b.onclick = () => {
     const c = b.dataset.c!;
     shown.has(c) ? shown.delete(c) : shown.add(c);
     b.classList.toggle("on", shown.has(c));
     drawMarks(); drawEvents();
   }));
-  $("#setin").onclick = setIn; $("#setout").onclick = setOut; $("#export").onclick = () => doExport();
+  document.querySelectorAll<HTMLElement>("[data-n]").forEach(b => (b.onclick = () => {
+    const [w, d] = b.dataset.n!.split(":");
+    nudge(w as "in" | "out", d === "f" ? 1 / FPS : d === "-f" ? -1 / FPS : Number(d));
+  }));
+  $("#setin").onclick = setIn; $("#setout").onclick = setOut;
+  $("#goin").onclick = () => { if (tIn !== null) { v.pause(); v.currentTime = tIn; } };
+  $("#goout").onclick = () => { if (tOut !== null) { v.pause(); v.currentTime = Math.max(0, tOut - 1 / FPS); } };
+  $("#prev").onclick = startPreview;
+  const lc = $<HTMLInputElement>("#loopc"); lc.checked = loopPrev;
+  lc.onchange = () => { loopPrev = lc.checked; localStorage.setItem("loop", loopPrev ? "1" : "0"); };
+  const pm = () => document.querySelectorAll<HTMLElement>("[data-pm]").forEach(b => b.classList.toggle("on", (b.dataset.pm === "1") === precise));
+  document.querySelectorAll<HTMLElement>("[data-pm]").forEach(b => (b.onclick = () => { precise = b.dataset.pm === "1"; localStorage.setItem("precise", precise ? "1" : "0"); pm(); }));
+  pm();
+  $("#export").onclick = () => doExport();
   $("#vert").onclick = () => {
     const t = v.currentTime; v.pause(); v.removeAttribute("src"); v.load(); cur = null;
-    openEditor(g, { toast, back: () => openGame(g), changed: () => { refresh(); } }, tIn ?? Math.max(0, t - 8));
+    openEditor(g as EdGame, { toast, back: () => openGame(g), changed: () => { refresh(); } }, tIn ?? Math.max(0, t - 8));
   };
   drawMarks(); drawEvents(); drawTrim();
 }
 
+function pump() {
+  if (pend !== null && !v.seeking) { v.currentTime = pend; pend = null; }
+  if (dragging || pend !== null) requestAnimationFrame(pump);
+}
 const save = () => { localStorage.setItem("vol", String(volume)); localStorage.setItem("muted", muted ? "1" : "0"); };
 function applyVolume() {
   v.volume = volume; v.muted = muted || volume === 0;
@@ -284,47 +322,85 @@ function jump(dir: 1 | -1) {
   const e = dir === 1 ? evs.find(x => x.video_time - 3 > t + 0.5) : [...evs].reverse().find(x => x.video_time - 3 < t - 1.5);
   if (e) v.currentTime = Math.max(0, e.video_time - 3);
 }
+
+/* zoom de la timeline */
+function zoomBy(f: number, pivot: number) {
+  const len = vw.b - vw.a, nl = clamp(len * f, Math.min(5, dur()), dur());
+  const a = clamp(pivot - (pivot - vw.a) * (nl / len), 0, dur() - nl);
+  vw = { a, b: a + nl }; redraw();
+}
+function zoomSel() {
+  if (tIn === null || tOut === null) return toast("Place d'abord un début et une fin.");
+  const pad = Math.max(2, (tOut - tIn) * 0.25);
+  const a = clamp(tIn - pad, 0, dur()), b = clamp(tOut + pad, 0, dur());
+  vw = { a, b: Math.max(b, a + 1) }; redraw();
+}
+function follow() {
+  if (v.paused || vw.b - vw.a >= dur() - 0.01) return;
+  const t = v.currentTime;
+  if (t < vw.a || t > vw.b) { const len = vw.b - vw.a, a = clamp(t - len * 0.15, 0, dur() - len); vw = { a, b: a + len }; redraw(); }
+}
+
+/* points d'entree / sortie */
 function setIn() { tIn = v.currentTime; if (tOut !== null && tOut <= tIn) tOut = null; drawTrim(); }
 function setOut() { tOut = v.currentTime; if (tIn !== null && tIn >= tOut) tIn = null; drawTrim(); }
-const tip = (e: Ev) => `${LABEL[e.kind]}${e.detail ? " · " + e.detail : ""} · ${fmt(e.video_time)}`;
+function nudge(w: "in" | "out", d: number) {
+  v.pause(); previewing = false;
+  if (w === "in") { tIn = clamp((tIn ?? v.currentTime) + d, 0, (tOut ?? dur()) - 0.05); v.currentTime = tIn; }
+  else { tOut = clamp((tOut ?? v.currentTime) + d, (tIn ?? 0) + 0.05, dur()); v.currentTime = Math.max(0, tOut - 1 / FPS); }
+  drawTrim();
+}
+function startPreview() {
+  if (tIn === null || tOut === null) return toast("Place un début (I) et une fin (O) pour lancer l'aperçu.");
+  previewing = true; v.currentTime = tIn; v.play();
+}
+function selectAround(t: number) {   // bouton "Clip" d'un moment fort : selectionne, zoome, lance l'apercu
+  tIn = Math.max(0, t - 8); tOut = Math.min(dur(), t + 4);
+  zoomSel(); startPreview();
+}
+
+const tip = (e: Ev) => { const l = label(cur!, e); return `${l.title}${l.sub ? " · " + l.sub : ""} · ${fmt(e.video_time)}`; };
 
 function drawMarks() {
-  const d = dur();
-  $("#marks").innerHTML = visible().map(e =>
-    `<button class="mk ${cat(e.kind)}${e.mine ? "" : " dim"}" style="left:${(e.video_time / d) * 100}%" data-t="${e.video_time}" title="${esc(tip(e))}"></button>`).join("");
+  $("#marks").innerHTML = visible().filter(e => px(e.video_time) >= -0.01 && px(e.video_time) <= 1.01).map(e =>
+    `<button class="mk ${cat(e.kind)}${e.mine ? "" : " dim"}" style="left:${px(e.video_time) * 100}%" data-t="${e.video_time}" title="${esc(tip(e))}"></button>`).join("");
   document.querySelectorAll<HTMLElement>(".mk").forEach(m => (m.onclick = () => { v.currentTime = Math.max(0, Number(m.dataset.t) - 3); }));
 }
 
 function drawEvents() {
   const evs = visible();
-  $("#evs").innerHTML = `<h3>Moments forts (${evs.length})</h3>` + (evs.length ? evs.map((e, i) => `
-    <div class="ev ${cat(e.kind)}"><i></i>
-      <button class="go" data-i="${i}"><b>${LABEL[e.kind]}</b>${e.detail ? `<small>${esc(e.detail)}</small>` : ""}</button>
+  $("#evs").innerHTML = `<h3>Moments forts (${evs.length})</h3>` + (evs.length ? evs.map((e, i) => {
+    const l = label(cur!, e);
+    return `<div class="ev ${cat(e.kind)}"><i></i>
+      <button class="go" data-i="${i}"><b>${esc(l.title)}</b>${l.sub ? `<small>${esc(l.sub)}</small>` : ""}</button>
       <span class="t">${fmt(e.video_time)}</span>
-      <button class="clipit" data-i="${i}" title="Clip de 12 s autour de ce moment">Clip</button>
-    </div>`).join("") : `<p class="hint" style="padding:10px">Aucun événement.</p>`);
+      <button class="clipit" data-i="${i}" title="Sélectionne 8 s avant et 4 s après, puis lance l'aperçu">Clip</button>
+    </div>`;
+  }).join("") : `<p class="hint" style="padding:10px">Aucun événement.</p>`);
   document.querySelectorAll<HTMLElement>(".ev .go").forEach(b => (b.onclick = () => { v.currentTime = Math.max(0, evs[+b.dataset.i!].video_time - 3); v.play(); }));
-  document.querySelectorAll<HTMLElement>(".ev .clipit").forEach(b => (b.onclick = () => {
-    const t = evs[+b.dataset.i!].video_time;
-    doExport(Math.max(0, t - 8), Math.min(dur(), t + 4));
-  }));
+  document.querySelectorAll<HTMLElement>(".ev .clipit").forEach(b => (b.onclick = () => selectAround(evs[+b.dataset.i!].video_time)));
 }
 
 function drawTrim() {
   const el = $("#trim"), d = dur();
-  if (tIn === null && tOut === null) { el.style.display = "none"; $("#range").textContent = "non défini"; return; }
-  const a = tIn ?? 0, b = tOut ?? d;
-  el.style.display = "block"; el.style.left = `${(a / d) * 100}%`; el.style.width = `${(Math.max(0, b - a) / d) * 100}%`;
-  $("#range").textContent = `${tIn !== null ? fmt(tIn) : "…"} → ${tOut !== null ? fmt(tOut) : "…"}` + (tIn !== null && tOut !== null ? ` (${Math.round(tOut - tIn)} s)` : "");
+  $("#tin").textContent = tIn === null ? "—" : fmtp(tIn);
+  $("#tout").textContent = tOut === null ? "—" : fmtp(tOut);
+  $("#tdur").textContent = tIn !== null && tOut !== null ? `${(tOut - tIn).toFixed(2)} s` : "—";
+  if (tIn === null && tOut === null) { el.style.display = "none"; return; }
+  const a = px(tIn ?? 0), b = px(tOut ?? d);
+  el.style.display = "block"; el.style.left = `${a * 100}%`; el.style.width = `${(b - a) * 100}%`;
 }
 
 async function doExport(a = tIn, b = tOut) {
   if (!cur || a === null || b === null || b <= a) return toast("Place un début (I) et une fin (O) avant de créer le clip.");
+  const btn = document.querySelector<HTMLButtonElement>("#export"); if (btn) btn.disabled = true;
+  if (precise) toast("Export précis en cours…");
   try {
-    const path = await invoke<string>("export_clip", { video: cur.video, start: a, end: b });
-    toast("Clip créé", path);
-    refresh(); // le clip est tout de suite disponible dans l'onglet Éditeur
+    const path = await invoke<string>("export_clip", { video: cur.video, start: a, end: b, precise });
+    toast(precise ? "Clip précis créé" : "Clip créé", path);
+    refresh(); // disponible tout de suite dans les onglets Clips et Editeur
   } catch (e) { toast("Échec du clip : " + String(e)); }
+  if (btn) btn.disabled = false;
 }
 
 /* ---- Page Clips ---- */
@@ -436,8 +512,8 @@ document.addEventListener("keydown", e => {
   const k = e.key.toLowerCase();
   const setVol = (d: number) => { volume = clamp(volume + d, 0, 1); muted = false; save(); applyVolume(); };
   if (k === " " || k === "k") { e.preventDefault(); togglePlay(); }
-  else if (k === "arrowleft") { e.preventDefault(); seekBy(-5); }
-  else if (k === "arrowright") { e.preventDefault(); seekBy(5); }
+  else if (k === "arrowleft") { e.preventDefault(); e.shiftKey ? step(-1) : seekBy(-5); }
+  else if (k === "arrowright") { e.preventDefault(); e.shiftKey ? step(1) : seekBy(5); }
   else if (k === "j") seekBy(-10);
   else if (k === "l") seekBy(10);
   else if (k === "arrowup") { e.preventDefault(); setVol(0.05); }
@@ -450,6 +526,7 @@ document.addEventListener("keydown", e => {
   else if (k === "b") jump(-1);
   else if (k === "i") setIn();
   else if (k === "o") setOut();
+  else if (k === "p") startPreview();
   else if (k === "e") doExport();
 });
 
