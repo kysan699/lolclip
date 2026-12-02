@@ -10,13 +10,16 @@ export interface Ctx { toast: (m: string, path?: string) => void; back: () => vo
 interface Box { x: number; y: number; w: number; h: number }
 interface Seg { s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
 interface Cap { s: number; e: number; t: string }
+interface Aud { path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
+interface Ovl { path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
+interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
+interface Preset { name: string; layout: Layout; A: Box; B: Box; pipTop: boolean; pipRatio: number }
 interface Txt { t: string; x: number; y: number; s: number; e: number; size: number; color: string }
 interface Stk { emoji: string; x: number; y: number; size: number; s: number; e: number }
-interface Aud { path: string; name: string; at: number; vol: number; dur: number; el: HTMLAudioElement }
 interface Style { font: string; size: number; color: string; hl: string; outline: string; outlineW: number; shadow: number; anim: "none" | "word" | "highlight"; pos: number }
 type Layout = "center" | "blur" | "split";
 type K = "A" | "B";
-type Kind = "txt" | "stk" | "aud" | "cap";
+type Kind = "txt" | "stk" | "aud" | "cap" | "ovl";
 type Sel = { k: Kind; i: number } | null;
 
 export const isEditorOpen = () => alive;
@@ -32,12 +35,14 @@ const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu"], 
   ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
 const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
 const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
-const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["text", "Texte"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
+const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["media", "Médias"], ["text", "Texte"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
+const VEXT = ["mp4", "mov", "webm", "mkv", "m4v"], AEXT = ["mp3", "wav", "ogg", "m4a", "aac", "flac"];
 
 let alive = false, g: EdGame, ctx: Ctx, v: HTMLVideoElement, cv: CanvasRenderingContext2D, tc: CanvasRenderingContext2D, bg: CanvasRenderingContext2D, cvEl: HTMLCanvasElement;
 let SW = 1920, SH = 1080, layout: Layout = "blur", boxes: Record<K, Box>, active: K = "A", pipTop = true, pipRatio = 0.35, tab = "seq";
 let segs: Seg[] = [], sel = 0, ci = 0, cursor = 0, starts: number[] = [], lens: number[] = [], total = 0;
-let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] = [], stks: Stk[] = [], auds: Aud[] = [], mainVol = 1;
+let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] = [], stks: Stk[] = [], auds: Aud[] = [], ovls: Ovl[] = [], mainVol = 1;
+let lib: Lib[] = [], safe = localStorage.getItem("vsafe") === "1", unl2: UnlistenFn | null = null;
 let style: Style = { ...DEF }, selItem: Sel = null, dirty = true, raf = 0, exporting = false, dragO = false;
 let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
 const dur = () => g.duration || 1;
@@ -82,7 +87,8 @@ function resetBoxes() {
 export function openEditor(game: EdGame, c: Ctx, at = 0) {
   closeEditor();
   g = game; ctx = c; alive = true; layout = "blur"; active = "A"; tab = "seq";
-  peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true;
+  peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1;
+  try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; } sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true;
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
   const s0 = Math.max(0, g.duration ? Math.min(at, g.duration - 3) : at);
   segs = [{ s: s0, e: g.duration ? Math.min(g.duration, s0 + 30) : s0 + 30, speed: 1, zoom: 1, anim: false, tr: "fade", trd: 0.4 }];
@@ -110,7 +116,9 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
         <p class="hint">Espace lecture · S scinder · Suppr supprimer · I / O début / fin de la séquence · M marqueur · ← → ±1 s · , ; image par image. Les transitions et le ralenti sont appliqués à l'export (l'aperçu montre des coupes franches).</p>
       </section>
       <aside class="edr">
-        <canvas id="cv" width="${W}" height="${H}"></canvas>
+        <div class="edrow"><button class="btn s" id="safeb" title="Affiche l'emplacement des boutons TikTok / Shorts / Reels">Zone de sécurité</button><span class="mu">Glisse / molette sur l'aperçu = cadrer</span></div>
+        <div class="cvw"><canvas id="cv" width="${W}" height="${H}"></canvas>
+          <div id="safe"><i class="sz t">Barre du haut</i><i class="sz r">Boutons</i><i class="sz b">Légende · musique</i></div></div>
         <button class="btn pri wide" id="eexp">Exporter le Short</button>
         <div class="prog" id="eprog" hidden><div id="ebar"></div><span id="epct">0 %</span><button class="btn s" id="ecan">Annuler</button></div>
         <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<button data-t="${k}">${l}</button>`).join("")}</div>
@@ -133,12 +141,15 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   };
   v.onseeked = () => { dirty = true; };
   v.onplay = () => { $("#eplay").textContent = "Pause"; };
-  v.onpause = () => { $("#eplay").textContent = "Lecture"; dirty = true; auds.forEach(a => a.el.pause()); };
+  v.onpause = () => { $("#eplay").textContent = "Lecture"; dirty = true; auds.forEach(a => a.el.pause()); ovls.forEach(o => o.el.pause()); };
 
   $("#eback").onclick = () => { closeEditor(); ctx.back(); };
   $("#eplay").onclick = togglePlay; v.onclick = togglePlay;
-  $("#splitb").onclick = splitSeg; $("#delb").onclick = deleteSel; $("#addb").onclick = addSeg;
+  $("#splitb").onclick = splitAtCursor; $("#delb").onclick = deleteSel; $("#addb").onclick = addSeg;
   $("#mk").onclick = addMarker; $("#pk").onclick = detect;
+  const sb = $("#safeb"), applySafe = () => { $("#safe").classList.toggle("on", safe); sb.classList.toggle("on", safe); };
+  sb.onclick = () => { safe = !safe; localStorage.setItem("vsafe", safe ? "1" : "0"); applySafe(); }; applySafe();
+  listen<{ paths: string[] }>("tauri://drag-drop", e => { if (alive) importPaths(e.payload.paths ?? []); }).then(u => { if (alive) unl2 = u; else u(); });
   $("#eexp").onclick = exportNow; $("#ecan").onclick = () => invoke("cancel_export");
   $("#tabs").onclick = e => { const t = (e.target as HTMLElement).dataset.t; if (t) { tab = t; renderPanel(); } };
   bindOverview(); bindMaster(); bindCanvas();
@@ -156,7 +167,8 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
 export function closeEditor() {
   if (!alive) return;
   alive = false; cancelAnimationFrame(raf);
-  auds.forEach(a => { a.el.pause(); a.el.removeAttribute("src"); });
+  auds.forEach(a => { a.el.pause(); a.el.removeAttribute("src"); }); ovls.forEach(o => { o.el.pause(); o.el.removeAttribute("src"); });
+  unl2?.(); unl2 = null;
   if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
   if (keyFn) document.removeEventListener("keydown", keyFn);
   keyFn = null; unl?.(); unl = null;
@@ -172,18 +184,33 @@ function tick() {
       if (ci + 1 < segs.length) { ci++; v.playbackRate = segs[ci].speed; v.currentTime = segs[ci].s; cursor = starts[ci]; }
       else seekOut(0);
     }
-    syncAudio();
+    syncAudio(); syncOvl(true);
   }
-  if (!v.paused || dirty) { draw(); playhead(); dirty = false; }
+  if (!v.paused || dirty) {
+    if (v.paused && ovls.length) syncOvl(false); draw(); playhead(); dirty = false; }
   raf = requestAnimationFrame(tick);
 }
 function syncAudio() {
   for (const a of auds) {
-    const rel = cursor - a.at, el = a.el; el.volume = clamp(a.vol, 0, 1);
-    if (rel >= 0 && rel < a.dur) {
-      if (el.paused) { el.currentTime = rel; el.play().catch(() => {}); }
-      else if (Math.abs(el.currentTime - rel) > 0.35) el.currentTime = rel;
+    const rel = cursor - a.at, el = a.el;
+    if (rel >= 0 && rel < a.len) {
+      const f = Math.min(a.fi > 0 ? rel / a.fi : 1, a.fo > 0 ? (a.len - rel) / a.fo : 1, 1);   // fondus d'entree / sortie
+      el.volume = clamp(a.vol * Math.max(0, f), 0, 1);
+      const want = a.src_in + rel;
+      if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
+      else if (Math.abs(el.currentTime - want) > 0.35) el.currentTime = want;
     } else if (!el.paused) el.pause();
+  }
+}
+function syncOvl(playing: boolean) {
+  for (const o of ovls) {
+    const rel = cursor - o.at, el = o.el;
+    if (rel < 0 || rel >= o.len) { if (!el.paused) el.pause(); continue; }
+    const want = o.src_in + rel; el.volume = clamp(o.vol, 0, 1);
+    if (playing) {
+      if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
+      else if (Math.abs(el.currentTime - want) > 0.3) el.currentTime = want;
+    } else { if (!el.paused) el.pause(); if (!el.seeking && Math.abs(el.currentTime - want) > 0.04) el.currentTime = want; }
   }
 }
 function togglePlay() {
@@ -210,6 +237,23 @@ function splitSeg() {
   if (T - sg.s < 0.2 || sg.e - T < 0.2) return ctx.toast("Place la tête de lecture à l'intérieur d'une séquence.");
   segs.splice(ci, 1, { ...sg, e: T }, { ...sg, s: T, tr: "cut", trd: 0.4 });
   sel = ci + 1; update(); seekOut(starts[sel]); renderPanel();
+}
+/** Rasoir : scinde l'element selectionne (texte, sticker, sous-titre, audio, incrustation) ou, sinon, la sequence video. */
+function splitAtCursor() {
+  if (!selItem) { splitSeg(); return; }
+  const { k, i } = selItem, T = cursor, bad = () => ctx.toast("Place la tête de lecture à l'intérieur de l'élément sélectionné.");
+  if (k === "txt" || k === "stk" || k === "cap") {
+    const arr = (k === "txt" ? txts : k === "stk" ? stks : caps) as { s: number; e: number }[], it = arr[i];
+    if (T <= it.s + 0.15 || T >= it.e - 0.15) return bad();
+    arr.splice(i, 1, { ...it, e: T }, { ...it, s: T });
+  } else if (k === "aud") {
+    const it = auds[i]; if (T <= it.at + 0.15 || T >= it.at + it.len - 0.15) return bad();
+    const cut = T - it.at; auds.splice(i, 1, { ...it, len: cut, fo: 0 }, { ...it, at: T, src_in: it.src_in + cut, len: it.len - cut, fi: 0, el: mkAudio(it.path) });
+  } else {
+    const it = ovls[i]; if (T <= it.at + 0.15 || T >= it.at + it.len - 0.15) return bad();
+    const cut = T - it.at; ovls.splice(i, 1, { ...it, len: cut }, { ...it, at: T, src_in: it.src_in + cut, len: it.len - cut, el: mkVideo(it.path) });
+  }
+  selItem = null; drawMaster(); renderPanel(); dirty = true;
 }
 function deleteSel() {
   if (selItem) { deleteItem(); return; }
@@ -242,7 +286,7 @@ function onKey(e: KeyboardEvent) {
   if (["INPUT", "TEXTAREA", "SELECT"].includes(tg.tagName)) return;
   const k = e.key.toLowerCase();
   if (k === " ") { e.preventDefault(); togglePlay(); }
-  else if (k === "s") splitSeg();
+  else if (k === "s") splitAtCursor();
   else if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSel(); }
   else if (k === "i") { if (setSeg(sel, { s: segs[ci].s + (v.currentTime - segs[ci].s) })) update(); }
   else if (k === "o") { if (setSeg(sel, { e: v.currentTime })) update(); }
@@ -276,6 +320,10 @@ function draw() {
   const z = zoomAt(ci, cursor);
   if (z === 1) compose(cv);
   else { compose(tc); cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); cv.drawImage(tc.canvas, (W * (1 - z)) / 2, (H * (1 - z)) / 2, W * z, H * z); }
+  for (const o of ovls) if (cursor >= o.at && cursor < o.at + o.len && o.el.readyState >= 2 && o.el.videoWidth) {
+    const w = o.w * W, h = w * (o.el.videoHeight / o.el.videoWidth);
+    cv.drawImage(o.el, o.x * W - w / 2, o.y * H - h / 2, w, h);
+  }
   for (const s of stks) if (cursor >= s.s && cursor < s.e) {
     cv.font = `${s.size / 2}px "Segoe UI Emoji","Apple Color Emoji",sans-serif`; cv.textAlign = "center"; cv.textBaseline = "middle"; cv.fillStyle = "#fff";
     cv.fillText(s.emoji, s.x * W, s.y * H);
@@ -288,9 +336,10 @@ function draw() {
     paintWords(words, style.anim === "word" ? idx + 1 : words.length, style.anim === "none" ? -1 : idx, style.pos * H, style.size / 2, style.color, W / 2);
   }
   // cadre de selection d'un texte / sticker
-  if (selItem && (selItem.k === "txt" || selItem.k === "stk")) {
-    const it = selItem.k === "txt" ? txts[selItem.i] : stks[selItem.i];
-    if (it && cursor >= it.s && cursor < it.e) { cv.strokeStyle = "#5b8cff"; cv.lineWidth = 2; cv.setLineDash([5, 4]); cv.strokeRect(it.x * W - 60, it.y * H - 40, 120, 80); cv.setLineDash([]); }
+  if (selItem && (selItem.k === "txt" || selItem.k === "stk" || selItem.k === "ovl")) {
+    const it = selItem.k === "txt" ? txts[selItem.i] : selItem.k === "stk" ? stks[selItem.i] : ovls[selItem.i];
+    const [s0, e0] = it ? (selItem.k === "ovl" ? [ovls[selItem.i].at, ovls[selItem.i].at + ovls[selItem.i].len] : [(it as Txt).s, (it as Txt).e]) : [0, 0];
+    if (it && cursor >= s0 && cursor < e0) { cv.strokeStyle = "#5b8cff"; cv.lineWidth = 2; cv.setLineDash([5, 4]); cv.strokeRect(it.x * W - 60, it.y * H - 40, 120, 80); cv.setLineDash([]); }
   }
 }
 function paintWords(words: string[], shown: number, hi: number, yc: number, px: number, color: string, cx: number) {
@@ -314,21 +363,53 @@ function paintWords(words: string[], shown: number, hi: number, yc: number, px: 
     y += lh;
   }
 }
-/** Texte / sticker : on les deplace en glissant directement sur l'apercu. */
+/** Bande de l'apercu occupee par un calque (pour cadrer directement sur le canevas). */
+function bandAt(ny: number): { k: K; hgt: number } {
+  if (layout === "split") { const f = hb() / 1920; return pipTop ? (ny < f ? { k: "B", hgt: f } : { k: "A", hgt: 1 - f }) : (ny < 1 - f ? { k: "A", hgt: 1 - f } : { k: "B", hgt: f }); }
+  if (layout === "blur") return { k: "A", hgt: Math.min(1, (W * (boxes.A.h * SH)) / (boxes.A.w * SW) / H) };
+  return { k: "A", hgt: 1 };
+}
+const ovlH = (o: Ovl) => (o.w * W * ((o.el.videoHeight || 9) / (o.el.videoWidth || 16))) / H;
+function hitOvl(nx: number, ny: number): number {
+  for (let i = ovls.length - 1; i >= 0; i--) { const o = ovls[i]; if (cursor >= o.at && cursor < o.at + o.len && Math.abs(nx - o.x) <= o.w / 2 && Math.abs(ny - o.y) <= ovlH(o) / 2) return i; }
+  return -1;
+}
+/** Texte / sticker / incrustation : on les deplace en glissant sur l'apercu ; sinon, glisser = cadrer la video, molette = zoom. */
 function bindCanvas() {
+  let pan: { k: K; st: Box; x0: number; y0: number; hpx: number } | null = null;
   cvEl.onpointerdown = e => {
     const r = cvEl.getBoundingClientRect(), nx = (e.clientX - r.left) / r.width, ny = (e.clientY - r.top) / r.height;
     let best: Sel = null, bd = 0.13;
     txts.forEach((t, i) => { if (cursor >= t.s && cursor < t.e) { const d = Math.hypot(nx - t.x, ny - t.y); if (d < bd) { bd = d; best = { k: "txt", i }; } } });
     stks.forEach((t, i) => { if (cursor >= t.s && cursor < t.e) { const d = Math.hypot(nx - t.x, ny - t.y); if (d < bd) { bd = d; best = { k: "stk", i }; } } });
-    if (best) { selItem = best; dragO = true; cvEl.setPointerCapture(e.pointerId); drawMaster(); dirty = true; }
+    if (!best) { const oi = hitOvl(nx, ny); if (oi >= 0) best = { k: "ovl", i: oi }; }
+    cvEl.setPointerCapture(e.pointerId);
+    if (best) { selItem = best; dragO = true; drawMaster(); dirty = true; return; }
+    const bd2 = bandAt(ny); pan = { k: bd2.k, st: { ...boxes[bd2.k] }, x0: e.clientX, y0: e.clientY, hpx: bd2.hgt * r.height }; active = bd2.k; applyBoxes();
   };
   cvEl.onpointermove = e => {
-    if (!dragO || !selItem) return;
-    const r = cvEl.getBoundingClientRect(), it = selItem.k === "txt" ? txts[selItem.i] : stks[selItem.i];
-    it.x = clamp((e.clientX - r.left) / r.width, 0.03, 0.97); it.y = clamp((e.clientY - r.top) / r.height, 0.03, 0.97); dirty = true;
+    const r = cvEl.getBoundingClientRect();
+    if (dragO && selItem) {
+      const it = selItem.k === "txt" ? txts[selItem.i] : selItem.k === "stk" ? stks[selItem.i] : ovls[selItem.i];
+      it.x = clamp((e.clientX - r.left) / r.width, 0.03, 0.97); it.y = clamp((e.clientY - r.top) / r.height, 0.03, 0.97); dirty = true;
+    } else if (pan) {
+      const b = boxes[pan.k];
+      b.x = clamp(pan.st.x - ((e.clientX - pan.x0) / r.width) * pan.st.w, 0, 1 - b.w);
+      b.y = clamp(pan.st.y - ((e.clientY - pan.y0) / pan.hpx) * pan.st.h, 0, 1 - b.h);
+      applyBoxes(); dirty = true;
+    }
   };
-  cvEl.onpointerup = cvEl.onpointercancel = () => { dragO = false; };
+  cvEl.onpointerup = cvEl.onpointercancel = () => { dragO = false; pan = null; };
+  cvEl.onwheel = e => {
+    e.preventDefault();
+    const r = cvEl.getBoundingClientRect(), nx = (e.clientX - r.left) / r.width, ny = (e.clientY - r.top) / r.height;
+    const oi = hitOvl(nx, ny);
+    if (oi >= 0) { ovls[oi].w = clamp(ovls[oi].w * (e.deltaY < 0 ? 1.06 : 0.94), 0.1, 1); dirty = true; return; }
+    const k = bandAt(ny).k, b = boxes[k], f = e.deltaY < 0 ? 0.93 : 1.07, ar = target(k), cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    if (ar) { let w = clamp(b.w * f, 0.06, 1), h = hOf(w, ar); if (h > 1) { h = 1; w = wOf(h, ar); } b.w = w; b.h = h; }
+    else { b.w = clamp(b.w * f, 0.06, 1); b.h = clamp(b.h * f, 0.06, 1); }
+    b.x = clamp(cx - b.w / 2, 0, 1 - b.w); b.y = clamp(cy - b.h / 2, 0, 1 - b.h); active = k; applyBoxes(); dirty = true;
+  };
 }
 
 /* ================= recadrage sur la video source ================= */
@@ -402,10 +483,15 @@ function drawBounds() {
 /* ================= timeline multipiste ================= */
 function seItem(k: Kind, i: number): [number, number] {
   if (k === "txt") return [txts[i].s, txts[i].e]; if (k === "stk") return [stks[i].s, stks[i].e];
-  if (k === "cap") return [caps[i].s, caps[i].e]; return [auds[i].at, auds[i].at + auds[i].dur];
+  if (k === "cap") return [caps[i].s, caps[i].e];
+  if (k === "ovl") return [ovls[i].at, ovls[i].at + ovls[i].len];
+  return [auds[i].at, auds[i].at + auds[i].len];
 }
 function setSE(k: Kind, i: number, s: number, e: number) {
-  if (k === "aud") { auds[i].at = Math.max(0, s); return; }
+  if (k === "aud" || k === "ovl") {
+    const it = k === "aud" ? auds[i] : ovls[i]; it.at = Math.max(0, s);
+    it.len = clamp(e - it.at, 0.3, Math.max(0.3, it.fdur - it.src_in)); return;
+  }
   const it = k === "txt" ? txts[i] : k === "stk" ? stks[i] : caps[i]; it.s = Math.max(0, s); it.e = Math.max(it.s + 0.3, e);
 }
 function drawMaster() {
@@ -415,35 +501,44 @@ function drawMaster() {
   const on = (k: Kind, i: number) => (selItem && selItem.k === k && selItem.i === i ? " sel" : "");
   const rows = [
     segs.map((s, i) => blk("seg", i, starts[i], starts[i] + lens[i], `${i + 1} · ${s.speed}×${s.zoom > 1.001 ? " ⌕" : ""}`, i === sel ? " sel" : "", false)).join(""),
+    ovls.map((o, i) => blk("ovl", i, o.at, o.at + o.len, o.name, on("ovl", i))).join(""),
     txts.map((t, i) => blk("txt", i, t.s, t.e, t.t, on("txt", i))).join("") + stks.map((t, i) => blk("stk", i, t.s, t.e, t.emoji, on("stk", i))).join(""),
-    auds.map((a, i) => blk("aud", i, a.at, a.at + a.dur, a.name, on("aud", i), false)).join(""),
+    blk("gam", 0, 0, total, `Jeu · ${Math.round(mainVol * 100)} %`, "", false),
+    auds.map((a, i) => blk("aud", i, a.at, a.at + a.len, a.name + (a.duck ? " · duck" : ""), on("aud", i))).join(""),
     caps.map((c, i) => blk("cap", i, c.s, c.e, c.t, on("cap", i))).join(""),
   ];
-  $("#mt").innerHTML = `<div class="ml">${["Vidéo", "Texte", "Audio", "Sous-titres"].map(n => `<span>${n}</span>`).join("")}</div>
+  $("#mt").innerHTML = `<div class="ml">${["Vidéo", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres"].map(n => `<span>${n}</span>`).join("")}</div>
     <div class="mtr" id="mtr">${rows.map(r => `<div class="trk">${r}</div>`).join("")}<div id="mph"></div></div>`;
 }
 function bindMaster() {
-  const el = $("#mt"); let drag = "", it: { k: Kind; i: number } | null = null, o: [number, number] = [0, 0], x0 = 0;
+  const el = $("#mt"); let drag = "", it: { k: Kind; i: number } | null = null, o: [number, number] = [0, 0], x0 = 0, segI = 0, moved = false;
   const rect = () => $("#mtr").getBoundingClientRect();
   const tAt = (x: number) => { const r = rect(); return clamp((x - r.left) / r.width, 0, 1) * Math.max(total, 1); };
   el.onpointerdown = e => {
     const tg = e.target as HTMLElement, b = tg.closest<HTMLElement>(".blk");
     if (!tg.closest("#mtr")) return;
     el.setPointerCapture(e.pointerId);
-    if (!b) { drag = "scrub"; seekOut(tAt(e.clientX)); return; }
+    if (!b || b.dataset.k === "gam") { drag = "scrub"; seekOut(tAt(e.clientX)); if (b) { tab = "audio"; renderPanel(); } return; }
     const k = b.dataset.k as string, i = +b.dataset.i!;
-    if (k === "seg") { sel = i; drag = "scrub"; selItem = null; update(); seekOut(tAt(e.clientX)); renderPanel(); return; }
+    if (k === "seg") { sel = i; selItem = null; segI = i; x0 = e.clientX; moved = false; drag = "seg"; update(); seekOut(tAt(e.clientX)); renderPanel(); return; }
     it = { k: k as Kind, i }; selItem = it; o = seItem(it.k, i); x0 = e.clientX;
     drag = tg.classList.contains("rz") ? "rz" : "mv"; drawMaster(); renderPanel(); dirty = true;
   };
   el.onpointermove = e => {
     if (drag === "scrub") { seekOut(tAt(e.clientX)); return; }
+    if (drag === "seg") { if (Math.abs(e.clientX - x0) > 6) { moved = true; el.classList.add("moving"); } return; }
     if (!drag || !it) return;
     const dt = ((e.clientX - x0) / rect().width) * Math.max(total, 1);
     if (drag === "mv") setSE(it.k, it.i, o[0] + dt, o[1] + dt); else setSE(it.k, it.i, o[0], o[1] + dt);
     drawMaster(); dirty = true;
   };
-  el.onpointerup = el.onpointercancel = () => { if (drag === "mv" || drag === "rz") renderPanel(); drag = ""; it = null; };
+  el.onpointerup = el.onpointercancel = e => {
+    if (drag === "seg" && moved) {   // glisser-deposer : reordonne les sequences
+      const j = segAt(tAt(e.clientX));
+      if (j !== segI) { const [m] = segs.splice(segI, 1); segs.splice(j, 0, m); sel = j; update(); seekOut(starts[sel]); renderPanel(); }
+    } else if (drag === "mv" || drag === "rz") renderPanel();
+    el.classList.remove("moving"); drag = ""; it = null; moved = false;
+  };
 }
 function playhead() {
   const ph = document.querySelector<HTMLElement>("#mph"); if (ph) ph.style.left = `${clamp((cursor / Math.max(total, 1)) * 100, 0, 100)}%`;
@@ -452,6 +547,7 @@ function playhead() {
 function deleteItem() {
   if (!selItem) return; const { k, i } = selItem;
   if (k === "txt") txts.splice(i, 1); else if (k === "stk") stks.splice(i, 1); else if (k === "cap") caps.splice(i, 1);
+  else if (k === "ovl") { ovls[i].el.pause(); ovls.splice(i, 1); }
   else { auds[i].el.pause(); auds.splice(i, 1); }
   selItem = null; drawMaster(); renderPanel(); dirty = true;
 }
@@ -478,13 +574,64 @@ async function detect() {
   b.disabled = false; b.textContent = "Détecter les moments forts audio";
 }
 
+/* ================= mediatheque (import local : MP4 / MOV / WebM / MP3 / WAV) ================= */
+const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
+const kindOf = (p: string): "video" | "audio" | null => { const x = (p.split(".").pop() ?? "").toLowerCase(); return VEXT.includes(x) ? "video" : AEXT.includes(x) ? "audio" : null; };
+const mkAudio = (p: string) => { const el = new Audio(convertFileSrc(p)); el.preload = "auto"; return el; };
+const mkVideo = (p: string) => { const el = document.createElement("video"); el.src = convertFileSrc(p); el.preload = "auto"; el.playsInline = true; el.onseeked = () => { dirty = true; }; el.onloadeddata = () => { dirty = true; }; return el; };
+function probeDur(p: string, kind: string): Promise<number> {
+  return new Promise(res => {
+    const el = kind === "video" ? document.createElement("video") : new Audio();
+    el.preload = "metadata"; el.onloadedmetadata = () => res(isFinite(el.duration) ? el.duration : 0); el.onerror = () => res(0); el.src = convertFileSrc(p);
+  });
+}
+const saveLib = () => localStorage.setItem("vlib", JSON.stringify(lib));
+async function addToLib(path: string): Promise<Lib | null> {
+  const kind = kindOf(path); if (!kind) return null;
+  const ex = lib.find(l => l.path === path); if (ex) return ex;
+  const item: Lib = { path, name: base(path), kind, dur: (await probeDur(path, kind)) || 60 };
+  lib.push(item); saveLib(); return item;
+}
+async function importPaths(paths: string[]) {
+  let n = 0; for (const p of paths) { if (await addToLib(p)) n++; }
+  if (!n) return ctx.toast("Format non pris en charge (MP4, MOV, WebM, MP3, WAV…).");
+  ctx.toast(`${n} fichier(s) importé(s) dans la médiathèque`); if (tab === "media") renderPanel();
+}
+async function importDialog() {
+  const p = await open({ multiple: true, filters: [{ name: "Médias", extensions: [...VEXT, ...AEXT] }] });
+  await importPaths(Array.isArray(p) ? p : p ? [p] : []);
+}
+function addAudioFrom(l: Lib) {
+  const at = clamp(cursor, 0, Math.max(0, total - 0.5));
+  auds.push({ path: l.path, name: l.name, at, src_in: 0, len: Math.min(l.dur, Math.max(total - at, 3)), fdur: l.dur, vol: 1, fi: 0, fo: 0, duck: false, el: mkAudio(l.path) });
+  selItem = { k: "aud", i: auds.length - 1 }; drawMaster(); dirty = true;
+}
+function addOverlayFrom(l: Lib) {
+  const at = clamp(cursor, 0, Math.max(0, total - 0.5));
+  ovls.push({ path: l.path, name: l.name, x: 0.5, y: 0.28, w: 0.6, at, src_in: 0, len: Math.min(l.dur, 5), fdur: l.dur, vol: 1, el: mkVideo(l.path) });
+  selItem = { k: "ovl", i: ovls.length - 1 }; drawMaster(); dirty = true;
+}
+
+/* ================= presets personnalises ================= */
+const getPresets = (): Preset[] => { try { return JSON.parse(localStorage.getItem("vpresets") ?? "[]"); } catch { return []; } };
+function savePreset(name: string) {
+  const list = getPresets().filter(p => p.name !== name);
+  list.push({ name, layout, A: { ...boxes.A }, B: { ...boxes.B }, pipTop, pipRatio });
+  localStorage.setItem("vpresets", JSON.stringify(list)); ctx.toast(`Preset « ${name} » sauvegardé`);
+}
+function applyPreset(p: Preset) {
+  layout = p.layout; boxes = { A: { ...p.A }, B: { ...p.B } }; pipTop = p.pipTop; pipRatio = p.pipRatio; active = "A";
+  fitBox("A"); if (layout === "split") fitBox("B");
+  buildBoxes(); renderPanel(); dirty = true;
+}
+
 /* ================= panneaux ================= */
 const row = (l: string, inner: string) => `<div class="srow"><span>${l}</span>${inner}</div>`;
 const opts = (list: [string, string][], cur: string) => list.map(([v2, l]) => `<option value="${v2}"${v2 === cur ? " selected" : ""}>${l}</option>`).join("");
 function renderPanel() {
   document.querySelectorAll<HTMLElement>("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === tab));
   const pn = $("#pn");
-  if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "text") panelText(pn);
+  if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn);
   else if (tab === "audio") panelAudio(pn); else if (tab === "caps") panelCaps(pn); else panelStyle(pn);
 }
 function panelSeq(pn: HTMLElement) {
@@ -518,14 +665,52 @@ function panelLayout(pn: HTMLElement) {
       <div class="lbl">Taille de la zone B : <b id="prl">${Math.round(pipRatio * 100)} %</b></div><input id="pr" type="range" min="20" max="50" value="${Math.round(pipRatio * 100)}">
       <div class="lbl">Zone modifiée sur la vidéo</div>
       <div class="seg"><button data-a="A" class="${active === "A" ? "on" : ""}">A · principale</button><button data-a="B" class="${active === "B" ? "on" : ""}">B · mini-carte</button></div></div>` : ""}
-    <p class="hint">Déplace le cadre sur la vidéo et agrandis-le avec la poignée en bas à droite. Le cadrage s'applique à toutes les séquences.</p>
-    <button class="btn" id="rst">Réinitialiser le cadre</button>`;
+    <p class="hint">Règle le cadrage sur la vidéo (poignée en bas à droite) ou directement sur l'aperçu : glisser = déplacer, molette = zoom. Il s'applique à toutes les séquences.</p>
+    <button class="btn" id="rst">Réinitialiser le cadre</button>
+    <div class="grp" style="margin-top:14px"><div class="lbl">Mes presets</div><div id="plist"></div>
+      <div class="edrow"><input id="pname" class="tx" placeholder="Nom du preset…"><button class="btn" id="psave">Sauvegarder comme nouveau preset</button></div></div>`;
   pn.querySelectorAll<HTMLElement>("[data-l]").forEach(b => (b.onclick = () => { layout = b.dataset.l as Layout; active = "A"; resetBoxes(); buildBoxes(); renderPanel(); dirty = true; }));
   pn.querySelectorAll<HTMLElement>("[data-p]").forEach(b => (b.onclick = () => { pipTop = b.dataset.p === "top"; renderPanel(); dirty = true; }));
   pn.querySelectorAll<HTMLElement>("[data-a]").forEach(b => (b.onclick = () => { active = b.dataset.a as K; renderPanel(); applyBoxes(); }));
   const pr = pn.querySelector<HTMLInputElement>("#pr");
   if (pr) pr.oninput = () => { pipRatio = Number(pr.value) / 100; fitBox("A"); fitBox("B"); $("#prl").textContent = pr.value + " %"; applyBoxes(); dirty = true; };
   $("#rst").onclick = () => { resetBoxes(); applyBoxes(); dirty = true; };
+  const pl = $("#plist"), ps = getPresets();
+  pl.innerHTML = ps.length ? ps.map((p, i) => `<div class="pre"><button data-i="${i}" class="ap">${esc(p.name)}<small>${p.layout === "center" ? "Plein cadre" : p.layout === "blur" ? "Fond flouté" : "Split / PiP"}</small></button><button class="x" data-d="${i}" aria-label="Supprimer">×</button></div>`).join("")
+    : `<p class="hint">Aucun preset perso. Règle ton cadrage puis sauvegarde-le pour le réutiliser en un clic.</p>`;
+  pl.querySelectorAll<HTMLElement>(".ap").forEach(b => (b.onclick = () => applyPreset(ps[+b.dataset.i!])));
+  pl.querySelectorAll<HTMLElement>(".x").forEach(b => (b.onclick = () => { localStorage.setItem("vpresets", JSON.stringify(ps.filter((_, i) => i !== +b.dataset.d!))); renderPanel(); }));
+  $("#psave").onclick = () => { const n = $<HTMLInputElement>("#pname").value.trim(); if (!n) return ctx.toast("Donne un nom à ton preset."); savePreset(n); renderPanel(); };
+}
+function panelMedia(pn: HTMLElement) {
+  pn.innerHTML = `<div class="grp"><button class="btn" id="imp">Importer des fichiers…</button>
+    <p class="hint">Ou glisse-dépose des vidéos (MP4, MOV, WebM) et des sons (MP3, WAV) dans la fenêtre.</p></div>
+    <div class="lbl">Médiathèque (${lib.length})</div><div id="liblist"></div>
+    <div class="lbl">Incrustations vidéo (${ovls.length})</div><div id="ovlist"></div>`;
+  $("#imp").onclick = importDialog;
+  const ll = $("#liblist");
+  ll.innerHTML = lib.length ? lib.map((l, i) => `<div class="lib"><b title="${esc(l.path)}">${esc(l.name)}</b><small>${l.kind === "video" ? "Vidéo" : "Audio"} · ${fmt(l.dur)}</small>
+    <button class="btn s" data-a="${i}">${l.kind === "video" ? "+ Incrustation" : "+ Piste audio"}</button><button class="x" data-r="${i}" aria-label="Retirer">×</button></div>`).join("")
+    : `<p class="hint">Aucun média importé.</p>`;
+  ll.querySelectorAll<HTMLElement>("[data-a]").forEach(b => (b.onclick = () => { const l = lib[+b.dataset.a!]; if (l.kind === "video") addOverlayFrom(l); else addAudioFrom(l); renderPanel(); }));
+  ll.querySelectorAll<HTMLElement>("[data-r]").forEach(b => (b.onclick = () => { lib.splice(+b.dataset.r!, 1); saveLib(); renderPanel(); }));
+  const ol = $("#ovlist");
+  ol.innerHTML = ovls.map((o, i) => `<div class="au${selItem && selItem.k === "ovl" && selItem.i === i ? " on" : ""}" data-i="${i}"><b title="${esc(o.path)}">${esc(o.name)}</b><button class="x" aria-label="Supprimer">×</button>
+    <label>Départ <input type="number" class="n" step="0.1" min="0" value="${o.at.toFixed(1)}" data-f="at"> s · durée <input type="number" class="n" step="0.1" min="0.3" value="${o.len.toFixed(1)}" data-f="len"> s</label>
+    <label>Taille <b>${Math.round(o.w * 100)} %</b><input type="range" min="10" max="100" value="${Math.round(o.w * 100)}" data-f="w"></label>
+    <label>Volume <b>${Math.round(o.vol * 100)} %</b><input type="range" min="0" max="200" value="${Math.round(o.vol * 100)}" data-f="vol"></label></div>`).join("")
+    || `<p class="hint">Ajoute une vidéo depuis la médiathèque. Glisse-la sur l'aperçu pour la placer, molette = taille.</p>`;
+  ol.querySelectorAll<HTMLElement>(".au").forEach(r => {
+    const i = +r.dataset.i!, o = ovls[i];
+    (r.querySelector(".x") as HTMLElement).onclick = () => { selItem = { k: "ovl", i }; deleteItem(); };
+    r.querySelectorAll<HTMLInputElement>("input").forEach(inp => (inp.oninput = inp.onchange = () => {
+      const f = inp.dataset.f!, val = Number(inp.value);
+      if (f === "at") o.at = Math.max(0, val); else if (f === "len") o.len = clamp(val, 0.3, Math.max(0.3, o.fdur - o.src_in));
+      else if (f === "w") { o.w = val / 100; (inp.previousElementSibling as HTMLElement).textContent = inp.value + " %"; }
+      else { o.vol = val / 100; (inp.previousElementSibling as HTMLElement).textContent = inp.value + " %"; }
+      drawMaster(); dirty = true;
+    }));
+  });
 }
 function overlayRows(pn: HTMLElement) {
   const l = pn.querySelector<HTMLElement>("#olist"); if (!l) return;
@@ -561,31 +746,37 @@ function panelText(pn: HTMLElement) {
   overlayRows(pn);
 }
 function panelAudio(pn: HTMLElement) {
-  pn.innerHTML = `<div class="grp"><div class="lbl">Piste principale (le jeu) : <b id="mvv">${Math.round(mainVol * 100)} %</b></div>
+  pn.innerHTML = `<div class="grp"><div class="lbl">Audio du jeu : <b id="mvv">${Math.round(mainVol * 100)} %</b></div>
     <input id="mv" type="range" min="0" max="200" value="${Math.round(mainVol * 100)}"></div>
-    <div class="grp"><div class="lbl">Musique / effets sonores</div><button class="btn" id="aadd">+ Ajouter un fichier audio</button></div>
+    <div class="grp"><div class="lbl">Musiques / effets sonores (fichiers audio)</div><button class="btn" id="aadd">+ Importer et ajouter un son</button></div>
     <div id="alist"></div>
-    <p class="hint">Chaque piste a son volume et son point de départ (glisse son bloc dans la timeline). L'aperçu limite le volume à 100 % ; l'export applique jusqu'à 200 %.</p>`;
-  const mv = $<HTMLInputElement>("#mv"); mv.oninput = () => { mainVol = Number(mv.value) / 100; $("#mvv").textContent = mv.value + " %"; v.volume = clamp(mainVol, 0, 1); };
+    <p class="hint">Chaque piste a son volume, ses fondus et son point de départ (glisse son bloc dans la timeline, scinde-la avec S). « Atténuation auto » baisse la musique quand l'audio du jeu est fort (appliquée à l'export). L'aperçu limite le volume à 100 %.</p>`;
+  const mv = $<HTMLInputElement>("#mv"); mv.oninput = () => { mainVol = Number(mv.value) / 100; $("#mvv").textContent = mv.value + " %"; v.volume = clamp(mainVol, 0, 1); drawMaster(); };
   $("#aadd").onclick = async () => {
-    const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: ["mp3", "wav", "ogg", "m4a", "aac", "flac"] }] });
+    const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
     const path = Array.isArray(p) ? p[0] : p; if (!path || typeof path !== "string") return;
-    const el = new Audio(convertFileSrc(path)); el.preload = "auto";
-    const a: Aud = { path, name: path.split(/[\\/]/).pop() ?? "audio", at: clamp(cursor, 0, total), vol: 1, dur: 10, el };
-    el.onloadedmetadata = () => { if (isFinite(el.duration)) { a.dur = el.duration; drawMaster(); } };
-    auds.push(a); selItem = { k: "aud", i: auds.length - 1 }; drawMaster(); panelAudio(pn);
+    const l = await addToLib(path); if (l && l.kind === "audio") { addAudioFrom(l); panelAudio(pn); }
   };
   const l = pn.querySelector<HTMLElement>("#alist")!;
-  l.innerHTML = auds.map((a, i) => `<div class="au" data-i="${i}"><b title="${esc(a.path)}">${esc(a.name)}</b>
+  l.innerHTML = auds.map((a, i) => `<div class="au${selItem && selItem.k === "aud" && selItem.i === i ? " on" : ""}" data-i="${i}"><b title="${esc(a.path)}">${esc(a.name)}</b>
     <button class="x" aria-label="Supprimer">×</button>
-    <label>Départ <input type="number" class="n" step="0.1" min="0" value="${a.at.toFixed(1)}"> s</label>
-    <label>Volume <b>${Math.round(a.vol * 100)} %</b><input type="range" min="0" max="200" value="${Math.round(a.vol * 100)}"></label></div>`).join("");
+    <label>Départ <input type="number" class="n" step="0.1" min="0" value="${a.at.toFixed(1)}" data-f="at"> s · durée <input type="number" class="n" step="0.1" min="0.3" value="${a.len.toFixed(1)}" data-f="len"> s</label>
+    <label>Volume <b>${Math.round(a.vol * 100)} %</b><input type="range" min="0" max="200" value="${Math.round(a.vol * 100)}" data-f="vol"></label>
+    <label>Fondu entrant <b>${a.fi.toFixed(1)} s</b><input type="range" min="0" max="50" value="${Math.round(a.fi * 10)}" data-f="fi"></label>
+    <label>Fondu sortant <b>${a.fo.toFixed(1)} s</b><input type="range" min="0" max="50" value="${Math.round(a.fo * 10)}" data-f="fo"></label>
+    <label><input type="checkbox" data-f="duck"${a.duck ? " checked" : ""}> Atténuation auto quand le jeu est fort</label></div>`).join("");
   l.querySelectorAll<HTMLElement>(".au").forEach(r => {
-    const a = auds[+r.dataset.i!];
-    (r.querySelector(".x") as HTMLElement).onclick = () => { selItem = { k: "aud", i: +r.dataset.i! }; deleteItem(); };
-    (r.querySelector("input.n") as HTMLInputElement).onchange = ev => { a.at = Math.max(0, Number((ev.target as HTMLInputElement).value)); drawMaster(); };
-    const rg = r.querySelector<HTMLInputElement>("input[type=range]")!;
-    rg.oninput = () => { a.vol = Number(rg.value) / 100; (rg.previousElementSibling as HTMLElement).textContent = rg.value + " %"; };
+    const i = +r.dataset.i!, a = auds[i];
+    (r.querySelector(".x") as HTMLElement).onclick = () => { selItem = { k: "aud", i }; deleteItem(); };
+    r.querySelectorAll<HTMLInputElement>("input").forEach(inp => (inp.oninput = inp.onchange = () => {
+      const f = inp.dataset.f!, val = Number(inp.value), lab = inp.previousElementSibling as HTMLElement | null;
+      if (f === "at") a.at = Math.max(0, val); else if (f === "len") a.len = clamp(val, 0.3, Math.max(0.3, a.fdur - a.src_in));
+      else if (f === "vol") { a.vol = val / 100; if (lab) lab.textContent = inp.value + " %"; }
+      else if (f === "fi") { a.fi = val / 10; if (lab) lab.textContent = a.fi.toFixed(1) + " s"; }
+      else if (f === "fo") { a.fo = val / 10; if (lab) lab.textContent = a.fo.toFixed(1) + " s"; }
+      else if (f === "duck") a.duck = inp.checked;
+      drawMaster();
+    }));
   });
 }
 function panelCaps(pn: HTMLElement) {
@@ -674,7 +865,9 @@ async function exportNow() {
     const spec = {
       video: g.video, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(),
       segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd })),
-      main_vol: mainVol, audios: auds.map(a => ({ path: a.path, at: a.at, vol: a.vol })), stickers,
+      main_vol: mainVol, stickers,
+      audios: auds.map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),
+      overlays: ovls.map(o => ({ path: o.path, src_in: o.src_in, len: o.len, at: o.at, x: o.x, y: o.y, w: o.w, vol: o.vol })),
     };
     const p = await invoke<string>("render_vertical", { spec });
     ctx.toast("Short exporté (1080×1920, 60 fps)", p); ctx.changed?.();

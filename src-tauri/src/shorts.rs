@@ -29,7 +29,16 @@ impl Box4 {
 pub struct SegSpec { pub start: f64, pub end: f64, pub speed: f64, pub zoom: f64, pub anim: bool, pub tr: String, pub trd: f64 }
 
 #[derive(Deserialize)]
-pub struct AudioSpec { pub path: String, pub at: f64, pub vol: f64 }
+pub struct AudioSpec {
+    pub path: String, pub at: f64, pub vol: f64,
+    pub src_in: f64, pub len: f64,   // extrait du fichier utilise (apres decoupe)
+    pub fi: f64, pub fo: f64,        // fondu d'entree / de sortie (s)
+    pub duck: bool,                  // auto-ducking : baisse quand l'audio du jeu est fort
+}
+
+/// Video importee (meme, illustration, overlay) incrustee librement sur la timeline.
+#[derive(Deserialize)]
+pub struct OverlaySpec { pub path: String, pub src_in: f64, pub len: f64, pub at: f64, pub x: f64, pub y: f64, pub w: f64, pub vol: f64 }
 
 #[derive(Deserialize)]
 pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, pub start: f64, pub end: f64 }
@@ -46,6 +55,7 @@ pub struct ShortSpec {
     pub segs: Vec<SegSpec>,
     pub main_vol: f64,
     pub audios: Vec<AudioSpec>,
+    pub overlays: Vec<OverlaySpec>,
     pub stickers: Vec<StickerSpec>,
 }
 
@@ -150,13 +160,22 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
         anim: g.anim, tr: g.tr.clone(), trd: g.trd.clamp(0.0, 1.5),
     }).collect();
     if segs.iter().any(|g| !(g.end - g.start >= 0.2 && g.end - g.start <= 180.0)) { return Err("Sequence invalide".into()); }
-    for a in &spec.audios { if !Path::new(&a.path).is_file() { return Err(format!("Fichier audio introuvable : {}", a.path)); } }
+    for a in &spec.audios {
+        if !Path::new(&a.path).is_file() { return Err(format!("Fichier audio introuvable : {}", a.path)); }
+        if a.len < 0.1 { return Err("Piste audio trop courte".into()); }
+    }
+    let mut ov_audio: Vec<bool> = Vec::new();
+    for o in &spec.overlays {
+        if !Path::new(&o.path).is_file() { return Err(format!("Video importee introuvable : {}", o.path)); }
+        if o.len < 0.1 { return Err("Incrustation trop courte".into()); }
+        ov_audio.push(o.vol > 0.001 && has_audio(Path::new(&o.path)).await);
+    }
     if spec.stickers.iter().any(|s| s.png.len() > 4_000_000) { return Err("Sticker trop lourd".into()); }
 
     let has_a = has_audio(&src).await;
     let lens: Vec<f64> = segs.iter().map(|g| (g.end - g.start) / g.speed).collect();
 
-    // --- graphe : sequences, puis assemblage (coupe franche ou transition) ---
+    // --- sequences, puis assemblage (coupe franche ou transition) ---
     let mut parts: Vec<String> = Vec::new();
     for (i, g) in segs.iter().enumerate() {
         parts.push(seg_video(&spec, i, g, lens[i])?);
@@ -183,38 +202,74 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     let total = cur;
     if !(1.0..=180.0).contains(&total) { return Err("Duree totale invalide (1 a 180 s)".into()); }
 
-    // --- fichiers temporaires : sous-titres et stickers (lus par nom relatif, cwd = dossier temporaire) ---
+    let m = spec.audios.len();
+    let oc = spec.overlays.len();
     let tmp = std::env::temp_dir().join("lolclip_export");
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let mut vl = cv.clone();
+
+    // --- piste video secondaire : incrustations libres (placees sur la timeline de sortie) ---
+    for (k, o) in spec.overlays.iter().enumerate() {
+        let idx = n + m + k;
+        let (cx, cy, at) = (o.x.clamp(0.0, 1.0) * 1080.0, o.y.clamp(0.0, 1.0) * 1920.0, o.at.max(0.0));
+        parts.push(format!(
+            "[{idx}:v]setpts=PTS-STARTPTS+{at:.3}/TB,scale={:.0}:-2,format=rgba[ov{k}];\
+             [{vl}][ov{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:eof_action=pass:enable='between(t,{at:.3},{:.3})'[vo{k}]",
+            o.w.clamp(0.1, 1.0) * 1080.0, at + o.len));
+        vl = format!("vo{k}");
+    }
+    // --- sous-titres et textes (ASS) ---
     if let Some(a) = spec.ass.as_ref().filter(|a| !a.trim().is_empty()) {
         std::fs::write(tmp.join("cap.ass"), a).map_err(|e| e.to_string())?;
         parts.push(format!("[{vl}]ass=cap.ass[va]"));
         vl = "va".into();
     }
-    let m = spec.audios.len();
+    // --- stickers ---
     for (k, st) in spec.stickers.iter().enumerate() {
         std::fs::write(tmp.join(format!("stk{k}.png")), &st.png).map_err(|e| e.to_string())?;
         let (cx, cy) = (st.x.clamp(0.0, 1.0) * 1080.0, st.y.clamp(0.0, 1.0) * 1920.0);
         parts.push(format!(
             "[{}:v]scale={:.0}:-1,format=rgba[st{k}];[{vl}][st{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:enable='between(t,{:.3},{:.3})'[vs{k}]",
-            n + m + k, st.w.clamp(40.0, 1080.0), st.start.max(0.0), st.end));
+            n + m + oc + k, st.w.clamp(40.0, 1080.0), st.start.max(0.0), st.end));
         vl = format!("vs{k}");
     }
     parts.push(format!("[{vl}]format=yuv420p[v]"));
 
-    // --- audio : piste principale (volume) + pistes additionnelles (decalage + volume), melangees ---
+    // --- audio : jeu (volume) + pistes externes (decalage, fondus, ducking) + audio des incrustations ---
     parts.push(format!("[{ca}]volume={:.3}[am]", spec.main_vol.clamp(0.0, 2.0)));
-    let mut mix = String::from("[am]");
+    let duck: Vec<usize> = spec.audios.iter().enumerate().filter(|(_, a)| a.duck).map(|(j, _)| j).collect();
+    let d = duck.len();
+    let main_lab = if d > 0 {
+        let outs: String = (0..=d).map(|i| format!("[am{i}]")).collect();
+        parts.push(format!("[am]asplit={}{outs}", d + 1));
+        "am0".to_string()
+    } else { "am".to_string() };
+    let mut mix = format!("[{main_lab}]");
+    let mut cnt = 1;
     for (j, a) in spec.audios.iter().enumerate() {
         let ms = (a.at.max(0.0) * 1000.0) as i64;
-        parts.push(format!(
-            "[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={ms}|{ms},volume={:.3}[ax{j}]",
-            n + j, a.vol.clamp(0.0, 2.0)));
-        mix += &format!("[ax{j}]");
+        let mut f = format!("[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo", n + j);
+        if a.fi > 0.05 { f += &format!(",afade=t=in:st=0:d={:.3}", a.fi.min(a.len)); }
+        if a.fo > 0.05 { f += &format!(",afade=t=out:st={:.3}:d={:.3}", (a.len - a.fo).max(0.0), a.fo.min(a.len)); }
+        f += &format!(",adelay={ms}|{ms},volume={:.3}", a.vol.clamp(0.0, 2.0));
+        parts.push(format!("{f}[ax{j}]"));
+        if let Some(p) = duck.iter().position(|&x| x == j) {
+            // la musique est comprimee par le signal de l'audio du jeu
+            parts.push(format!("[ax{j}][am{}]sidechaincompress=threshold=0.04:ratio=9:attack=20:release=400:makeup=1[axd{j}]", p + 1));
+            mix += &format!("[axd{j}]");
+        } else { mix += &format!("[ax{j}]"); }
+        cnt += 1;
     }
-    if m > 0 { parts.push(format!("{mix}amix=inputs={}:duration=first:normalize=0[aout]", m + 1)); }
-    else { parts.push("[am]anull[aout]".into()); }
+    for (k, o) in spec.overlays.iter().enumerate() {
+        if !ov_audio[k] { continue; }
+        let ms = (o.at.max(0.0) * 1000.0) as i64;
+        parts.push(format!("[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={ms}|{ms},volume={:.3}[oa{k}]",
+                           n + m + k, o.vol.clamp(0.0, 2.0)));
+        mix += &format!("[oa{k}]");
+        cnt += 1;
+    }
+    if cnt > 1 { parts.push(format!("{mix}amix=inputs={cnt}:duration=first:normalize=0[aout]")); }
+    else { parts.push(format!("[{main_lab}]anull[aout]")); }
 
     // --- commande ---
     let out_dir = root.join("Shorts");
@@ -227,7 +282,12 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     for g in &segs {
         cmd.args(["-ss", &format!("{:.3}", g.start), "-t", &format!("{:.3}", g.end - g.start), "-i"]).arg(&src);
     }
-    for a in &spec.audios { cmd.arg("-i").arg(&a.path); }
+    for a in &spec.audios {
+        cmd.args(["-ss", &format!("{:.3}", a.src_in.max(0.0)), "-t", &format!("{:.3}", a.len), "-i"]).arg(&a.path);
+    }
+    for o in &spec.overlays {
+        cmd.args(["-ss", &format!("{:.3}", o.src_in.max(0.0)), "-t", &format!("{:.3}", o.len), "-i"]).arg(&o.path);
+    }
     for k in 0..spec.stickers.len() {
         cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{total:.3}"), "-i"]).arg(format!("stk{k}.png"));
     }
