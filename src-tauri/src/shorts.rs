@@ -46,6 +46,8 @@ pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, p
 #[derive(Deserialize)]
 pub struct ShortSpec {
     pub video: String,
+    pub out_w: u32, pub out_h: u32,           // format de sortie : 1080x1920, 1920x1080, 1080x1080, 1080x1350
+    pub fg_s: f64, pub fg_x: f64, pub fg_y: f64, // calque video du fond flou : taille et decalage (fractions du cadre)
     pub layout: String,        // "center" | "blur" | "split"
     pub a: Box4,
     pub b: Option<Box4>,
@@ -59,25 +61,32 @@ pub struct ShortSpec {
     pub stickers: Vec<StickerSpec>,
 }
 
-/// Mise en page 9:16 de la sequence i (entree [i:v], sortie [c{i}]).
+/// Mise en page de la sequence i (entree [i:v], sortie [c{i}]) pour le format de sortie choisi.
 fn composite(s: &ShortSpec, i: usize) -> Result<String, String> {
     let a = &s.a;
+    let (ow, oh) = (s.out_w as i32, s.out_h as i32);
     match s.layout.as_str() {
-        "center" => Ok(format!("[{i}:v]{},scale=1080:1920:flags=lanczos,setsar=1[c{i}]", a.crop())),
-        "blur" => Ok(format!(
-            "[{i}:v]split=2[a{i}][b{i}];\
-             [a{i}]scale=216:384:force_original_aspect_ratio=increase,crop=216:384,gblur=sigma=5,scale=1080:1920:flags=bilinear,eq=brightness=-0.1[g{i}];\
-             [b{i}]{},scale=1080:-2:flags=lanczos,setsar=1[f{i}];\
-             [g{i}][f{i}]overlay=(W-w)/2:(H-h)/2[c{i}]", a.crop())),
+        "center" => Ok(format!("[{i}:v]{},scale={ow}:{oh}:flags=lanczos,setsar=1[c{i}]", a.crop())),
+        "blur" => {
+            // fond : meme flux zoome et flou (calcule en petit puis agrandi = leger) ; calque net transformable (taille + position)
+            let (bw, bh) = (ow / 5, oh / 5);
+            let fgw = (((ow as f64) * s.fg_s.clamp(0.2, 2.5) / 2.0).round() as i32 * 2).max(2);
+            let (dx, dy) = (s.fg_x.clamp(-1.0, 1.0) * ow as f64, s.fg_y.clamp(-1.0, 1.0) * oh as f64);
+            Ok(format!(
+                "[{i}:v]split=2[a{i}][b{i}];\
+                 [a{i}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},gblur=sigma=5,scale={ow}:{oh}:flags=bilinear,eq=brightness=-0.1[g{i}];\
+                 [b{i}]{},scale={fgw}:-2:flags=lanczos,setsar=1[f{i}];\
+                 [g{i}][f{i}]overlay=x=(W-w)/2+{dx:.1}:y=(H-h)/2+{dy:.1}[c{i}]", a.crop()))
+        }
         "split" => {
             let b = s.b.as_ref().ok_or("Seconde zone manquante")?;
-            let hb = ((1920.0 * s.pip_ratio.clamp(0.2, 0.5) / 2.0).round() as i32) * 2;
-            let ha = 1920 - hb;
+            let hb = (((oh as f64) * s.pip_ratio.clamp(0.2, 0.5) / 2.0).round() as i32) * 2;
+            let ha = oh - hb;
             let stack = if s.pip_top { format!("[mb{i}][ma{i}]vstack") } else { format!("[ma{i}][mb{i}]vstack") };
             Ok(format!(
                 "[{i}:v]split=2[a{i}][b{i}];\
-                 [a{i}]{},scale=1080:{ha}:flags=lanczos,setsar=1[ma{i}];\
-                 [b{i}]{},scale=1080:{hb}:flags=lanczos,setsar=1[mb{i}];\
+                 [a{i}]{},scale={ow}:{ha}:flags=lanczos,setsar=1[ma{i}];\
+                 [b{i}]{},scale={ow}:{hb}:flags=lanczos,setsar=1[mb{i}];\
                  {stack}[c{i}]", a.crop(), b.crop()))
         }
         _ => Err("Mise en page inconnue".into()),
@@ -90,11 +99,11 @@ fn seg_video(s: &ShortSpec, i: usize, g: &SegSpec, len: f64) -> Result<String, S
     if g.zoom > 1.001 {
         if g.anim {
             // zoom progressif de x1 vers x{zoom} sur toute la sequence (centre du cadre)
-            f += &format!(",zoompan=z='1+({:.4}-1)*min(1,on/{:.1})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=60",
-                          g.zoom, (len * 60.0).max(1.0));
+            f += &format!(",zoompan=z='1+({:.4}-1)*min(1,on/{:.1})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={}x{}:fps=60",
+                          g.zoom, (len * 60.0).max(1.0), s.out_w, s.out_h);
         } else {
             // punch-in fixe
-            f += &format!(",crop=w=trunc(1080/{z:.4}/2)*2:h=trunc(1920/{z:.4}/2)*2,scale=1080:1920:flags=lanczos", z = g.zoom);
+            f += &format!(",crop=w=trunc({ow}/{z:.4}/2)*2:h=trunc({oh}/{z:.4}/2)*2,scale={ow}:{oh}:flags=lanczos", z = g.zoom, ow = s.out_w, oh = s.out_h);
         }
     }
     f += &format!(",format=yuv420p,setsar=1[sv{i}]");
@@ -153,6 +162,8 @@ pub fn cancel_export() { CANCEL.store(true, Ordering::SeqCst); }
 
 async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String, String> {
     let (root, src) = checked(&dir, &spec.video)?;
+    if !matches!((spec.out_w, spec.out_h), (1080, 1920) | (1920, 1080) | (1080, 1080) | (1080, 1350)) { return Err("Format de sortie non pris en charge".into()); }
+    let (ow, oh) = (spec.out_w as f64, spec.out_h as f64);
     let n = spec.segs.len();
     if n == 0 || n > 30 { return Err("Aucune sequence a exporter".into()); }
     let segs: Vec<SegSpec> = spec.segs.iter().map(|g| SegSpec {
@@ -211,11 +222,11 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     // --- piste video secondaire : incrustations libres (placees sur la timeline de sortie) ---
     for (k, o) in spec.overlays.iter().enumerate() {
         let idx = n + m + k;
-        let (cx, cy, at) = (o.x.clamp(0.0, 1.0) * 1080.0, o.y.clamp(0.0, 1.0) * 1920.0, o.at.max(0.0));
+        let (cx, cy, at) = (o.x.clamp(0.0, 1.0) * ow, o.y.clamp(0.0, 1.0) * oh, o.at.max(0.0));
         parts.push(format!(
             "[{idx}:v]setpts=PTS-STARTPTS+{at:.3}/TB,scale={:.0}:-2,format=rgba[ov{k}];\
              [{vl}][ov{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:eof_action=pass:enable='between(t,{at:.3},{:.3})'[vo{k}]",
-            o.w.clamp(0.1, 1.0) * 1080.0, at + o.len));
+            o.w.clamp(0.1, 1.0) * ow, at + o.len));
         vl = format!("vo{k}");
     }
     // --- sous-titres et textes (ASS) ---
@@ -227,10 +238,10 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     // --- stickers ---
     for (k, st) in spec.stickers.iter().enumerate() {
         std::fs::write(tmp.join(format!("stk{k}.png")), &st.png).map_err(|e| e.to_string())?;
-        let (cx, cy) = (st.x.clamp(0.0, 1.0) * 1080.0, st.y.clamp(0.0, 1.0) * 1920.0);
+        let (cx, cy) = (st.x.clamp(0.0, 1.0) * ow, st.y.clamp(0.0, 1.0) * oh);
         parts.push(format!(
             "[{}:v]scale={:.0}:-1,format=rgba[st{k}];[{vl}][st{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:enable='between(t,{:.3},{:.3})'[vs{k}]",
-            n + m + oc + k, st.w.clamp(40.0, 1080.0), st.start.max(0.0), st.end));
+            n + m + oc + k, st.w.clamp(40.0, ow), st.start.max(0.0), st.end));
         vl = format!("vs{k}");
     }
     parts.push(format!("[{vl}]format=yuv420p[v]"));

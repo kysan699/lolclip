@@ -13,7 +13,7 @@ interface Cap { s: number; e: number; t: string }
 interface Aud { path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
 interface Ovl { path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
 interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
-interface Preset { name: string; layout: Layout; A: Box; B: Box; pipTop: boolean; pipRatio: number }
+interface Preset { name: string; layout: Layout; A: Box; B: Box; pipTop: boolean; pipRatio: number; fg?: { s: number; x: number; y: number } }
 interface Txt { t: string; x: number; y: number; s: number; e: number; size: number; color: string }
 interface Stk { emoji: string; x: number; y: number; size: number; s: number; e: number }
 interface Style { font: string; size: number; color: string; hl: string; outline: string; outlineW: number; shadow: number; anim: "none" | "word" | "highlight"; pos: number }
@@ -23,7 +23,9 @@ type Kind = "txt" | "stk" | "aud" | "cap" | "ovl";
 type Sel = { k: Kind; i: number } | null;
 
 export const isEditorOpen = () => alive;
-const W = 540, H = 960, MAXT = 180;
+let W = 540, H = 960, OW = 1080, OH = 1920;   // apercu = moitie de la sortie
+const MAXT = 180;
+const ASP: Record<string, [number, number]> = { "9:16": [1080, 1920], "16:9": [1920, 1080], "1:1": [1080, 1080], "4:5": [1080, 1350] };
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
 const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 const clamp = (x: number, a: number, b: number) => Math.min(b, Math.max(a, x));
@@ -44,6 +46,7 @@ let segs: Seg[] = [], sel = 0, ci = 0, cursor = 0, starts: number[] = [], lens: 
 let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] = [], stks: Stk[] = [], auds: Aud[] = [], ovls: Ovl[] = [], mainVol = 1;
 let lib: Lib[] = [], safe = localStorage.getItem("vsafe") === "1", unl2: UnlistenFn | null = null;
 let style: Style = { ...DEF }, selItem: Sel = null, dirty = true, raf = 0, exporting = false, dragO = false;
+let asp = "9:16", mz = "fit", tool: "sel" | "razor" = "sel", tz = 1, gmode: "content" | "layer" = "content", fg = { s: 1, x: 0, y: 0 }, ro: ResizeObserver | null = null;
 let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
 const dur = () => g.duration || 1;
 
@@ -67,8 +70,8 @@ function seekOut(T: number) {
 const zoomAt = (c: number, T: number) => { const sg = segs[c]; if (sg.zoom <= 1.001) return 1; return sg.anim ? 1 + (sg.zoom - 1) * clamp((T - starts[c]) / lens[c], 0, 1) : sg.zoom; };
 
 /* ================= geometrie du cadrage (presets 9:16 conserves) ================= */
-const hb = () => Math.round((pipRatio * 1920) / 2) * 2;
-const target = (k: K): number | null => layout === "center" ? 1080 / 1920 : layout === "blur" ? null : k === "A" ? 1080 / (1920 - hb()) : 1080 / hb();
+const hb = () => Math.round((pipRatio * OH) / 2) * 2;
+const target = (k: K): number | null => layout === "center" ? OW / OH : layout === "blur" ? null : k === "A" ? OW / (OH - hb()) : OW / hb();
 const hOf = (w: number, ar: number) => (w * SW) / ar / SH;
 const wOf = (h: number, ar: number) => (h * SH * ar) / SW;
 function fitBox(k: K) {
@@ -78,81 +81,217 @@ function fitBox(k: K) {
   b.w = w; b.h = h; b.x = clamp(b.x, 0, 1 - w); b.y = clamp(b.y, 0, 1 - h);
 }
 function resetBoxes() {
+  fg = { s: 1, x: 0, y: 0 };
   boxes = { A: { x: 0, y: 0, w: 1, h: 1 }, B: { x: 0.78, y: 0.7, w: 0.22, h: 0.2 } };
   if (layout !== "blur") { fitBox("A"); boxes.A.x = (1 - boxes.A.w) / 2; }
   if (layout === "split") { fitBox("B"); boxes.B.y = clamp(0.97 - boxes.B.h, 0, 1 - boxes.B.h); }
 }
 
 /* ================= ouverture / fermeture ================= */
+/* ================= format de sortie, moniteur, panneaux ================= */
+function setAspect(a: string, init = false) {
+  const [w, h] = ASP[a] ?? ASP["9:16"]; asp = ASP[a] ? a : "9:16"; OW = w; OH = h; W = w / 2; H = h / 2;
+  localStorage.setItem("vasp", asp);
+  if (init) return;
+  cvEl.width = W; cvEl.height = H; tc.canvas.width = W; tc.canvas.height = H;
+  bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
+  fitBox("A"); fitBox("B"); applyBoxes(); layoutMonitor(); applySafe(); dirty = true;
+}
+/** Taille du moniteur de programme : Ajuster (Fit) ou pourcentage de la resolution de sortie. */
+function layoutMonitor() {
+  const view = document.querySelector<HTMLElement>("#pmview"), box = document.querySelector<HTMLElement>("#cvw"); if (!view || !box) return;
+  let cw: number, ch: number;
+  if (mz === "fit") { const k = Math.max(0.05, Math.min((view.clientWidth - 16) / OW, (view.clientHeight - 16) / OH)); cw = OW * k; ch = OH * k; }
+  else { const z = Number(mz) / 100; cw = OW * z; ch = OH * z; }
+  box.style.width = `${Math.round(cw)}px`; box.style.height = `${Math.round(ch)}px`;
+  const f = document.querySelector("#pmfmt"); if (f) f.textContent = `${OW}×${OH} · ${asp}`;
+}
+function layoutSource() {
+  const body = document.querySelector<HTMLElement>(".srcbody"), box = document.querySelector<HTMLElement>("#srcw"); if (!body || !box) return;
+  const k = Math.max(0.05, Math.min((body.clientWidth - 16) / SW, (body.clientHeight - 16) / SH));
+  box.style.width = `${Math.round(SW * k)}px`; box.style.height = `${Math.round(SH * k)}px`;
+}
+function applySafe() {
+  document.querySelector("#safe")?.classList.toggle("on", safe && asp === "9:16");   // zones TikTok / Shorts : format vertical uniquement
+  document.querySelector("#safeb")?.classList.toggle("on", safe);
+}
+
+/** Separateur glissable entre deux panneaux (taille memorisee). */
+function bindSplit(id: string, axis: "x" | "y", panel: string, prop: string, sign: 1 | -1, min: number, max: () => number) {
+  const el = $(id); let p0 = 0, v0 = 0, down = false;
+  el.onpointerdown = e => { down = true; el.setPointerCapture(e.pointerId); el.classList.add("on"); p0 = axis === "x" ? e.clientX : e.clientY; const r = $(panel).getBoundingClientRect(); v0 = axis === "x" ? r.width : r.height; };
+  el.onpointermove = e => {
+    if (!down) return;
+    const d = (axis === "x" ? e.clientX : e.clientY) - p0, nv = clamp(v0 + sign * d, min, max());
+    $("#edws").style.setProperty(prop, `${Math.round(nv)}px`);
+  };
+  el.onpointerup = el.onpointercancel = () => {
+    down = false; el.classList.remove("on");
+    const ws = $("#edws"); localStorage.setItem("edlayout", JSON.stringify({ lw: ws.style.getPropertyValue("--lw"), pw: ws.style.getPropertyValue("--pw"), bh: ws.style.getPropertyValue("--bh") }));
+  };
+}
+
+/* ================= poignees sur le moniteur + reperes magnetiques ================= */
+type GT = { cx: number; cy: number; w: number; h: number; kind: "ovl" | "stk" | "txt" | "fg" };
+function gizTarget(): GT | null {
+  if (selItem) {
+    const { k, i } = selItem;
+    if (k === "ovl" && ovls[i] && cursor >= ovls[i].at && cursor < ovls[i].at + ovls[i].len) { const o = ovls[i]; return { cx: o.x, cy: o.y, w: o.w, h: ovlH(o), kind: "ovl" }; }
+    if (k === "stk" && stks[i] && cursor >= stks[i].s && cursor < stks[i].e) { const t = stks[i]; return { cx: t.x, cy: t.y, w: t.size / OW, h: t.size / OH, kind: "stk" }; }
+    if (k === "txt" && txts[i] && cursor >= txts[i].s && cursor < txts[i].e) {
+      const t = txts[i]; cv.font = `bold ${t.size / 2}px "${style.font}"`;
+      const tw = cv.measureText(t.t).width, lines = Math.max(1, Math.ceil(tw / (W * 0.88)));
+      return { cx: t.x, cy: t.y, w: Math.min(tw + 14, W * 0.92) / W, h: (lines * (t.size / 2) * 1.2 + 8) / H, kind: "txt" };
+    }
+  }
+  if (gmode === "layer" && layout === "blur") { const A = boxes.A; return { cx: 0.5 + fg.x, cy: 0.5 + fg.y, w: fg.s, h: (fg.s * W * (A.h * SH)) / (A.w * SW) / H, kind: "fg" }; }
+  return null;
+}
+function drawGizmo() {
+  const box = document.querySelector<HTMLElement>("#gz .gbox"); if (!box) return;
+  const t = gizTarget();
+  if (!t) { box.style.display = "none"; return; }
+  box.style.cssText = `display:block;left:${(t.cx - t.w / 2) * 100}%;top:${(t.cy - t.h / 2) * 100}%;width:${t.w * 100}%;height:${t.h * 100}%`;
+}
+const showGuides = (v2: boolean, h2: boolean) => { document.querySelector("#gz .gl.v")?.classList.toggle("on", v2); document.querySelector("#gz .gl.h")?.classList.toggle("on", h2); };
+/** Aimantation au centre du cadre (tolerance 1,5 %). */
+function snapXY(nx: number, ny: number): [number, number, boolean, boolean] {
+  const sx = Math.abs(nx - 0.5) < 0.015, sy = Math.abs(ny - 0.5) < 0.015;
+  return [sx ? 0.5 : nx, sy ? 0.5 : ny, sx, sy];
+}
+function gizSize(k: GT["kind"]): number { const i = selItem?.i ?? 0; return k === "ovl" ? ovls[i].w : k === "stk" ? stks[i].size : k === "txt" ? txts[i].size : fg.s; }
+function gizSet(k: GT["kind"], val: number) {
+  const i = selItem?.i ?? 0;
+  if (k === "ovl") ovls[i].w = clamp(val, 0.1, 1); else if (k === "stk") stks[i].size = clamp(val, 80, 900); else if (k === "txt") txts[i].size = clamp(val, 30, 220); else fg.s = clamp(val, 0.2, 2.5);
+}
+function bindGizmo() {
+  const gz = $("#gz"); let mode = "", ox = 0, oy = 0, d0 = 1, v0 = 1;
+  const pos = (e: PointerEvent): [number, number, DOMRect] => { const r = $("#cvw").getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, r]; };
+  gz.onpointerdown = e => {
+    const tg = e.target as HTMLElement; if (!tg.closest(".gbox")) return;
+    const t = gizTarget(); if (!t) return; const [px, py, r] = pos(e);
+    gz.setPointerCapture(e.pointerId); e.preventDefault();
+    if (tg.classList.contains("gh")) { mode = "size"; d0 = Math.max(1, Math.hypot((px - t.cx) * r.width, (py - t.cy) * r.height)); v0 = gizSize(t.kind); }
+    else { mode = "move"; ox = px - t.cx; oy = py - t.cy; }
+  };
+  gz.onpointermove = e => {
+    if (!mode) return; const t = gizTarget(); if (!t) return; const [px, py, r] = pos(e);
+    if (mode === "size") gizSet(t.kind, v0 * (Math.hypot((px - t.cx) * r.width, (py - t.cy) * r.height) / d0));
+    else {
+      const [nx, ny, sx, sy] = snapXY(clamp(px - ox, 0.03, 0.97), clamp(py - oy, 0.03, 0.97)); showGuides(sx, sy);
+      if (t.kind === "fg") { fg.x = nx - 0.5; fg.y = ny - 0.5; }
+      else { const it = t.kind === "ovl" ? ovls[selItem!.i] : t.kind === "stk" ? stks[selItem!.i] : txts[selItem!.i]; it.x = nx; it.y = ny; }
+    }
+    dirty = true;
+  };
+  gz.onpointerup = gz.onpointercancel = () => { if (mode === "size" && selItem) renderPanel(); mode = ""; showGuides(false, false); };
+}
+
+/* ================= ouverture / fermeture ================= */
 export function openEditor(game: EdGame, c: Ctx, at = 0) {
   closeEditor();
-  g = game; ctx = c; alive = true; layout = "blur"; active = "A"; tab = "seq";
-  peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1;
-  try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; } sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true;
+  g = game; ctx = c; alive = true; layout = "blur"; active = "A"; tab = "seq"; tool = "sel"; tz = 1; gmode = "content"; fg = { s: 1, x: 0, y: 0 };
+  peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true;
+  try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
+  setAspect(localStorage.getItem("vasp") ?? "9:16", true); mz = localStorage.getItem("vmz") ?? "fit";
   const s0 = Math.max(0, g.duration ? Math.min(at, g.duration - 3) : at);
   segs = [{ s: s0, e: g.duration ? Math.min(g.duration, s0 + 30) : s0 + 30, speed: 1, zoom: 1, anim: false, tr: "fade", trd: 0.4 }];
   lay();
 
-  $("#page").innerHTML = `
-  <div class="ed">
-    <div class="edtop"><button class="back" id="eback">← Retour</button><h1>Éditeur vertical</h1><small>${esc(g.champion)} · 9:16 · 1080×1920 · 60 fps</small></div>
-    <div class="edgrid">
-      <section class="edl">
-        <div class="srcw" id="srcw"><video id="ev" preload="auto"></video><div id="boxes"></div></div>
-        <div class="edrow">
-          <button class="btn" id="eplay">Lecture</button><span id="etime" class="mu">0:00 / 0:00</span><span class="sp"></span>
-          <button class="btn" id="splitb" title="Coupe la séquence à la position de lecture (S)">Scinder (S)</button>
-          <button class="btn" id="delb" title="Supprime la séquence sélectionnée (Suppr)">Supprimer</button>
-          <button class="btn" id="addb" title="Ajoute une séquence à la position de lecture de la source">+ Séquence</button>
+  const host = $("#page"); host.classList.add("ed-mode");
+  host.innerHTML = `
+  <div class="ed" id="ed">
+    <header class="edbar">
+      <button class="back" id="eback">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.champion)}</small><span class="sp"></span>
+      <div class="prog" id="eprog" hidden><div id="ebar"></div><span id="epct">0 %</span><button class="btn s" id="ecan">Annuler</button></div>
+      <button class="btn pri" id="eexp">Exporter</button>
+    </header>
+    <div class="edws" id="edws">
+      <div class="edtop">
+        <section class="pnl" id="lp"><div class="ph">Projet <span class="mu">médias · presets · effets</span></div>
+          <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<button data-t="${k}">${l}</button>`).join("")}</div><div id="pn" class="pbody"></div></section>
+        <div class="spl x" id="spl1" title="Glisse pour redimensionner"></div>
+        <section class="pnl" id="sm"><div class="ph">Moniteur source <span class="mu">cadrage du jeu</span></div>
+          <div class="srcbody"><div class="srcw" id="srcw"><video id="ev" preload="auto"></video><div id="boxes"></div></div></div></section>
+        <div class="spl x" id="spl2" title="Glisse pour redimensionner"></div>
+        <section class="pnl" id="pm"><div class="ph">Moniteur de programme <span class="mu" id="pmfmt"></span></div>
+          <div class="pmview" id="pmview"><div class="cvw" id="cvw"><canvas id="cv" width="${W}" height="${H}"></canvas>
+            <div id="safe"><i class="sz t">Barre du haut</i><i class="sz r">Boutons</i><i class="sz b">Légende · musique</i></div>
+            <div id="gz"><div class="gbox"><i class="gh nw"></i><i class="gh ne"></i><i class="gh sw"></i><i class="gh se"></i></div><i class="gl v"></i><i class="gl h"></i></div></div></div>
+          <div class="mctl">
+            <button class="ib" id="fbk" title="Image précédente ( , )">${SVGI("M6 6h2v12H6zM20 6v12L9.5 12z")}</button>
+            <button class="btn" id="eplay">Lecture</button>
+            <button class="ib" id="ffw" title="Image suivante ( ; )">${SVGI("M16 6h2v12h-2zM4 6v12l10.5-6z")}</button>
+            <span id="etime" class="mu">0:00 / 0:00</span><span class="sp"></span>
+            <select id="asp" title="Format de sortie">${[["9:16", "9:16 · Vertical (TikTok / Shorts)"], ["16:9", "16:9 · Paysage"], ["1:1", "1:1 · Carré"], ["4:5", "4:5 · Portrait"]].map(([k, l]) => `<option value="${k}"${k === asp ? " selected" : ""}>${l}</option>`).join("")}</select>
+            <select id="mzoom" title="Zoom du moniteur">${[["fit", "Ajuster"], ["25", "25 %"], ["50", "50 %"], ["75", "75 %"], ["100", "100 %"], ["150", "150 %"]].map(([k, l]) => `<option value="${k}"${k === mz ? " selected" : ""}>${l}</option>`).join("")}</select>
+            <div class="seg" id="gm" title="Contenu : déplacer / zoomer l'image dans le cadre. Calque : déplacer / redimensionner la vidéo (Fond flouté)."><button data-g="content" class="on">Contenu</button><button data-g="layer">Calque</button></div>
+            <button class="btn s" id="safeb" title="Affiche l'emplacement des boutons TikTok / Shorts / Reels (format vertical)">Zone de sécurité</button>
+          </div></section>
+      </div>
+      <div class="spl y" id="spl3" title="Glisse pour redimensionner"></div>
+      <section class="pnl" id="tp">
+        <div class="tbar">
+          <button class="btn s tool on" id="tsel" title="Sélection (V)">Sélection</button><button class="btn s tool" id="trz" title="Rasoir : un clic sur un élément le coupe (C)">Rasoir</button><span class="vsep"></span>
+          <button class="btn s" id="splitb" title="Coupe à la position de lecture (S)">Scinder (S)</button><button class="btn s" id="delb" title="Supprime la sélection (Suppr)">Supprimer</button><button class="btn s" id="addb">+ Séquence</button><span class="vsep"></span>
+          <button class="btn s" id="mk">+ Marqueur (M)</button><button class="btn s" id="pk">Détecter les pics audio</button>
+          <span class="sp"></span><span class="mu">Sortie <b id="tot"></b></span><span class="vsep"></span>
+          <span class="mu">Zoom</span><button class="btn s" id="tzout" title="Ctrl + molette">−</button><button class="btn s" id="tzin">+</button><button class="btn s" id="tzfit">Ajuster</button>
         </div>
-        <div class="lbl">Partie entière — poignées bleues = début / fin de la séquence sélectionnée</div>
-        <div id="ovw"></div>
+        <div class="tover"><div id="ovw"></div></div>
         <div class="edrow" id="bnd"></div>
-        <div class="lbl">Montage — sortie : <b id="tot"></b> <span class="mu">(max. ${MAXT} s · glisse les blocs texte / audio / sous-titres pour les placer)</span></div>
-        <div id="mt"></div>
-        <div class="edrow"><button class="btn" id="mk">+ Marqueur (M)</button><button class="btn" id="pk">Détecter les moments forts audio</button></div>
+        <div id="mt" class="mscroll"></div>
         <div id="sug" class="chips"></div>
-        <p class="hint">Espace lecture · S scinder · Suppr supprimer · I / O début / fin de la séquence · M marqueur · ← → ±1 s · , ; image par image. Les transitions et le ralenti sont appliqués à l'export (l'aperçu montre des coupes franches).</p>
       </section>
-      <aside class="edr">
-        <div class="edrow"><button class="btn s" id="safeb" title="Affiche l'emplacement des boutons TikTok / Shorts / Reels">Zone de sécurité</button><span class="mu">Glisse / molette sur l'aperçu = cadrer</span></div>
-        <div class="cvw"><canvas id="cv" width="${W}" height="${H}"></canvas>
-          <div id="safe"><i class="sz t">Barre du haut</i><i class="sz r">Boutons</i><i class="sz b">Légende · musique</i></div></div>
-        <button class="btn pri wide" id="eexp">Exporter le Short</button>
-        <div class="prog" id="eprog" hidden><div id="ebar"></div><span id="epct">0 %</span><button class="btn s" id="ecan">Annuler</button></div>
-        <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<button data-t="${k}">${l}</button>`).join("")}</div>
-        <div id="pn"></div>
-      </aside>
     </div>
   </div>`;
 
   v = $<HTMLVideoElement>("#ev");
   cvEl = $<HTMLCanvasElement>("#cv"); cv = cvEl.getContext("2d")!;
-  const mk = () => { const c2 = document.createElement("canvas"); c2.width = W; c2.height = H; return c2.getContext("2d")!; };
-  tc = mk(); bg = document.createElement("canvas").getContext("2d")!; bg.canvas.width = 54; bg.canvas.height = 96;
+  const mkc = () => { const c2 = document.createElement("canvas"); c2.width = W; c2.height = H; return c2.getContext("2d")!; };
+  tc = mkc(); bg = document.createElement("canvas").getContext("2d")!; bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
   v.volume = clamp(Number(localStorage.getItem("vol") ?? 0.6), 0, 1);
   v.src = convertFileSrc(g.video);
   v.onloadedmetadata = () => {
     SW = v.videoWidth || 1920; SH = v.videoHeight || 1080;
-    $("#srcw").style.aspectRatio = `${SW} / ${SH}`;
     if (!g.duration) { g.duration = v.duration; const s0b = clamp(segs[0].s, 0, Math.max(0, g.duration - 3)); segs[0].s = s0b; segs[0].e = Math.min(g.duration, s0b + 30); }
-    resetBoxes(); buildBoxes(); lay(); seekOut(0); update();
+    resetBoxes(); buildBoxes(); lay(); layoutSource(); layoutMonitor(); seekOut(0); update();
   };
   v.onseeked = () => { dirty = true; };
   v.onplay = () => { $("#eplay").textContent = "Pause"; };
   v.onpause = () => { $("#eplay").textContent = "Lecture"; dirty = true; auds.forEach(a => a.el.pause()); ovls.forEach(o => o.el.pause()); };
 
+  /* disposition : separateurs glissables, tailles memorisees, adaptation a la fenetre */
+  const ws = $("#edws");
+  try { const l = JSON.parse(localStorage.getItem("edlayout") ?? "{}"); for (const [k, p] of [["lw", "--lw"], ["pw", "--pw"], ["bh", "--bh"]]) if (l[k]) ws.style.setProperty(p, l[k]); } catch { /* defaut */ }
+  const wsW = () => ws.clientWidth, wsH = () => ws.clientHeight, pwid = (id: string) => $(id).getBoundingClientRect().width;
+  bindSplit("#spl1", "x", "#lp", "--lw", 1, 220, () => wsW() - pwid("#pm") - 12 - 200);
+  bindSplit("#spl2", "x", "#pm", "--pw", -1, 250, () => wsW() - pwid("#lp") - 12 - 200);
+  bindSplit("#spl3", "y", "#tp", "--bh", -1, 170, () => wsH() - 6 - 200);
+  ro = new ResizeObserver(() => { layoutMonitor(); layoutSource(); drawMaster(); dirty = true; });
+  ro.observe($("#pmview")); ro.observe(document.querySelector(".srcbody")!); ro.observe($("#mt"));
+
   $("#eback").onclick = () => { closeEditor(); ctx.back(); };
   $("#eplay").onclick = togglePlay; v.onclick = togglePlay;
+  $("#fbk").onclick = () => { v.pause(); seekOut(cursor - 1 / 60); }; $("#ffw").onclick = () => { v.pause(); seekOut(cursor + 1 / 60); };
   $("#splitb").onclick = splitAtCursor; $("#delb").onclick = deleteSel; $("#addb").onclick = addSeg;
   $("#mk").onclick = addMarker; $("#pk").onclick = detect;
-  const sb = $("#safeb"), applySafe = () => { $("#safe").classList.toggle("on", safe); sb.classList.toggle("on", safe); };
-  sb.onclick = () => { safe = !safe; localStorage.setItem("vsafe", safe ? "1" : "0"); applySafe(); }; applySafe();
+  $("#tsel").onclick = () => setTool("sel"); $("#trz").onclick = () => setTool("razor");
+  $("#tzin").onclick = () => setTz(tz * 1.5); $("#tzout").onclick = () => setTz(tz / 1.5); $("#tzfit").onclick = () => setTz(1);
+  const asel = $<HTMLSelectElement>("#asp"); asel.onchange = () => { setAspect(asel.value); asel.blur(); };
+  const zsel = $<HTMLSelectElement>("#mzoom"); zsel.onchange = () => { mz = zsel.value; localStorage.setItem("vmz", mz); layoutMonitor(); zsel.blur(); };
+  document.querySelectorAll<HTMLElement>("#gm button").forEach(b => (b.onclick = () => {
+    gmode = b.dataset.g as "content" | "layer";
+    document.querySelectorAll<HTMLElement>("#gm button").forEach(x => x.classList.toggle("on", x === b));
+    if (gmode === "layer" && layout !== "blur") ctx.toast("Le mode Calque s'applique à la mise en page « Fond flouté ».");
+    dirty = true;
+  }));
+  $("#safeb").onclick = () => { safe = !safe; localStorage.setItem("vsafe", safe ? "1" : "0"); applySafe(); }; applySafe();
   listen<{ paths: string[] }>("tauri://drag-drop", e => { if (alive) importPaths(e.payload.paths ?? []); }).then(u => { if (alive) unl2 = u; else u(); });
   $("#eexp").onclick = exportNow; $("#ecan").onclick = () => invoke("cancel_export");
   $("#tabs").onclick = e => { const t = (e.target as HTMLElement).dataset.t; if (t) { tab = t; renderPanel(); } };
-  bindOverview(); bindMaster(); bindCanvas();
+  bindOverview(); bindMaster(); bindCanvas(); bindGizmo();
   keyFn = onKey; document.addEventListener("keydown", keyFn);
   listen<number>("export-progress", e => {
     const p = Math.round(e.payload * 100);
@@ -160,9 +299,10 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
     const t = document.querySelector<HTMLElement>("#epct"); if (t) t.textContent = p + " %";
   }).then(u => { if (alive) unl = u; else u(); });
 
-  renderPanel(); update();
+  layoutMonitor(); renderPanel(); update();
   raf = requestAnimationFrame(tick);
 }
+const SVGI = (d: string) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="${d}"/></svg>`;
 
 export function closeEditor() {
   if (!alive) return;
@@ -172,6 +312,7 @@ export function closeEditor() {
   if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
   if (keyFn) document.removeEventListener("keydown", keyFn);
   keyFn = null; unl?.(); unl = null;
+  ro?.disconnect(); ro = null; document.querySelector("#page")?.classList.remove("ed-mode");
 }
 
 /* ================= lecture : sequences, vitesse, audio additionnel ================= */
@@ -187,7 +328,7 @@ function tick() {
     syncAudio(); syncOvl(true);
   }
   if (!v.paused || dirty) {
-    if (v.paused && ovls.length) syncOvl(false); draw(); playhead(); dirty = false; }
+    if (v.paused && ovls.length) syncOvl(false); draw(); drawGizmo(); playhead(); dirty = false; }
   raf = requestAnimationFrame(tick);
 }
 function syncAudio() {
@@ -233,7 +374,7 @@ function setSeg(i: number, p: Partial<Seg>, quiet = false): boolean {
   return true;
 }
 function splitSeg() {
-  const sg = segs[ci], T = v.currentTime;
+  const sg = segs[ci], T = sg.s + (cursor - starts[ci]) * sg.speed;   // position source calculee depuis la timeline
   if (T - sg.s < 0.2 || sg.e - T < 0.2) return ctx.toast("Place la tête de lecture à l'intérieur d'une séquence.");
   segs.splice(ci, 1, { ...sg, e: T }, { ...sg, s: T, tr: "cut", trd: 0.4 });
   sel = ci + 1; update(); seekOut(starts[sel]); renderPanel();
@@ -287,6 +428,8 @@ function onKey(e: KeyboardEvent) {
   const k = e.key.toLowerCase();
   if (k === " ") { e.preventDefault(); togglePlay(); }
   else if (k === "s") splitAtCursor();
+  else if (k === "v") setTool("sel");
+  else if (k === "c") setTool("razor");
   else if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSel(); }
   else if (k === "i") { if (setSeg(sel, { s: segs[ci].s + (v.currentTime - segs[ci].s) })) update(); }
   else if (k === "o") { if (setSeg(sel, { e: v.currentTime })) update(); }
@@ -304,11 +447,11 @@ function compose(c: CanvasRenderingContext2D) {
   const A = boxes.A;
   if (layout === "center") c.drawImage(v, ...src(A), 0, 0, W, H);
   else if (layout === "blur") {
-    const sw = (SH * 9) / 16;
-    bg.drawImage(v, (SW - sw) / 2, 0, sw, SH, 0, 0, 54, 96);
+    const ar = W / H; let sw = SH * ar, sh = SH; if (sw > SW) { sw = SW; sh = SW / ar; }   // fond : meme flux, zoome (cover)
+    bg.drawImage(v, (SW - sw) / 2, (SH - sh) / 2, sw, sh, 0, 0, bg.canvas.width, bg.canvas.height);
     c.drawImage(bg.canvas, 0, 0, W, H); c.fillStyle = "rgba(0,0,0,.28)"; c.fillRect(0, 0, W, H);
-    const h = (W * (A.h * SH)) / (A.w * SW);
-    c.drawImage(v, ...src(A), 0, (H - h) / 2, W, h);
+    const fw = W * fg.s, fh = (fw * (A.h * SH)) / (A.w * SW);
+    c.drawImage(v, ...src(A), W / 2 + fg.x * W - fw / 2, H / 2 + fg.y * H - fh / 2, fw, fh);
   } else {
     const h2 = hb() / 2, ha = H - h2;
     c.drawImage(v, ...src(A), 0, pipTop ? h2 : 0, W, ha);
@@ -335,12 +478,6 @@ function draw() {
     const idx = Math.min(words.length - 1, Math.floor(((cursor - c.s) / (c.e - c.s)) * words.length));
     paintWords(words, style.anim === "word" ? idx + 1 : words.length, style.anim === "none" ? -1 : idx, style.pos * H, style.size / 2, style.color, W / 2);
   }
-  // cadre de selection d'un texte / sticker
-  if (selItem && (selItem.k === "txt" || selItem.k === "stk" || selItem.k === "ovl")) {
-    const it = selItem.k === "txt" ? txts[selItem.i] : selItem.k === "stk" ? stks[selItem.i] : ovls[selItem.i];
-    const [s0, e0] = it ? (selItem.k === "ovl" ? [ovls[selItem.i].at, ovls[selItem.i].at + ovls[selItem.i].len] : [(it as Txt).s, (it as Txt).e]) : [0, 0];
-    if (it && cursor >= s0 && cursor < e0) { cv.strokeStyle = "#5b8cff"; cv.lineWidth = 2; cv.setLineDash([5, 4]); cv.strokeRect(it.x * W - 60, it.y * H - 40, 120, 80); cv.setLineDash([]); }
-  }
 }
 function paintWords(words: string[], shown: number, hi: number, yc: number, px: number, color: string, cx: number) {
   if (!words.length) return;
@@ -365,7 +502,7 @@ function paintWords(words: string[], shown: number, hi: number, yc: number, px: 
 }
 /** Bande de l'apercu occupee par un calque (pour cadrer directement sur le canevas). */
 function bandAt(ny: number): { k: K; hgt: number } {
-  if (layout === "split") { const f = hb() / 1920; return pipTop ? (ny < f ? { k: "B", hgt: f } : { k: "A", hgt: 1 - f }) : (ny < 1 - f ? { k: "A", hgt: 1 - f } : { k: "B", hgt: f }); }
+  if (layout === "split") { const f = hb() / OH; return pipTop ? (ny < f ? { k: "B", hgt: f } : { k: "A", hgt: 1 - f }) : (ny < 1 - f ? { k: "A", hgt: 1 - f } : { k: "B", hgt: f }); }
   if (layout === "blur") return { k: "A", hgt: Math.min(1, (W * (boxes.A.h * SH)) / (boxes.A.w * SW) / H) };
   return { k: "A", hgt: 1 };
 }
@@ -385,13 +522,15 @@ function bindCanvas() {
     if (!best) { const oi = hitOvl(nx, ny); if (oi >= 0) best = { k: "ovl", i: oi }; }
     cvEl.setPointerCapture(e.pointerId);
     if (best) { selItem = best; dragO = true; drawMaster(); dirty = true; return; }
+    if (gmode === "layer") return;   // mode Calque : on ne deplace pas le contenu
     const bd2 = bandAt(ny); pan = { k: bd2.k, st: { ...boxes[bd2.k] }, x0: e.clientX, y0: e.clientY, hpx: bd2.hgt * r.height }; active = bd2.k; applyBoxes();
   };
   cvEl.onpointermove = e => {
     const r = cvEl.getBoundingClientRect();
     if (dragO && selItem) {
       const it = selItem.k === "txt" ? txts[selItem.i] : selItem.k === "stk" ? stks[selItem.i] : ovls[selItem.i];
-      it.x = clamp((e.clientX - r.left) / r.width, 0.03, 0.97); it.y = clamp((e.clientY - r.top) / r.height, 0.03, 0.97); dirty = true;
+      const [sx2, sy2, gx, gy] = snapXY(clamp((e.clientX - r.left) / r.width, 0.03, 0.97), clamp((e.clientY - r.top) / r.height, 0.03, 0.97));
+      it.x = sx2; it.y = sy2; showGuides(gx, gy); dirty = true;
     } else if (pan) {
       const b = boxes[pan.k];
       b.x = clamp(pan.st.x - ((e.clientX - pan.x0) / r.width) * pan.st.w, 0, 1 - b.w);
@@ -399,7 +538,7 @@ function bindCanvas() {
       applyBoxes(); dirty = true;
     }
   };
-  cvEl.onpointerup = cvEl.onpointercancel = () => { dragO = false; pan = null; };
+  cvEl.onpointerup = cvEl.onpointercancel = () => { dragO = false; pan = null; showGuides(false, false); };
   cvEl.onwheel = e => {
     e.preventDefault();
     const r = cvEl.getBoundingClientRect(), nx = (e.clientX - r.left) / r.width, ny = (e.clientY - r.top) / r.height;
@@ -507,9 +646,19 @@ function drawMaster() {
     auds.map((a, i) => blk("aud", i, a.at, a.at + a.len, a.name + (a.duck ? " · duck" : ""), on("aud", i))).join(""),
     caps.map((c, i) => blk("cap", i, c.s, c.e, c.t, on("cap", i))).join(""),
   ];
-  $("#mt").innerHTML = `<div class="ml">${["Vidéo", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres"].map(n => `<span>${n}</span>`).join("")}</div>
-    <div class="mtr" id="mtr">${rows.map(r => `<div class="trk">${r}</div>`).join("")}<div id="mph"></div></div>`;
+  const mt = $("#mt"), wpx = Math.max(300, mt.clientWidth - 78) * tz;
+  const step = [1, 2, 5, 10, 15, 30, 60, 120].find(s => (s / T) * wpx >= 64) ?? 120;
+  let ticks = ""; for (let t = 0; t <= T + 0.01; t += step) ticks += `<i style="left:${pc(t)}%"><b>${fmt(t)}</b></i>`;
+  mt.innerHTML = `<div class="mrows" style="width:calc(78px + (100% - 78px) * ${tz})">
+    <div class="ml"><span class="rl"></span>${["Vidéo", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres"].map(n => `<span>${n}</span>`).join("")}</div>
+    <div class="mtr" id="mtr"><div class="ruler">${ticks}</div>${rows.map(r => `<div class="trk">${r}</div>`).join("")}<div id="mph"></div></div></div>`;
 }
+function setTool(t: "sel" | "razor") {
+  tool = t;
+  document.querySelector("#tsel")?.classList.toggle("on", t === "sel"); document.querySelector("#trz")?.classList.toggle("on", t === "razor");
+  document.querySelector("#mt")?.classList.toggle("razor", t === "razor");
+}
+function setTz(z: number) { tz = clamp(z, 1, 30); drawMaster(); dirty = true; }
 function bindMaster() {
   const el = $("#mt"); let drag = "", it: { k: Kind; i: number } | null = null, o: [number, number] = [0, 0], x0 = 0, segI = 0, moved = false;
   const rect = () => $("#mtr").getBoundingClientRect();
@@ -520,6 +669,11 @@ function bindMaster() {
     el.setPointerCapture(e.pointerId);
     if (!b || b.dataset.k === "gam") { drag = "scrub"; seekOut(tAt(e.clientX)); if (b) { tab = "audio"; renderPanel(); } return; }
     const k = b.dataset.k as string, i = +b.dataset.i!;
+    if (tool === "razor") {   // outil Rasoir : un clic coupe l'element a cet endroit
+      seekOut(tAt(e.clientX));
+      if (k === "seg") { sel = ci; selItem = null; splitSeg(); } else { selItem = { k: k as Kind, i }; splitAtCursor(); }
+      drag = ""; return;
+    }
     if (k === "seg") { sel = i; selItem = null; segI = i; x0 = e.clientX; moved = false; drag = "seg"; update(); seekOut(tAt(e.clientX)); renderPanel(); return; }
     it = { k: k as Kind, i }; selItem = it; o = seItem(it.k, i); x0 = e.clientX;
     drag = tg.classList.contains("rz") ? "rz" : "mv"; drawMaster(); renderPanel(); dirty = true;
@@ -539,10 +693,16 @@ function bindMaster() {
     } else if (drag === "mv" || drag === "rz") renderPanel();
     el.classList.remove("moving"); drag = ""; it = null; moved = false;
   };
+  el.onwheel = e => { if (e.ctrlKey) { e.preventDefault(); setTz(tz * (e.deltaY < 0 ? 1.25 : 0.8)); } };   // Ctrl + molette = zoom timeline
 }
 function playhead() {
   const ph = document.querySelector<HTMLElement>("#mph"); if (ph) ph.style.left = `${clamp((cursor / Math.max(total, 1)) * 100, 0, 100)}%`;
   const t = document.querySelector<HTMLElement>("#etime"); if (t) t.textContent = `${fmt1(cursor)} / ${fmt1(total)}`;
+  const mtr = document.querySelector<HTMLElement>("#mtr");
+  if (tz > 1 && !v.paused && mtr) {   // la timeline suit la lecture quand elle est zoomee
+    const mt = $("#mt"), x = (cursor / Math.max(total, 1)) * mtr.offsetWidth + 78;
+    if (x < mt.scrollLeft + 90 || x > mt.scrollLeft + mt.clientWidth - 30) mt.scrollLeft = Math.max(0, x - mt.clientWidth * 0.3);
+  }
 }
 function deleteItem() {
   if (!selItem) return; const { k, i } = selItem;
@@ -616,11 +776,11 @@ function addOverlayFrom(l: Lib) {
 const getPresets = (): Preset[] => { try { return JSON.parse(localStorage.getItem("vpresets") ?? "[]"); } catch { return []; } };
 function savePreset(name: string) {
   const list = getPresets().filter(p => p.name !== name);
-  list.push({ name, layout, A: { ...boxes.A }, B: { ...boxes.B }, pipTop, pipRatio });
+  list.push({ name, layout, A: { ...boxes.A }, B: { ...boxes.B }, pipTop, pipRatio, fg: { ...fg } });
   localStorage.setItem("vpresets", JSON.stringify(list)); ctx.toast(`Preset « ${name} » sauvegardé`);
 }
 function applyPreset(p: Preset) {
-  layout = p.layout; boxes = { A: { ...p.A }, B: { ...p.B } }; pipTop = p.pipTop; pipRatio = p.pipRatio; active = "A";
+  layout = p.layout; boxes = { A: { ...p.A }, B: { ...p.B } }; pipTop = p.pipTop; pipRatio = p.pipRatio; active = "A"; fg = p.fg ? { ...p.fg } : { s: 1, x: 0, y: 0 };
   fitBox("A"); if (layout === "split") fitBox("B");
   buildBoxes(); renderPanel(); dirty = true;
 }
@@ -832,7 +992,7 @@ const ts = (t: number) => { const c = Math.round(Math.max(0, t) * 100), h = Math
 function buildAss(): string | null {
   const list = caps.filter(c => c.t.trim() && c.s < total), tl = txts.filter(t => t.t.trim() && t.s < total);
   if (!list.length && !tl.length) return null;
-  const out: string[] = [], y = Math.round(style.pos * 1920), pre = `{\\an5\\pos(540,${y})}`;
+  const out: string[] = [], y = Math.round(style.pos * OH), pre = `{\\an5\\pos(${OW / 2},${y})}`;
   const ev = (s: number, e: number, txt: string, p = pre) => { if (e > s) out.push(`Dialogue: 0,${ts(s)},${ts(Math.min(e, total))},Default,,0,0,0,,${p}${txt}`); };
   for (const c of list) {
     const w = c.t.replace(/[{}\\]/g, "").trim().split(/\s+/), per = (c.e - c.s) / w.length, at = (i: number) => c.s + i * per;
@@ -840,8 +1000,8 @@ function buildAss(): string | null {
     else if (style.anim === "word") w.forEach((_, i) => ev(at(i), i === w.length - 1 ? c.e : at(i + 1), w.slice(0, i + 1).join(" ")));
     else w.forEach((_, i) => ev(at(i), i === w.length - 1 ? c.e : at(i + 1), w.map((x, j) => j === i ? `{\\c&H${bgr(style.hl)}&}${x}{\\c&H${bgr(style.color)}&}` : x).join(" ")));
   }
-  for (const t of tl) ev(t.s, t.e, t.t.replace(/[{}\\]/g, ""), `{\\an5\\pos(${Math.round(t.x * 1080)},${Math.round(t.y * 1920)})\\fs${t.size}\\c&H${bgr(t.color)}&\\fad(150,150)}`);
-  return `[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\nWrapStyle: 0\n\n[V4+ Styles]\n` +
+  for (const t of tl) ev(t.s, t.e, t.t.replace(/[{}\\]/g, ""), `{\\an5\\pos(${Math.round(t.x * OW)},${Math.round(t.y * OH)})\\fs${t.size}\\c&H${bgr(t.color)}&\\fad(150,150)}`);
+  return `[Script Info]\nScriptType: v4.00+\nPlayResX: ${OW}\nPlayResY: ${OH}\nWrapStyle: 0\n\n[V4+ Styles]\n` +
     `Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n` +
     `Style: Default,${style.font},${style.size},&H00${bgr(style.color)},&H00${bgr(style.color)},&H00${bgr(style.outline)},&H99000000,-1,0,0,0,100,100,0,0,1,${style.outlineW},${style.shadow},5,80,80,0,1\n\n` +
     `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${out.join("\n")}\n`;
@@ -857,13 +1017,13 @@ async function emojiPng(emoji: string): Promise<number[]> {
 async function exportNow() {
   if (exporting) return;
   if (total > MAXT) return ctx.toast(`Durée maximale : ${MAXT} s`);
-  exporting = true; v.pause();
+  exporting = true; v.pause(); $("#eprog").hidden = false;
   const btn = $<HTMLButtonElement>("#eexp"), pg = $("#eprog");
   btn.disabled = true; pg.hidden = false; $("#ebar").style.width = "0%"; $("#epct").textContent = "0 %";
   try {
     const stickers = await Promise.all(stks.map(async s => ({ png: await emojiPng(s.emoji), x: s.x, y: s.y, w: s.size, start: s.s, end: s.e })));
     const spec = {
-      video: g.video, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(),
+      video: g.video, out_w: OW, out_h: OH, fg_s: fg.s, fg_x: fg.x, fg_y: fg.y, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(),
       segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd })),
       main_vol: mainVol, stickers,
       audios: auds.map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),
