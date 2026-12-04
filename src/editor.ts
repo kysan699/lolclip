@@ -37,6 +37,7 @@ const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu"], 
   ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
 const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
 const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
+const TABTIP: Record<string, string> = { seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
 const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["media", "Médias"], ["text", "Texte"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
 const VEXT = ["mp4", "mov", "webm", "mkv", "m4v"], AEXT = ["mp3", "wav", "ogg", "m4a", "aac", "flac"];
 
@@ -47,6 +48,7 @@ let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] =
 let lib: Lib[] = [], safe = localStorage.getItem("vsafe") === "1", unl2: UnlistenFn | null = null;
 let style: Style = { ...DEF }, selItem: Sel = null, dirty = true, raf = 0, exporting = false, dragO = false;
 let asp = "9:16", mz = "fit", tool: "sel" | "razor" = "sel", tz = 1, gmode: "content" | "layer" = "content", fg = { s: 1, x: 0, y: 0 }, ro: ResizeObserver | null = null;
+let tipEl: HTMLElement | null = null, fsFn: (() => void) | null = null;
 let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
 const dur = () => g.duration || 1;
 
@@ -101,7 +103,7 @@ function setAspect(a: string, init = false) {
 function layoutMonitor() {
   const view = document.querySelector<HTMLElement>("#pmview"), box = document.querySelector<HTMLElement>("#cvw"); if (!view || !box) return;
   let cw: number, ch: number;
-  if (mz === "fit") { const k = Math.max(0.05, Math.min((view.clientWidth - 16) / OW, (view.clientHeight - 16) / OH)); cw = OW * k; ch = OH * k; }
+  if (mz === "fit" || document.fullscreenElement) { const k = Math.max(0.05, Math.min((view.clientWidth - 16) / OW, (view.clientHeight - 16) / OH)); cw = OW * k; ch = OH * k; }
   else { const z = Number(mz) / 100; cw = OW * z; ch = OH * z; }
   box.style.width = `${Math.round(cw)}px`; box.style.height = `${Math.round(ch)}px`;
   const f = document.querySelector("#pmfmt"); if (f) f.textContent = `${OW}×${OH} · ${asp}`;
@@ -110,6 +112,27 @@ function layoutSource() {
   const body = document.querySelector<HTMLElement>(".srcbody"), box = document.querySelector<HTMLElement>("#srcw"); if (!body || !box) return;
   const k = Math.max(0.05, Math.min((body.clientWidth - 16) / SW, (body.clientHeight - 16) / SH));
   box.style.width = `${Math.round(SW * k)}px`; box.style.height = `${Math.round(SH * k)}px`;
+}
+function togglePreviewFs() { const pm = $("#pm"); document.fullscreenElement ? document.exitFullscreen() : pm.requestFullscreen(); }
+function relayout() { layoutMonitor(); layoutSource(); drawMaster(); dirty = true; }
+function setActivePanel(p: Element | null) { document.querySelectorAll("#ed .pnl").forEach(x => x.classList.toggle("active", x === p)); }
+/** Infobulles : nom de l'action + raccourci, sans etre rognees par les panneaux. */
+function bindTips() {
+  const root = $("#ed"); tipEl = document.createElement("div"); tipEl.id = "tip"; tipEl.style.display = "none"; document.body.appendChild(tipEl);
+  const hide = () => { if (tipEl) tipEl.style.display = "none"; };
+  root.addEventListener("mouseover", e => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[title],[data-tip]");
+    if (!el || !root.contains(el) || !tipEl) return hide();
+    if (el.hasAttribute("title")) { el.dataset.tip = el.getAttribute("title") ?? ""; el.removeAttribute("title"); }
+    const txt = el.dataset.tip; if (!txt) return hide();
+    const m = /^(.*?)\s*\(([^()]{1,16})\)\s*$/.exec(txt);
+    tipEl.innerHTML = m ? `${esc(m[1])}<kbd>${esc(m[2])}</kbd>` : esc(txt);
+    tipEl.style.display = "block";
+    const r = el.getBoundingClientRect(), t = tipEl.getBoundingClientRect();
+    tipEl.style.left = `${clamp(r.left + r.width / 2 - t.width / 2, 6, innerWidth - t.width - 6)}px`;
+    tipEl.style.top = `${r.top - t.height - 8 < 6 ? r.bottom + 8 : r.top - t.height - 8}px`;
+  });
+  root.addEventListener("mouseleave", hide); root.addEventListener("pointerdown", hide, true);
 }
 function applySafe() {
   document.querySelector("#safe")?.classList.toggle("on", safe && asp === "9:16");   // zones TikTok / Shorts : format vertical uniquement
@@ -203,14 +226,14 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   host.innerHTML = `
   <div class="ed" id="ed">
     <header class="edbar">
-      <button class="back" id="eback">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.champion)}</small><span class="sp"></span>
+      <button class="back" id="eback" title="Retour : ferme l'éditeur">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.champion)}</small><span class="sp"></span>
       <div class="prog" id="eprog" hidden><div id="ebar"></div><span id="epct">0 %</span><button class="btn s" id="ecan">Annuler</button></div>
-      <button class="btn pri" id="eexp">Exporter</button>
+      <button class="btn pri" id="eexp" title="Exporter le Short en MP4 (60 fps)">Exporter</button>
     </header>
     <div class="edws" id="edws">
       <div class="edtop">
         <section class="pnl" id="lp"><div class="ph">Projet <span class="mu">médias · presets · effets</span></div>
-          <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<button data-t="${k}">${l}</button>`).join("")}</div><div id="pn" class="pbody"></div></section>
+          <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<button data-t="${k}" title="${TABTIP[k]}">${l}</button>`).join("")}</div><div id="pn" class="pbody"></div></section>
         <div class="spl x" id="spl1" title="Glisse pour redimensionner"></div>
         <section class="pnl" id="sm"><div class="ph">Moniteur source <span class="mu">cadrage du jeu</span></div>
           <div class="srcbody"><div class="srcw" id="srcw"><video id="ev" preload="auto"></video><div id="boxes"></div></div></div></section>
@@ -221,23 +244,24 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
             <div id="gz"><div class="gbox"><i class="gh nw"></i><i class="gh ne"></i><i class="gh sw"></i><i class="gh se"></i></div><i class="gl v"></i><i class="gl h"></i></div></div></div>
           <div class="mctl">
             <button class="ib" id="fbk" title="Image précédente ( , )">${SVGI("M6 6h2v12H6zM20 6v12L9.5 12z")}</button>
-            <button class="btn" id="eplay">Lecture</button>
+            <button class="btn" id="eplay" title="Lecture / Pause (Espace)">Lecture</button>
             <button class="ib" id="ffw" title="Image suivante ( ; )">${SVGI("M16 6h2v12h-2zM4 6v12l10.5-6z")}</button>
-            <span id="etime" class="mu">0:00 / 0:00</span><span class="sp"></span>
-            <select id="asp" title="Format de sortie">${[["9:16", "9:16 · Vertical (TikTok / Shorts)"], ["16:9", "16:9 · Paysage"], ["1:1", "1:1 · Carré"], ["4:5", "4:5 · Portrait"]].map(([k, l]) => `<option value="${k}"${k === asp ? " selected" : ""}>${l}</option>`).join("")}</select>
+            <span id="etime" class="mu" title="Position / durée du montage">0:00 / 0:00</span>
+            <button class="ib" id="pfs" title="Plein écran de l'aperçu (F)">${SVGI("M4 4h6v2H6v4H4zM14 4h6v6h-2V6h-4zM4 14h2v4h4v2H4zM18 14h2v6h-6v-2h4z")}</button><span class="sp"></span>
+            <select id="asp" title="Format de sortie">${[["9:16", "9:16 Vertical"], ["16:9", "16:9 Paysage"], ["1:1", "1:1 Carré"], ["4:5", "4:5 Portrait"]].map(([k, l]) => `<option value="${k}"${k === asp ? " selected" : ""}>${l}</option>`).join("")}</select>
             <select id="mzoom" title="Zoom du moniteur">${[["fit", "Ajuster"], ["25", "25 %"], ["50", "50 %"], ["75", "75 %"], ["100", "100 %"], ["150", "150 %"]].map(([k, l]) => `<option value="${k}"${k === mz ? " selected" : ""}>${l}</option>`).join("")}</select>
-            <div class="seg" id="gm" title="Contenu : déplacer / zoomer l'image dans le cadre. Calque : déplacer / redimensionner la vidéo (Fond flouté)."><button data-g="content" class="on">Contenu</button><button data-g="layer">Calque</button></div>
+            <div class="seg" id="gm" title="Contenu : déplacer / zoomer l'image dans le cadre. Calque : déplacer / redimensionner la vidéo (Fond flouté)."><button data-g="content" class="on" title="Contenu : déplacer et zoomer l'image dans le cadre">Contenu</button><button data-g="layer" title="Calque : déplacer et redimensionner la vidéo (Fond flouté)">Calque</button></div>
             <button class="btn s" id="safeb" title="Affiche l'emplacement des boutons TikTok / Shorts / Reels (format vertical)">Zone de sécurité</button>
           </div></section>
       </div>
       <div class="spl y" id="spl3" title="Glisse pour redimensionner"></div>
       <section class="pnl" id="tp">
         <div class="tbar">
-          <button class="btn s tool on" id="tsel" title="Sélection (V)">Sélection</button><button class="btn s tool" id="trz" title="Rasoir : un clic sur un élément le coupe (C)">Rasoir</button><span class="vsep"></span>
-          <button class="btn s" id="splitb" title="Coupe à la position de lecture (S)">Scinder (S)</button><button class="btn s" id="delb" title="Supprime la sélection (Suppr)">Supprimer</button><button class="btn s" id="addb">+ Séquence</button><span class="vsep"></span>
-          <button class="btn s" id="mk">+ Marqueur (M)</button><button class="btn s" id="pk">Détecter les pics audio</button>
+          <button class="btn s tool on" id="tsel" title="Sélection (V)">Sélection</button><button class="btn s tool" id="trz" title="Outil Rasoir : clique sur un élément pour le couper (C)">Rasoir</button><span class="vsep"></span>
+          <button class="btn s" id="splitb" title="Scinder le clip à la position de lecture (S)">Scinder (S)</button><button class="btn s" id="delb" title="Supprime la sélection (Suppr)">Supprimer</button><button class="btn s" id="addb" title="Ajouter une séquence à la position de lecture">+ Séquence</button><span class="vsep"></span>
+          <button class="btn s" id="mk" title="Ajouter un marqueur à la position de lecture (M)">+ Marqueur (M)</button><button class="btn s" id="pk" title="Détecter les pics audio : analyse le son pour suggérer des moments forts">Détecter les pics audio</button>
           <span class="sp"></span><span class="mu">Sortie <b id="tot"></b></span><span class="vsep"></span>
-          <span class="mu">Zoom</span><button class="btn s" id="tzout" title="Ctrl + molette">−</button><button class="btn s" id="tzin">+</button><button class="btn s" id="tzfit">Ajuster</button>
+          <span class="mu">Zoom</span><button class="btn s" id="tzout" title="Dézoomer la timeline (Ctrl+molette)">−</button><button class="btn s" id="tzin" title="Zoomer la timeline (Ctrl+molette)">+</button><button class="btn s" id="tzfit" title="Ajuster la timeline à la largeur">Ajuster</button>
         </div>
         <div class="tover"><div id="ovw"></div></div>
         <div class="edrow" id="bnd"></div>
@@ -269,11 +293,13 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   bindSplit("#spl1", "x", "#lp", "--lw", 1, 220, () => wsW() - pwid("#pm") - 12 - 200);
   bindSplit("#spl2", "x", "#pm", "--pw", -1, 250, () => wsW() - pwid("#lp") - 12 - 200);
   bindSplit("#spl3", "y", "#tp", "--bh", -1, 170, () => wsH() - 6 - 200);
-  ro = new ResizeObserver(() => { layoutMonitor(); layoutSource(); drawMaster(); dirty = true; });
-  ro.observe($("#pmview")); ro.observe(document.querySelector(".srcbody")!); ro.observe($("#mt"));
+  ro = new ResizeObserver(relayout);
+  fsFn = relayout; window.addEventListener("resize", fsFn); document.addEventListener("fullscreenchange", fsFn);
+  ro.observe(ws); ro.observe($("#pmview")); ro.observe(document.querySelector(".srcbody")!); ro.observe($("#mt"));
 
   $("#eback").onclick = () => { closeEditor(); ctx.back(); };
-  $("#eplay").onclick = togglePlay; v.onclick = togglePlay;
+  $("#eplay").onclick = togglePlay; v.onclick = togglePlay; $("#pfs").onclick = togglePreviewFs;
+  $("#edws").addEventListener("pointerdown", e => setActivePanel((e.target as HTMLElement).closest(".pnl")), true); setActivePanel($("#pm")); bindTips();
   $("#fbk").onclick = () => { v.pause(); seekOut(cursor - 1 / 60); }; $("#ffw").onclick = () => { v.pause(); seekOut(cursor + 1 / 60); };
   $("#splitb").onclick = splitAtCursor; $("#delb").onclick = deleteSel; $("#addb").onclick = addSeg;
   $("#mk").onclick = addMarker; $("#pk").onclick = detect;
@@ -312,6 +338,9 @@ export function closeEditor() {
   if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
   if (keyFn) document.removeEventListener("keydown", keyFn);
   keyFn = null; unl?.(); unl = null;
+  if (fsFn) { window.removeEventListener("resize", fsFn); document.removeEventListener("fullscreenchange", fsFn); fsFn = null; }
+  if (document.fullscreenElement) document.exitFullscreen();
+  tipEl?.remove(); tipEl = null;
   ro?.disconnect(); ro = null; document.querySelector("#page")?.classList.remove("ed-mode");
 }
 
@@ -428,6 +457,7 @@ function onKey(e: KeyboardEvent) {
   const k = e.key.toLowerCase();
   if (k === " ") { e.preventDefault(); togglePlay(); }
   else if (k === "s") splitAtCursor();
+  else if (k === "f") togglePreviewFs();
   else if (k === "v") setTool("sel");
   else if (k === "c") setTool("razor");
   else if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSel(); }
@@ -650,8 +680,8 @@ function drawMaster() {
   const step = [1, 2, 5, 10, 15, 30, 60, 120].find(s => (s / T) * wpx >= 64) ?? 120;
   let ticks = ""; for (let t = 0; t <= T + 0.01; t += step) ticks += `<i style="left:${pc(t)}%"><b>${fmt(t)}</b></i>`;
   mt.innerHTML = `<div class="mrows" style="width:calc(78px + (100% - 78px) * ${tz})">
-    <div class="ml"><span class="rl"></span>${["Vidéo", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres"].map(n => `<span>${n}</span>`).join("")}</div>
-    <div class="mtr" id="mtr"><div class="ruler">${ticks}</div>${rows.map(r => `<div class="trk">${r}</div>`).join("")}<div id="mph"></div></div></div>`;
+    <div class="ml"><span class="rl"></span>${["Vidéo", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres"].map((n, i) => `<span class="l${i % 2}">${n}</span>`).join("")}</div>
+    <div class="mtr" id="mtr"><div class="ruler">${ticks}</div>${rows.map((r, i) => `<div class="trk r${i % 2}">${r}</div>`).join("")}<div id="mph"></div></div></div>`;
 }
 function setTool(t: "sel" | "razor") {
   tool = t;

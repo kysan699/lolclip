@@ -155,9 +155,7 @@ h1 { font-size: 22px; font-weight: 700; margin-bottom: 4px; }
 .btn.danger:hover { filter: brightness(1.08); }
 
 /* Editeur vertical */
-.ed .edtop { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 14px; }
 .ed .edtop h1 { margin: 0; } .mu, .ed small { color: var(--mu); } .ed .warn { color: var(--o); }
-.edgrid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 18px; align-items: start; }
 .srcw { position: relative; background: #000; border-radius: 12px; overflow: hidden; width: 100%; aspect-ratio: 16 / 9; user-select: none; }
 .srcw video { width: 100%; height: 100%; display: block; }
 #boxes { position: absolute; inset: 0; }
@@ -321,3 +319,59 @@ h3.sec { font-size: 12.5px; color: var(--mu); margin: 24px 0 10px; font-weight: 
 #mt.razor .blk, #mt.razor .ruler { cursor: crosshair; }
 #tp #sug { flex: none; flex-wrap: nowrap; overflow-x: auto; max-height: none; padding: 4px 10px 8px; }
 #tp #sug .chip2 { flex: none; }
+
+/* ===== Correctif : hauteur stricte de toute l'application (cause du debordement en plein ecran) ===== */
+#app { height: 100%; }
+#shell { grid-template-rows: minmax(0, 1fr); min-height: 0; }
+#page { min-height: 0; }
+#page.ed-mode { height: 100%; }
+.edws { overflow: hidden; }
+.edtop { grid-template-columns: var(--lw) 8px minmax(160px, 1fr) 8px var(--pw); grid-template-rows: minmax(0, 1fr); overflow: hidden; }
+.edtop > .pnl { min-height: 0; height: 100%; }
+#tp { max-height: calc(100% - 160px); }
+.pmview { position: relative; }
+#pm:fullscreen { border-radius: 0; border: 0; background: var(--panel); }
+
+/* ===== Panneaux : survol et panneau actif ===== */
+.pnl { transition: border-color .15s, box-shadow .15s; }
+.pnl:hover { border-color: rgba(91,140,255,.5); }
+.pnl.active { border-color: var(--ac); box-shadow: 0 0 0 1px var(--ac), 0 0 16px rgba(91,140,255,.2); }
+.pnl.active > .ph { background: rgba(91,140,255,.14); }
+.pnl.active > .ph::before { content: ""; width: 3px; height: 13px; background: var(--ac); border-radius: 2px; align-self: center; }
+
+/* ===== Boutons, onglets, outils : etats lisibles ===== */
+.ed .btn:hover, .ed .ib:hover, .ed select:hover, .ed .seg button:hover, .ed .chip2:hover { border-color: rgba(91,140,255,.55); }
+.ed .tabs button { position: relative; border: 1px solid transparent; font-weight: 500; }
+.ed .tabs button:hover { background: var(--hover); color: var(--tx); border-color: rgba(91,140,255,.4); }
+.ed .tabs button.on { background: var(--ac); color: #fff; font-weight: 700; box-shadow: 0 2px 8px rgba(91,140,255,.35); }
+.ed .tabs button.on::after { content: ""; position: absolute; left: 18%; right: 18%; bottom: 2px; height: 3px; background: #fff; border-radius: 2px; }
+.ed .tool { position: relative; }
+.ed .tool.on { background: var(--ac); border-color: #9db8ff; color: #fff; font-weight: 700; box-shadow: 0 0 0 1px #9db8ff inset; }
+.ed .tool.on::after { content: ""; position: absolute; left: 20%; right: 20%; bottom: 1px; height: 2px; background: #fff; border-radius: 2px; }
+.ed .seg button.on { box-shadow: 0 2px 8px rgba(91,140,255,.35); font-weight: 700; }
+
+/* ===== Infobulles ===== */
+#tip { position: fixed; z-index: 99999; pointer-events: none; background: #05080f; color: #fff; border: 1px solid rgba(91,140,255,.65); border-radius: 8px; padding: 5px 9px; font: 500 12px/1.35 "Segoe UI", system-ui, sans-serif; max-width: 280px; box-shadow: 0 6px 18px rgba(0,0,0,.55); }
+#tip kbd { background: var(--ac); color: #fff; border-radius: 4px; padding: 0 6px; margin-left: 8px; font: 700 11px "Segoe UI", sans-serif; }
+
+/* ===== Separateurs : poignees visibles, colorees au survol ===== */
+.spl { --dot: #6b7a99; border-radius: 4px; transition: background .15s; }
+.spl:hover, .spl.on { --dot: #5b8cff; background: rgba(91,140,255,.18); }
+.spl::before { content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); }
+.spl.x::before { width: 4px; height: 30px; background: radial-gradient(circle, var(--dot) 1.3px, transparent 1.7px) 0 0 / 4px 8px repeat-y; }
+.spl.y::before { width: 30px; height: 4px; background: radial-gradient(circle, var(--dot) 1.3px, transparent 1.7px) 0 0 / 8px 4px repeat-x; }
+.spl.y { height: 8px; }
+
+/* ===== Pistes : alternance de teintes + survol des blocs ===== */
+.trk.r0 { background: #0a1020; } .trk.r1 { background: #151f3a; } .trk { border-color: #243253; }
+#mt .ml span.l0 { background: #0a1020; } #mt .ml span.l1 { background: #151f3a; } #mt .ml span { color: #9fb0cf; font-weight: 500; }
+.blk { transition: filter .1s; } .blk:hover { filter: brightness(1.2); }
+
+/* Grille du haut : jamais de retour a la ligne, jamais de debordement */
+.ed .edws > .edtop { display: grid; flex-wrap: nowrap; gap: 0; margin: 0; align-items: stretch; }
+
+/* Alignement des noms de pistes avec les pistes, onglets sur une ligne, hauteur de timeline adaptee a la fenetre */
+#mt .ml .rl { height: 20px; line-height: 20px; padding: 0; }
+.ed .tabs button { padding: 6px 5px; white-space: nowrap; font-size: 12.5px; flex: 1 1 auto; }
+.mctl select { max-width: 170px; }
+.edws { --bh: clamp(200px, 36vh, 400px); }
