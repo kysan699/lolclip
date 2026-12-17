@@ -375,3 +375,9 @@ h3.sec { font-size: 12.5px; color: var(--mu); margin: 24px 0 10px; font-weight: 
 .ed .tabs button { padding: 6px 5px; white-space: nowrap; font-size: 12.5px; flex: 1 1 auto; }
 .mctl select { max-width: 170px; }
 .edws { --bh: clamp(200px, 36vh, 400px); }
+
+/* Overlay d'actions : reperes dans la timeline */
+.kt { position: absolute; top: 6px; bottom: 6px; width: 2px; background: #fbbf24; border-radius: 1px; }
+
+/* Reglages : controles segmentes qui tiennent dans la colonne */
+.srow .seg { width: 100%; } .srow .seg button { flex: 1; padding: 4px 6px; font-size: 12px; }

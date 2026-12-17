@@ -36,7 +36,26 @@ pub struct GameMeta {
     pub players: Vec<PlayerInfo>,
     #[serde(default)]
     pub my_team: Option<String>,
+    #[serde(default)]
+    pub inputs: Vec<InputEv>,
+    #[serde(default)]
+    pub loadout: Loadout,
 }
+
+/// Touche de jeu pressee (Q W E R D F A 1-7, clic droit "RC"), temps = temps video.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct InputEv { pub t: f64, pub k: String }
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ItemSlot { pub slot: u8, pub id: u32 }
+
+/// Objets du joueur a un instant donne (temps video) : permet d'afficher la bonne icone pour les touches 1-7.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ItemSnap { pub t: f64, pub items: Vec<ItemSlot> }
+
+/// Champion, sorts d'invocateur (D / F) et historique des objets : sert aux icones de l'overlay d'actions.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Loadout { pub champion_id: String, pub spell_d: String, pub spell_f: String, pub item_log: Vec<ItemSnap> }
 
 #[derive(Serialize)]
 pub struct ClipInfo { pub path: String, pub name: String, pub created: u64, pub size: u64, pub short: bool }

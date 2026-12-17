@@ -202,6 +202,7 @@ impl Recorder {
     }
 
     pub fn elapsed(&self) -> Duration { self.started.elapsed() }
+    pub fn started(&self) -> Instant { self.started }
 
     /// Some(true) = audio du jeu isole ; Some(false) = repli sur l'audio global ; None = pas d'audio.
     pub fn audio_isolated(&self) -> Option<bool> { self.audio.as_ref().map(|a| a.isolated) }

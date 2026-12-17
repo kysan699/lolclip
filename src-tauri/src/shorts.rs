@@ -43,6 +43,17 @@ pub struct OverlaySpec { pub path: String, pub src_in: f64, pub len: f64, pub at
 #[derive(Deserialize)]
 pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, pub start: f64, pub end: f64 }
 
+/// Overlay d'actions : icone telechargee depuis Data Dragon (liste blanche), et une "instance" par apparition.
+#[derive(Deserialize)]
+pub struct KbIcon { pub id: String, pub url: String }
+
+/// Une apparition d'icone : glissement de (x0,y0) vers (x1,y1) (centre, pixels de sortie), fondus, duree.
+#[derive(Deserialize)]
+pub struct KbInst {
+    pub icon: String, pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64,
+    pub ts: f64, pub te: f64, pub slide: f64, pub fi: f64, pub fo: f64, pub size: f64, pub opacity: f64,
+}
+
 #[derive(Deserialize)]
 pub struct ShortSpec {
     pub video: String,
@@ -59,6 +70,10 @@ pub struct ShortSpec {
     pub audios: Vec<AudioSpec>,
     pub overlays: Vec<OverlaySpec>,
     pub stickers: Vec<StickerSpec>,
+    #[serde(default)]
+    pub kb_icons: Vec<KbIcon>,
+    #[serde(default)]
+    pub kb: Vec<KbInst>,
 }
 
 /// Mise en page de la sequence i (entree [i:v], sortie [c{i}]) pour le format de sortie choisi.
@@ -140,6 +155,19 @@ fn checked(dir: &PathBuf, video: &str) -> Result<(PathBuf, PathBuf), String> {
     let src = PathBuf::from(video).canonicalize().map_err(|e| e.to_string())?;
     if !src.starts_with(&root) { return Err("Chemin refuse".into()); }
     Ok((root, src))
+}
+
+/// Telecharge (et met en cache) une icone Data Dragon. Seul ddragon.leagueoflegends.com est autorise.
+async fn fetch_icon(root: &Path, url: &str) -> Option<PathBuf> {
+    if !url.starts_with("https://ddragon.leagueoflegends.com/") { return None; }
+    let dir = root.join("icons");
+    std::fs::create_dir_all(&dir).ok()?;
+    let name: String = url.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let p = dir.join(format!("{}.png", &name[name.len().saturating_sub(120)..]));
+    if p.is_file() { return Some(p); }
+    let bytes = reqwest::get(url).await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    std::fs::write(&p, &bytes).ok()?;
+    Some(p)
 }
 
 async fn has_audio(src: &Path) -> bool {
@@ -235,6 +263,37 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
         parts.push(format!("[{vl}]ass=cap.ass[va]"));
         vl = "va".into();
     }
+    // --- overlay d'actions : icones des sorts / objets (le fond et les touches sont dessines dans le fichier ASS) ---
+    let sc = spec.stickers.len();
+    let mut kb_in: Vec<(usize, PathBuf)> = Vec::new();
+    for (ii, ic) in spec.kb_icons.iter().enumerate() {
+        if let Some(p) = fetch_icon(&root, &ic.url).await { kb_in.push((ii, p)); }
+    }
+    for (pos, (ii, _)) in kb_in.iter().enumerate() {
+        let id = &spec.kb_icons[*ii].id;
+        let insts: Vec<&KbInst> = spec.kb.iter().filter(|k| &k.icon == id && k.te > k.ts).take(400).collect();
+        if insts.is_empty() { continue; }
+        let idx = n + m + oc + sc + pos;
+        let size = insts[0].size.clamp(16.0, 600.0).round();
+        if insts.len() == 1 {
+            parts.push(format!("[{idx}:v]scale={size:.0}:{size:.0},format=rgba[kb{pos}_0]"));
+        } else {
+            let outs: String = (0..insts.len()).map(|j| format!("[kb{pos}_{j}]")).collect();
+            parts.push(format!("[{idx}:v]scale={size:.0}:{size:.0},format=rgba,split={}{outs}", insts.len()));
+        }
+        for (j, k) in insts.iter().enumerate() {
+            let mut chain: Vec<String> = Vec::new();
+            if k.fi > 0.0 { chain.push(format!("fade=t=in:st={:.3}:d={:.3}:alpha=1", k.ts, k.fi)); }
+            if k.fo > 0.0 { chain.push(format!("fade=t=out:st={:.3}:d={:.3}:alpha=1", (k.te - k.fo).max(0.0), k.fo)); }
+            if k.opacity < 0.999 { chain.push(format!("colorchannelmixer=aa={:.3}", k.opacity.clamp(0.0, 1.0))); }
+            if chain.is_empty() { chain.push("null".into()); }
+            parts.push(format!("[kb{pos}_{j}]{}[kbx{pos}_{j}]", chain.join(",")));
+            let (x0, y0, x1, y1, ts, te, sl) = (k.x0, k.y0, k.x1, k.y1, k.ts, k.te, k.slide.max(0.001));
+            parts.push(format!(
+                "[{vl}][kbx{pos}_{j}]overlay=x='{x0:.1}+({x1:.1}-{x0:.1})*min(1,max(0,(t-{ts:.3})/{sl:.3}))-w/2':y='{y0:.1}+({y1:.1}-{y0:.1})*min(1,max(0,(t-{ts:.3})/{sl:.3}))-h/2':enable='between(t,{ts:.3},{te:.3})'[kbo{pos}_{j}]"));
+            vl = format!("kbo{pos}_{j}");
+        }
+    }
     // --- stickers ---
     for (k, st) in spec.stickers.iter().enumerate() {
         std::fs::write(tmp.join(format!("stk{k}.png")), &st.png).map_err(|e| e.to_string())?;
@@ -301,6 +360,9 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     }
     for k in 0..spec.stickers.len() {
         cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{total:.3}"), "-i"]).arg(format!("stk{k}.png"));
+    }
+    for (_, p) in &kb_in {
+        cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{total:.3}"), "-i"]).arg(p);
     }
     cmd.arg("-filter_complex").arg(parts.join(";"))
         .args(["-map", "[v]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])

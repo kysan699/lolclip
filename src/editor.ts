@@ -5,7 +5,10 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { label, LEv, LGame } from "./labels";
 
-export interface EdGame extends LGame { id: string; video: string; duration: number; champion: string; events: (LEv & { video_time: number })[] }
+export interface EdGame extends LGame {
+  id: string; video: string; duration: number; champion: string; events: (LEv & { video_time: number })[];
+  inputs?: { t: number; k: string }[]; loadout?: { champion_id: string; spell_d: string; spell_f: string; item_log: { t: number; items: { slot: number; id: number }[] }[] };
+}
 export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
 interface Box { x: number; y: number; w: number; h: number }
 interface Seg { s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
@@ -13,6 +16,10 @@ interface Cap { s: number; e: number; t: string }
 interface Aud { path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
 interface Ovl { path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
 interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
+/** Overlay d'actions (sorts, objets, touches) : reglages memorises. */
+interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean }
+/** Une apparition d'icone : glisse de (x0,y0) vers (x1,y1) (centre de la carte, pixels de SORTIE). */
+interface KInst { key: string; icon: string; glyph: string; ts: number; te: number; slide: number; fi: number; fo: number; x0: number; y0: number; x1: number; y1: number; S: number; cardH: number }
 interface Preset { name: string; layout: Layout; A: Box; B: Box; pipTop: boolean; pipRatio: number; fg?: { s: number; x: number; y: number } }
 interface Txt { t: string; x: number; y: number; s: number; e: number; size: number; color: string }
 interface Stk { emoji: string; x: number; y: number; size: number; s: number; e: number }
@@ -37,8 +44,8 @@ const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu"], 
   ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
 const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
 const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
-const TABTIP: Record<string, string> = { seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
-const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["media", "Médias"], ["text", "Texte"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
+const TABTIP: Record<string, string> = { seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", kb: "Actions : overlay des sorts, objets et touches", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
+const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["media", "Médias"], ["text", "Texte"], ["kb", "Actions"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
 const VEXT = ["mp4", "mov", "webm", "mkv", "m4v"], AEXT = ["mp3", "wav", "ogg", "m4a", "aac", "flac"];
 
 let alive = false, g: EdGame, ctx: Ctx, v: HTMLVideoElement, cv: CanvasRenderingContext2D, tc: CanvasRenderingContext2D, bg: CanvasRenderingContext2D, cvEl: HTMLCanvasElement;
@@ -48,6 +55,9 @@ let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] =
 let lib: Lib[] = [], safe = localStorage.getItem("vsafe") === "1", unl2: UnlistenFn | null = null;
 let style: Style = { ...DEF }, selItem: Sel = null, dirty = true, raf = 0, exporting = false, dragO = false;
 let asp = "9:16", mz = "fit", tool: "sel" | "razor" = "sel", tz = 1, gmode: "content" | "layer" = "content", fg = { s: 1, x: 0, y: 0 }, ro: ResizeObserver | null = null;
+const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 14, opacity: 1, dur: 2.2, hist: 4, rc: false };
+let kb: Kb = { ...DEFKB }, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [];
+const imgs = new Map<string, HTMLImageElement>();
 let tipEl: HTMLElement | null = null, fsFn: (() => void) | null = null;
 let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
 const dur = () => g.duration || 1;
@@ -57,6 +67,7 @@ const lenOf = (s: Seg) => (s.e - s.s) / s.speed;
 /** Duree effective de la transition d'entree de la sequence i (meme regle que le rendu Rust). */
 const tdur = (i: number, cur: number) => { const d = Math.min(segs[i].trd, 0.5 * Math.min(cur, lens[i])); return segs[i].tr !== "cut" && d >= 0.05 ? d : 0; };
 function lay() {
+  kbCache = null;   // l'overlay d'actions depend de la timeline
   lens = segs.map(lenOf); starts = [0]; let cur = lens[0];
   for (let i = 1; i < segs.length; i++) { const d = tdur(i, cur); starts[i] = cur - d; cur += lens[i] - d; }
   total = cur;
@@ -90,6 +101,115 @@ function resetBoxes() {
 }
 
 /* ================= ouverture / fermeture ================= */
+/* ================= overlay d'actions : sorts, objets, touches ================= */
+const saveKb = () => localStorage.setItem("vkb", JSON.stringify(kb));
+const champKey = (n: string) => n.replace(/[^A-Za-z]/g, "");
+async function ensureKbData() {
+  try {
+    if (!ddv) { const vs: string[] = await (await fetch("https://ddragon.leagueoflegends.com/api/versions.json")).json(); ddv = vs[0]; }
+    const id = g.loadout?.champion_id || champKey(g.champion);
+    const j = await (await fetch(`https://ddragon.leagueoflegends.com/cdn/${ddv}/data/en_US/champion/${id}.json`)).json();
+    champSp = (j.data?.[id]?.spells ?? []).map((sp: { image: { full: string } }) => sp.image.full);
+  } catch { /* hors ligne : les cartes affichent la touche sans icone */ }
+  kbCache = null; dirty = true; if (tab === "kb") renderPanel();
+}
+function getImg(url: string): HTMLImageElement {
+  let im = imgs.get(url);
+  if (!im) { im = new Image(); im.onload = () => { dirty = true; }; im.src = url; imgs.set(url, im); }
+  return im;
+}
+/** Icone d'une touche a l'instant t (temps video) : sorts du champion, sorts d'invocateur, objet du bon emplacement. */
+function kbIcon(key: string, t: number): { url: string; glyph: string; skip?: boolean } {
+  const lo = g.loadout, base = "https://ddragon.leagueoflegends.com/cdn/" + ddv;
+  if (key.length === 1 && "QWER".includes(key)) { const f = champSp["QWER".indexOf(key)]; return { url: f && ddv ? `${base}/img/spell/${f}` : "", glyph: key }; }
+  if (key === "D" || key === "F") { const id = key === "D" ? lo?.spell_d : lo?.spell_f; return { url: id && ddv ? `${base}/img/spell/${id}.png` : "", glyph: key }; }
+  if (/^[1-7]$/.test(key)) {
+    let snap = lo?.item_log[0]; for (const sn of lo?.item_log ?? []) if (sn.t <= t) snap = sn;
+    const it = snap?.items.find(i => i.slot === Number(key) - 1);
+    if (!it || !it.id) return { url: "", glyph: key, skip: true };   // emplacement vide : la touche ne fait rien
+    return { url: ddv ? `${base}/img/item/${it.id}.png` : "", glyph: key };
+  }
+  return { url: "", glyph: key === "A" ? "⚔" : "◉" };
+}
+/** Actions dans le temps de SORTIE du montage (suit les coupes et la vitesse). */
+function kbActions(): { T: number; key: string; label: string; icon: string; glyph: string }[] {
+  const out: { T: number; key: string; label: string; icon: string; glyph: string }[] = [];
+  for (const e of g.inputs ?? []) {
+    if (e.k === "RC" && !kb.rc) continue;
+    const k = segs.findIndex(s => e.t >= s.s && e.t < s.e); if (k < 0) continue;
+    const ic = kbIcon(e.k, e.t); if (ic.skip) continue;
+    out.push({ T: starts[k] + (e.t - segs[k].s) / segs[k].speed, key: e.k, label: e.k === "A" ? "AA" : e.k, icon: ic.url, glyph: ic.glyph });
+  }
+  return out.sort((a, b) => a.T - b.T);
+}
+function kbGeom() {
+  const S = (110 * kb.scale) / 100, chipH = S * 0.34, cardH = S + chipH + 6, N = kb.hist, horiz = kb.orient === "h";
+  const pitch = horiz ? S + kb.gap : cardH + kb.gap;
+  return { S, chipH, cardH, N, horiz, pitch, bw: horiz ? N * S + (N - 1) * kb.gap : S, bh: horiz ? cardH : N * cardH + (N - 1) * kb.gap };
+}
+/** Historique : la nouvelle action arrive en bout de bande, les precedentes reculent d'un cran ; chacune disparait apres `dur` s. */
+function kbInst(): KInst[] {
+  if (kbCache) return kbCache;
+  const A = kbActions(), G = kbGeom(), res: KInst[] = [];
+  const slot = (j: number): [number, number] => G.horiz ? [kb.x * OW + ((G.N - 1) / 2 - j) * G.pitch, kb.y * OH] : [kb.x * OW, kb.y * OH + ((G.N - 1) / 2 - j) * G.pitch];
+  const enter = (): [number, number] => { const [x, y] = slot(0); return G.horiz ? [x + G.pitch * 0.6, y] : [x, y + G.pitch * 0.6]; };
+  for (let i = 0; i < A.length; i++) {
+    const end = Math.min(A[i].T + kb.dur, i + G.N < A.length ? A[i + G.N].T : Infinity);
+    for (let j = 0; j < G.N; j++) {
+      const a = j === 0 ? A[i].T : i + j < A.length ? A[i + j].T : Infinity;
+      if (a >= end) break;
+      const b = Math.min(i + j + 1 < A.length ? A[i + j + 1].T : Infinity, end);
+      if (b - a < 0.02) continue;
+      const [x1, y1] = slot(j), [x0, y0] = j === 0 ? enter() : slot(j - 1);
+      res.push({ key: A[i].label, icon: A[i].icon, glyph: A[i].glyph, ts: a, te: b, slide: 0.12, fi: j === 0 ? 0.1 : 0, fo: b === end ? Math.min(0.25, b - a) : 0, x0, y0, x1, y1, S: G.S, cardH: G.cardH });
+      if (res.length >= 600) return (kbCache = res);
+    }
+  }
+  return (kbCache = res);
+}
+function rrPath(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
+}
+function paintCard(c: CanvasRenderingContext2D, cx: number, cy: number, k: KInst, a: number, f: number) {
+  const S = k.S * f, ch = k.cardH * f, x = cx - S / 2, y = cy - ch / 2, r = S * 0.16, chipH = S * 0.34;
+  c.save(); c.globalAlpha = a;
+  rrPath(c, x, y, S, ch, r); c.fillStyle = "rgba(8,12,22,.78)"; c.fill(); c.lineWidth = 2 * f; c.strokeStyle = "rgba(255,255,255,.4)"; c.stroke();
+  const img = k.icon ? getImg(k.icon) : null;
+  if (img && img.complete && img.naturalWidth) { c.save(); rrPath(c, x + 3 * f, y + 3 * f, S - 6 * f, S - 6 * f, r * 0.8); c.clip(); c.drawImage(img, x + 3 * f, y + 3 * f, S - 6 * f, S - 6 * f); c.restore(); }
+  else { c.fillStyle = "#fff"; c.font = `bold ${S * 0.5}px "Segoe UI Symbol","Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.glyph, cx, y + S / 2 + 1); }
+  rrPath(c, x + S * 0.14, y + S + 3 * f, S * 0.72, chipH, chipH * 0.4); c.fillStyle = "rgba(255,255,255,.92)"; c.fill();
+  c.fillStyle = "#0b1020"; c.font = `bold ${chipH * 0.7}px "Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.key, cx, y + S + 3 * f + chipH / 2 + 1);
+  c.restore();
+}
+function drawKb() {
+  if (!kb.on || !g.inputs?.length) return;
+  const f = W / OW, t = cursor;
+  for (const k of kbInst()) {
+    if (t < k.ts || t >= k.te) continue;
+    const e = clamp((t - k.ts) / k.slide, 0, 1);
+    let a = kb.opacity; if (k.fi > 0) a *= clamp((t - k.ts) / k.fi, 0, 1); if (k.fo > 0) a *= clamp((k.te - t) / k.fo, 0, 1);
+    if (a > 0.01) paintCard(cv, (k.x0 + (k.x1 - k.x0) * e) * f, (k.y0 + (k.y1 - k.y0) * e) * f, k, a, f);
+  }
+}
+/** Meme overlay pour l'export : fonds arrondis, touches et glissements en ASS (les icones sont incrustees par FFmpeg). */
+function kbAss(): string[] {
+  if (!kb.on || !g.inputs?.length) return [];
+  const out: string[] = [], R = Math.round, ms = (x: number) => R(x * 1000);
+  const hexA = (op: number) => R((1 - clamp(op, 0, 1)) * 255).toString(16).padStart(2, "0").toUpperCase();
+  const path = (w: number, h: number, r: number) => { const a = R(w), b = R(h), q = R(r); return `m ${q} 0 l ${a - q} 0 b ${a} 0 ${a} 0 ${a} ${q} l ${a} ${b - q} b ${a} ${b} ${a} ${b} ${a - q} ${b} l ${q} ${b} b 0 ${b} 0 ${b} 0 ${b - q} l 0 ${q} b 0 0 0 0 ${q} 0`; };
+  for (const k of kbInst()) {
+    if (k.ts >= total) continue;
+    const S = k.S, cH = k.cardH, chipH = S * 0.34, line = (txt: string) => out.push(`Dialogue: 1,${ts(k.ts)},${ts(Math.min(k.te, total))},Default,,0,0,0,,${txt}`);
+    const mv = (dx: number, dy: number) => `\\move(${R(k.x0 + dx)},${R(k.y0 + dy)},${R(k.x1 + dx)},${R(k.y1 + dy)},0,${ms(k.slide)})`, fad = `\\fad(${ms(k.fi)},${ms(k.fo)})`;
+    line(`{\\an7${mv(-S / 2, -cH / 2)}${fad}\\p1\\bord2\\shad0\\1c&H160C08&\\1a&H${hexA(0.78 * kb.opacity)}&\\3c&HFFFFFF&\\3a&H${hexA(0.4 * kb.opacity)}&}${path(S, cH, S * 0.16)}{\\p0}`);
+    const chipTop = -cH / 2 + S + 3;
+    line(`{\\an7${mv(-S / 2 + S * 0.14, chipTop)}${fad}\\p1\\bord0\\shad0\\1c&HFFFFFF&\\1a&H${hexA(0.92 * kb.opacity)}&}${path(S * 0.72, chipH, chipH * 0.4)}{\\p0}`);
+    line(`{\\an5${mv(0, chipTop + chipH / 2)}${fad}\\fnSegoe UI\\b1\\fs${R(chipH * 0.78)}\\bord0\\shad0\\1c&H20100B&\\alpha&H${hexA(kb.opacity)}&}${k.key}`);
+    if (!k.icon) line(`{\\an5${mv(0, -cH / 2 + S / 2)}${fad}\\fnSegoe UI Symbol\\b1\\fs${R(S * 0.55)}\\bord0\\shad0\\1c&HFFFFFF&\\alpha&H${hexA(kb.opacity)}&}${k.glyph}`);
+  }
+  return out;
+}
+
 /* ================= format de sortie, moniteur, panneaux ================= */
 function setAspect(a: string, init = false) {
   const [w, h] = ASP[a] ?? ASP["9:16"]; asp = ASP[a] ? a : "9:16"; OW = w; OH = h; W = w / 2; H = h / 2;
@@ -155,7 +275,7 @@ function bindSplit(id: string, axis: "x" | "y", panel: string, prop: string, sig
 }
 
 /* ================= poignees sur le moniteur + reperes magnetiques ================= */
-type GT = { cx: number; cy: number; w: number; h: number; kind: "ovl" | "stk" | "txt" | "fg" };
+type GT = { cx: number; cy: number; w: number; h: number; kind: "ovl" | "stk" | "txt" | "fg" | "kb" };
 function gizTarget(): GT | null {
   if (selItem) {
     const { k, i } = selItem;
@@ -167,6 +287,7 @@ function gizTarget(): GT | null {
       return { cx: t.x, cy: t.y, w: Math.min(tw + 14, W * 0.92) / W, h: (lines * (t.size / 2) * 1.2 + 8) / H, kind: "txt" };
     }
   }
+  if (kbSel && kb.on && !selItem && g.inputs?.length) { const G = kbGeom(); return { cx: kb.x, cy: kb.y, w: G.bw / OW, h: G.bh / OH, kind: "kb" }; }
   if (gmode === "layer" && layout === "blur") { const A = boxes.A; return { cx: 0.5 + fg.x, cy: 0.5 + fg.y, w: fg.s, h: (fg.s * W * (A.h * SH)) / (A.w * SW) / H, kind: "fg" }; }
   return null;
 }
@@ -182,8 +303,9 @@ function snapXY(nx: number, ny: number): [number, number, boolean, boolean] {
   const sx = Math.abs(nx - 0.5) < 0.015, sy = Math.abs(ny - 0.5) < 0.015;
   return [sx ? 0.5 : nx, sy ? 0.5 : ny, sx, sy];
 }
-function gizSize(k: GT["kind"]): number { const i = selItem?.i ?? 0; return k === "ovl" ? ovls[i].w : k === "stk" ? stks[i].size : k === "txt" ? txts[i].size : fg.s; }
+function gizSize(k: GT["kind"]): number { if (k === "kb") return kb.scale; const i = selItem?.i ?? 0; return k === "ovl" ? ovls[i].w : k === "stk" ? stks[i].size : k === "txt" ? txts[i].size : fg.s; }
 function gizSet(k: GT["kind"], val: number) {
+  if (k === "kb") { kb.scale = clamp(val, 30, 300); kbCache = null; return; }
   const i = selItem?.i ?? 0;
   if (k === "ovl") ovls[i].w = clamp(val, 0.1, 1); else if (k === "stk") stks[i].size = clamp(val, 80, 900); else if (k === "txt") txts[i].size = clamp(val, 30, 220); else fg.s = clamp(val, 0.2, 2.5);
 }
@@ -203,11 +325,12 @@ function bindGizmo() {
     else {
       const [nx, ny, sx, sy] = snapXY(clamp(px - ox, 0.03, 0.97), clamp(py - oy, 0.03, 0.97)); showGuides(sx, sy);
       if (t.kind === "fg") { fg.x = nx - 0.5; fg.y = ny - 0.5; }
+      else if (t.kind === "kb") { kb.x = nx; kb.y = ny; kbCache = null; }
       else { const it = t.kind === "ovl" ? ovls[selItem!.i] : t.kind === "stk" ? stks[selItem!.i] : txts[selItem!.i]; it.x = nx; it.y = ny; }
     }
     dirty = true;
   };
-  gz.onpointerup = gz.onpointercancel = () => { if (mode === "size" && selItem) renderPanel(); mode = ""; showGuides(false, false); };
+  gz.onpointerup = gz.onpointercancel = () => { if (mode === "size" && (selItem || kbSel)) renderPanel(); if (mode) saveKb(); mode = ""; showGuides(false, false); };
 }
 
 /* ================= ouverture / fermeture ================= */
@@ -217,11 +340,14 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true;
   try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
+  try { kb = { ...DEFKB, ...JSON.parse(localStorage.getItem("vkb") ?? "{}") }; } catch { kb = { ...DEFKB }; }
+  kbSel = false; dragKb = false; kbCache = null; champSp = [];
   setAspect(localStorage.getItem("vasp") ?? "9:16", true); mz = localStorage.getItem("vmz") ?? "fit";
   const s0 = Math.max(0, g.duration ? Math.min(at, g.duration - 3) : at);
   segs = [{ s: s0, e: g.duration ? Math.min(g.duration, s0 + 30) : s0 + 30, speed: 1, zoom: 1, anim: false, tr: "fade", trd: 0.4 }];
   lay();
 
+  SW = 1920; SH = 1080; resetBoxes();   // valeurs par defaut : l'editeur reste utilisable meme si la video ne se charge pas
   const host = $("#page"); host.classList.add("ed-mode");
   host.innerHTML = `
   <div class="ed" id="ed">
@@ -325,7 +451,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
     const t = document.querySelector<HTMLElement>("#epct"); if (t) t.textContent = p + " %";
   }).then(u => { if (alive) unl = u; else u(); });
 
-  layoutMonitor(); renderPanel(); update();
+  layoutMonitor(); renderPanel(); update(); ensureKbData();
   raf = requestAnimationFrame(tick);
 }
 const SVGI = (d: string) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="${d}"/></svg>`;
@@ -357,7 +483,7 @@ function tick() {
     syncAudio(); syncOvl(true);
   }
   if (!v.paused || dirty) {
-    if (v.paused && ovls.length) syncOvl(false); draw(); drawGizmo(); playhead(); dirty = false; }
+    if (v.paused && ovls.length) syncOvl(false); try { draw(); drawGizmo(); } catch (e) { console.error(e); } playhead(); dirty = false; }
   raf = requestAnimationFrame(tick);
 }
 function syncAudio() {
@@ -501,6 +627,7 @@ function draw() {
     cv.font = `${s.size / 2}px "Segoe UI Emoji","Apple Color Emoji",sans-serif`; cv.textAlign = "center"; cv.textBaseline = "middle"; cv.fillStyle = "#fff";
     cv.fillText(s.emoji, s.x * W, s.y * H);
   }
+  drawKb();
   for (const t of txts) if (cursor >= t.s && cursor < t.e) paintWords(t.t.trim().split(/\s+/).filter(Boolean), 999, -1, t.y * H, t.size / 2, t.color, t.x * W);
   const c = caps.find(x => cursor >= x.s && cursor < x.e);
   if (c) {
@@ -551,13 +678,22 @@ function bindCanvas() {
     stks.forEach((t, i) => { if (cursor >= t.s && cursor < t.e) { const d = Math.hypot(nx - t.x, ny - t.y); if (d < bd) { bd = d; best = { k: "stk", i }; } } });
     if (!best) { const oi = hitOvl(nx, ny); if (oi >= 0) best = { k: "ovl", i: oi }; }
     cvEl.setPointerCapture(e.pointerId);
+    if (!best && kb.on && g.inputs?.length) {   // clic sur l'overlay d'actions : on le selectionne pour le deplacer / redimensionner
+      const G = kbGeom();
+      if (Math.abs(nx - kb.x) <= G.bw / OW / 2 && Math.abs(ny - kb.y) <= G.bh / OH / 2) { kbSel = true; selItem = null; dragO = true; dragKb = true; drawMaster(); dirty = true; return; }
+    }
+    if (best) kbSel = false;
     if (best) { selItem = best; dragO = true; drawMaster(); dirty = true; return; }
+    kbSel = false;
     if (gmode === "layer") return;   // mode Calque : on ne deplace pas le contenu
     const bd2 = bandAt(ny); pan = { k: bd2.k, st: { ...boxes[bd2.k] }, x0: e.clientX, y0: e.clientY, hpx: bd2.hgt * r.height }; active = bd2.k; applyBoxes();
   };
   cvEl.onpointermove = e => {
     const r = cvEl.getBoundingClientRect();
-    if (dragO && selItem) {
+    if (dragO && dragKb) {
+      const [sx2, sy2, gx, gy] = snapXY(clamp((e.clientX - r.left) / r.width, 0.03, 0.97), clamp((e.clientY - r.top) / r.height, 0.03, 0.97));
+      kb.x = sx2; kb.y = sy2; kbCache = null; showGuides(gx, gy); dirty = true;
+    } else if (dragO && selItem) {
       const it = selItem.k === "txt" ? txts[selItem.i] : selItem.k === "stk" ? stks[selItem.i] : ovls[selItem.i];
       const [sx2, sy2, gx, gy] = snapXY(clamp((e.clientX - r.left) / r.width, 0.03, 0.97), clamp((e.clientY - r.top) / r.height, 0.03, 0.97));
       it.x = sx2; it.y = sy2; showGuides(gx, gy); dirty = true;
@@ -568,7 +704,7 @@ function bindCanvas() {
       applyBoxes(); dirty = true;
     }
   };
-  cvEl.onpointerup = cvEl.onpointercancel = () => { dragO = false; pan = null; showGuides(false, false); };
+  cvEl.onpointerup = cvEl.onpointercancel = () => { if (dragKb) saveKb(); dragO = false; dragKb = false; pan = null; showGuides(false, false); };
   cvEl.onwheel = e => {
     e.preventDefault();
     const r = cvEl.getBoundingClientRect(), nx = (e.clientX - r.left) / r.width, ny = (e.clientY - r.top) / r.height;
@@ -675,12 +811,13 @@ function drawMaster() {
     blk("gam", 0, 0, total, `Jeu · ${Math.round(mainVol * 100)} %`, "", false),
     auds.map((a, i) => blk("aud", i, a.at, a.at + a.len, a.name + (a.duck ? " · duck" : ""), on("aud", i))).join(""),
     caps.map((c, i) => blk("cap", i, c.s, c.e, c.t, on("cap", i))).join(""),
+    kb.on ? kbActions().map(a => `<i class="kt" style="left:${pc(a.T)}%" title="${esc(a.label)}"></i>`).join("") : "",
   ];
   const mt = $("#mt"), wpx = Math.max(300, mt.clientWidth - 78) * tz;
   const step = [1, 2, 5, 10, 15, 30, 60, 120].find(s => (s / T) * wpx >= 64) ?? 120;
   let ticks = ""; for (let t = 0; t <= T + 0.01; t += step) ticks += `<i style="left:${pc(t)}%"><b>${fmt(t)}</b></i>`;
   mt.innerHTML = `<div class="mrows" style="width:calc(78px + (100% - 78px) * ${tz})">
-    <div class="ml"><span class="rl"></span>${["Vidéo", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres"].map((n, i) => `<span class="l${i % 2}">${n}</span>`).join("")}</div>
+    <div class="ml"><span class="rl"></span>${["Vidéo", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres", "Actions"].map((n, i) => `<span class="l${i % 2}">${n}</span>`).join("")}</div>
     <div class="mtr" id="mtr"><div class="ruler">${ticks}</div>${rows.map((r, i) => `<div class="trk r${i % 2}">${r}</div>`).join("")}<div id="mph"></div></div></div>`;
 }
 function setTool(t: "sel" | "razor") {
@@ -821,7 +958,7 @@ const opts = (list: [string, string][], cur: string) => list.map(([v2, l]) => `<
 function renderPanel() {
   document.querySelectorAll<HTMLElement>("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === tab));
   const pn = $("#pn");
-  if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn);
+  if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn); else if (tab === "kb") panelKb(pn);
   else if (tab === "audio") panelAudio(pn); else if (tab === "caps") panelCaps(pn); else panelStyle(pn);
 }
 function panelSeq(pn: HTMLElement) {
@@ -916,6 +1053,33 @@ function overlayRows(pn: HTMLElement) {
     r.querySelectorAll<HTMLInputElement>("input.n").forEach(inp => (inp.onchange = () => { const f = inp.dataset.f as "s" | "e"; it[f] = Math.max(0, Number(inp.value)); if (it.e <= it.s) it.e = it.s + 0.5; drawMaster(); dirty = true; }));
     (r.querySelector(".szr") as HTMLInputElement).oninput = ev => { it.size = Number((ev.target as HTMLInputElement).value); dirty = true; };
   });
+}
+function panelKb(pn: HTMLElement) {
+  const n = g.inputs?.length ?? 0;
+  pn.innerHTML = `<div class="grp"><label class="chk"><input type="checkbox" id="kbon"${kb.on ? " checked" : ""}> Afficher l'overlay des sorts et actions</label>
+    <p class="hint">${n ? `${n} touches enregistrées pendant cette partie : sorts Q W E R, sorts d'invocateur D / F, objets 1-7 et attaque-déplacement (A, affichée « AA »). Riot ne fournit pas les auto-attaques réelles.` : "Aucune donnée d'actions pour cette vidéo. L'overlay est disponible pour les parties enregistrées avec cette version de LoL Clip (Parties → Éditeur), pas pour les clips déjà exportés."}</p></div>
+    ${row("Orientation", `<div class="seg" id="kbo"><button data-o="h" class="${kb.orient === "h" ? "on" : ""}">Horizontal</button><button data-o="v" class="${kb.orient === "v" ? "on" : ""}">Vertical</button></div>`)}
+    ${row(`Échelle : <b>${kb.scale} %</b>`, `<input type="range" data-k="scale" min="40" max="250" value="${kb.scale}">`)}
+    ${row(`Espacement : <b>${kb.gap} px</b>`, `<input type="range" data-k="gap" min="0" max="60" value="${kb.gap}">`)}
+    ${row(`Opacité : <b>${Math.round(kb.opacity * 100)} %</b>`, `<input type="range" data-k="opacity" min="20" max="100" value="${Math.round(kb.opacity * 100)}">`)}
+    ${row(`Durée d'affichage : <b>${kb.dur.toFixed(1)} s</b>`, `<input type="range" data-k="dur" min="5" max="60" value="${Math.round(kb.dur * 10)}">`)}
+    ${row(`Actions visibles : <b>${kb.hist}</b>`, `<input type="range" data-k="hist" min="1" max="8" value="${kb.hist}">`)}
+    ${row("Inclure les clics droits (RC)", `<input type="checkbox" id="kbrc"${kb.rc ? " checked" : ""}>`)}
+    <div class="edrow"><button class="btn s" id="kbc" title="Recentrer l'overlay horizontalement">Centrer</button><button class="btn s" id="kbr" title="Remettre la position, la taille et les réglages par défaut">Réinitialiser</button></div>
+    <p class="hint">Glisse l'overlay sur l'aperçu (aimantation au centre) et redimensionne-le avec les poignées d'angle ou avec l'échelle. Il est incrusté tel quel à l'export.</p>`;
+  const touch = () => { kbCache = null; saveKb(); drawMaster(); dirty = true; };
+  $("#kbon").onchange = () => { kb.on = ($("#kbon") as HTMLInputElement).checked; if (!kb.on) kbSel = false; touch(); };
+  $("#kbrc").onchange = () => { kb.rc = ($("#kbrc") as HTMLInputElement).checked; touch(); };
+  pn.querySelectorAll<HTMLElement>("#kbo button").forEach(b => (b.onclick = () => { kb.orient = b.dataset.o as "h" | "v"; touch(); renderPanel(); }));
+  pn.querySelectorAll<HTMLInputElement>("input[data-k]").forEach(i => (i.oninput = () => {
+    const k = i.dataset.k as "scale" | "gap" | "opacity" | "dur" | "hist", v2 = Number(i.value);
+    if (k === "opacity") kb.opacity = v2 / 100; else if (k === "dur") kb.dur = v2 / 10; else kb[k] = v2;
+    const lab = i.previousElementSibling?.querySelector("b");
+    if (lab) lab.textContent = k === "scale" || k === "opacity" ? `${v2} %` : k === "gap" ? `${v2} px` : k === "dur" ? `${(v2 / 10).toFixed(1)} s` : `${v2}`;
+    touch();
+  }));
+  $("#kbc").onclick = () => { kb.x = 0.5; touch(); };
+  $("#kbr").onclick = () => { kb = { ...DEFKB, on: kb.on }; touch(); renderPanel(); };
 }
 function panelText(pn: HTMLElement) {
   pn.innerHTML = `<div class="grp"><div class="lbl">Texte libre</div>
@@ -1021,7 +1185,8 @@ const bgr = (hex: string) => hex.slice(5, 7) + hex.slice(3, 5) + hex.slice(1, 3)
 const ts = (t: number) => { const c = Math.round(Math.max(0, t) * 100), h = Math.floor(c / 360000), m = Math.floor((c % 360000) / 6000), s = Math.floor((c % 6000) / 100); return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`; };
 function buildAss(): string | null {
   const list = caps.filter(c => c.t.trim() && c.s < total), tl = txts.filter(t => t.t.trim() && t.s < total);
-  if (!list.length && !tl.length) return null;
+  const kbl = kbAss();
+  if (!list.length && !tl.length && !kbl.length) return null;
   const out: string[] = [], y = Math.round(style.pos * OH), pre = `{\\an5\\pos(${OW / 2},${y})}`;
   const ev = (s: number, e: number, txt: string, p = pre) => { if (e > s) out.push(`Dialogue: 0,${ts(s)},${ts(Math.min(e, total))},Default,,0,0,0,,${p}${txt}`); };
   for (const c of list) {
@@ -1034,7 +1199,7 @@ function buildAss(): string | null {
   return `[Script Info]\nScriptType: v4.00+\nPlayResX: ${OW}\nPlayResY: ${OH}\nWrapStyle: 0\n\n[V4+ Styles]\n` +
     `Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n` +
     `Style: Default,${style.font},${style.size},&H00${bgr(style.color)},&H00${bgr(style.color)},&H00${bgr(style.outline)},&H99000000,-1,0,0,0,100,100,0,0,1,${style.outlineW},${style.shadow},5,80,80,0,1\n\n` +
-    `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${out.join("\n")}\n`;
+    `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${[...out, ...kbl].join("\n")}\n`;
 }
 
 /* ================= export ================= */
@@ -1052,7 +1217,11 @@ async function exportNow() {
   btn.disabled = true; pg.hidden = false; $("#ebar").style.width = "0%"; $("#epct").textContent = "0 %";
   try {
     const stickers = await Promise.all(stks.map(async s => ({ png: await emojiPng(s.emoji), x: s.x, y: s.y, w: s.size, start: s.s, end: s.e })));
+    const ki = kb.on ? kbInst().filter(k => k.icon && k.ts < total) : [];
+    const kbIcons = [...new Set(ki.map(k => k.icon))].map(u => ({ id: u, url: u }));
+    const kbOut = ki.map(k => ({ icon: k.icon, x0: k.x0, y0: k.y0 - k.cardH / 2 + k.S / 2, x1: k.x1, y1: k.y1 - k.cardH / 2 + k.S / 2, ts: k.ts, te: Math.min(k.te, total), slide: k.slide, fi: k.fi, fo: k.fo, size: k.S - 6, opacity: kb.opacity }));
     const spec = {
+      kb_icons: kbIcons, kb: kbOut,
       video: g.video, out_w: OW, out_h: OH, fg_s: fg.s, fg_x: fg.x, fg_y: fg.y, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(),
       segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd })),
       main_vol: mainVol, stickers,

@@ -1,13 +1,15 @@
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde_json::Value;
-use crate::models::PlayerInfo;
+use crate::models::{ItemSlot, PlayerInfo};
 use std::time::Duration;
 
 const BASE: &str = "https://127.0.0.1:2999/liveclientdata";
 
 #[derive(Clone)]
 pub struct LiveClient { http: Client }
+
+pub struct MeInfo { pub champion_id: String, pub spell_d: String, pub spell_f: String, pub items: Vec<ItemSlot> }
 
 #[derive(Default, Clone, Debug)]
 pub struct Snapshot { pub champion: String, pub kills: u32, pub deaths: u32, pub assists: u32 }
@@ -53,6 +55,31 @@ impl LiveClient {
             champion: p["championName"].as_str().unwrap_or("?").to_string(),
             team: p["team"].as_str().unwrap_or("").to_string(),
         }).collect()).unwrap_or_default())
+    }
+
+    /// Champion, sorts d'invocateur et objets du joueur actif (icones de l'overlay d'actions).
+    pub async fn me_info(&self, me: &str) -> Result<MeInfo> {
+        let v = self.get("playerlist").await?;
+        let p = v.as_array()
+            .and_then(|a| a.iter().find(|p| {
+                ["riotId", "summonerName", "riotIdGameName"].iter()
+                    .any(|k| p[*k].as_str().is_some_and(|n| same_player(n, me)))
+            }))
+            .ok_or_else(|| anyhow!("joueur absent de playerlist"))?;
+        // "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName" -> "SummonerFlash"
+        let spell = |k: &str| p["summonerSpells"][k]["rawDisplayName"].as_str()
+            .and_then(|s| s.strip_prefix("GeneratedTip_SummonerSpell_"))
+            .and_then(|s| s.strip_suffix("_DisplayName")).unwrap_or("").to_string();
+        let mut items: Vec<ItemSlot> = p["items"].as_array().map(|a| a.iter().map(|i| ItemSlot {
+            slot: i["slot"].as_u64().unwrap_or(0) as u8,
+            id: i["itemID"].as_u64().unwrap_or(0) as u32,
+        }).collect()).unwrap_or_default();
+        items.sort_by_key(|i| i.slot);
+        Ok(MeInfo {
+            // "game_character_displayname_Ahri" -> "Ahri"
+            champion_id: p["rawChampionName"].as_str().and_then(|s| s.rsplit('_').next()).unwrap_or("").to_string(),
+            spell_d: spell("summonerSpellOne"), spell_f: spell("summonerSpellTwo"), items,
+        })
     }
 
     pub async fn snapshot(&self, me: &str) -> Result<Snapshot> {
