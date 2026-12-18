@@ -1,0 +1,473 @@
+//! Editeur de Shorts 9:16 : montage multi-sequences (coupes, transitions, vitesse, zoom), audio additionnel,
+//! stickers, sous-titres ASS, export FFmpeg et detection des pics audio.
+//! Aucun code ne tourne tant que l'utilisateur n'utilise pas l'editeur.
+use std::{path::{Path, PathBuf}, process::Stdio, sync::atomic::{AtomicBool, Ordering}, time::{SystemTime, UNIX_EPOCH}};
+use serde::Deserialize;
+use tauri::{AppHandle, Emitter, State};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+use crate::{recorder::{export_encoder, ffmpeg_cmd}, AppState};
+
+static BUSY: AtomicBool = AtomicBool::new(false);
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Zone de recadrage, en coordonnees normalisees (0..1) de la video source.
+#[derive(Deserialize, Clone)]
+pub struct Box4 { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+impl Box4 {
+    fn crop(&self) -> String {
+        let w = self.w.clamp(0.02, 1.0);
+        let h = self.h.clamp(0.02, 1.0);
+        let (x, y) = (self.x.clamp(0.0, 1.0 - w), self.y.clamp(0.0, 1.0 - h));
+        format!("crop=w=iw*{w:.5}:h=ih*{h:.5}:x=iw*{x:.5}:y=ih*{y:.5}")
+    }
+}
+
+/// Une sequence de la timeline : un extrait de la source, sa vitesse, son zoom et la transition d'entree.
+#[derive(Deserialize)]
+pub struct SegSpec { pub start: f64, pub end: f64, pub speed: f64, pub zoom: f64, pub anim: bool, pub tr: String, pub trd: f64 }
+
+#[derive(Deserialize)]
+pub struct AudioSpec {
+    pub path: String, pub at: f64, pub vol: f64,
+    pub src_in: f64, pub len: f64,   // extrait du fichier utilise (apres decoupe)
+    pub fi: f64, pub fo: f64,        // fondu d'entree / de sortie (s)
+    pub duck: bool,                  // auto-ducking : baisse quand l'audio du jeu est fort
+}
+
+/// Video importee (meme, illustration, overlay) incrustee librement sur la timeline.
+#[derive(Deserialize)]
+pub struct OverlaySpec { pub path: String, pub src_in: f64, pub len: f64, pub at: f64, pub x: f64, pub y: f64, pub w: f64, pub vol: f64 }
+
+#[derive(Deserialize)]
+pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, pub start: f64, pub end: f64 }
+
+/// Overlay d'actions : icone telechargee depuis Data Dragon (liste blanche), et une "instance" par apparition.
+#[derive(Deserialize)]
+pub struct KbIcon { pub id: String, pub url: String }
+
+/// Une apparition d'icone : glissement de (x0,y0) vers (x1,y1) (centre, pixels de sortie), fondus, duree.
+#[derive(Deserialize)]
+pub struct KbInst {
+    pub icon: String, pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64,
+    pub ts: f64, pub te: f64, pub slide: f64, pub fi: f64, pub fo: f64, pub size: f64, pub opacity: f64,
+}
+
+#[derive(Deserialize)]
+pub struct ShortSpec {
+    pub video: String,
+    pub out_w: u32, pub out_h: u32,           // format de sortie : 1080x1920, 1920x1080, 1080x1080, 1080x1350
+    pub fg_s: f64, pub fg_x: f64, pub fg_y: f64, // calque gameplay net
+    #[serde(default = "default_bg_scale")] pub bg_s: f64,
+    #[serde(default = "default_bg_scale")] pub bg_sy: f64,
+    #[serde(default = "default_bg_scale")] pub fg_sy: f64,
+    #[serde(default = "default_fg_height")] pub fg_h: f64,
+    #[serde(default)] pub bg_x: f64, #[serde(default)] pub bg_y: f64,
+    #[serde(default = "default_blur_sigma")] pub blur_sigma: f64,
+    pub layout: String,        // "center" | "blur" | "split"
+    pub a: Box4,
+    pub b: Option<Box4>,
+    pub pip_top: bool,
+    pub pip_ratio: f64,
+    pub ass: Option<String>,   // sous-titres + textes (ASS), temps = temps de la timeline de sortie
+    pub segs: Vec<SegSpec>,
+    pub main_vol: f64,
+    pub audios: Vec<AudioSpec>,
+    pub overlays: Vec<OverlaySpec>,
+    pub stickers: Vec<StickerSpec>,
+    #[serde(default)]
+    pub kb_icons: Vec<KbIcon>,
+    #[serde(default)]
+    pub kb: Vec<KbInst>,
+}
+
+fn default_bg_scale() -> f64 { 1.0 }
+fn default_fg_height() -> f64 { 1.0 }
+fn default_blur_sigma() -> f64 { 5.0 }
+
+/// Mise en page de la sequence i (entree [i:v], sortie [c{i}]) pour le format de sortie choisi.
+fn composite(s: &ShortSpec, i: usize) -> Result<String, String> {
+    let a = &s.a;
+    let (ow, oh) = (s.out_w as i32, s.out_h as i32);
+    match s.layout.as_str() {
+        "center" => Ok(format!("[{i}:v]{},scale={ow}:{oh}:flags=lanczos,setsar=1[c{i}]", a.crop())),
+        "blur" => {
+            // fond : meme flux zoome et flou (calcule en petit puis agrandi = leger) ; calque net transformable (taille + position)
+            let (bw, bh) = (ow / 5, oh / 5);
+            let bs = s.bg_s.clamp(0.5, 3.0);
+            let (bws, bhs) = (((bw as f64 * bs).round() as i32).max(bw), ((bh as f64 * bs * s.bg_sy.clamp(0.2, 3.0)).round() as i32).max(bh));
+            let (bx, by) = (s.bg_x.clamp(-1.0, 1.0) * bw as f64, s.bg_y.clamp(-1.0, 1.0) * bh as f64);
+            let sigma = s.blur_sigma.clamp(0.0, 20.0);
+            let fgw = (((ow as f64) * s.fg_s.clamp(0.2, 2.5) / 2.0).round() as i32 * 2).max(2);
+            let fgh = (((oh as f64) * s.fg_h.clamp(0.02, 3.0) / 2.0).round() as i32 * 2).max(2);
+            let (dx, dy) = (s.fg_x.clamp(-1.0, 1.0) * ow as f64, s.fg_y.clamp(-1.0, 1.0) * oh as f64);
+            Ok(format!(
+                "[{i}:v]split=2[a{i}][b{i}];\
+                 [a{i}]scale={bws}:{bhs}:force_original_aspect_ratio=increase,crop={bw}:{bh}:x=(iw-ow)/2+{bx:.1}:y=(ih-oh)/2+{by:.1},gblur=sigma={sigma:.2},scale={ow}:{oh}:flags=bilinear,eq=brightness=-0.1[g{i}];\
+                 [b{i}]{},scale={fgw}:{fgh}:flags=lanczos,setsar=1[f{i}];\
+                 [g{i}][f{i}]overlay=x=(W-w)/2+{dx:.1}:y=(H-h)/2+{dy:.1}[c{i}]", a.crop()))
+        }
+        "split" => {
+            let b = s.b.as_ref().ok_or("Seconde zone manquante")?;
+            let hb = (((oh as f64) * s.pip_ratio.clamp(0.2, 0.5) / 2.0).round() as i32) * 2;
+            let ha = oh - hb;
+            let stack = if s.pip_top { format!("[mb{i}][ma{i}]vstack") } else { format!("[ma{i}][mb{i}]vstack") };
+            Ok(format!(
+                "[{i}:v]split=2[a{i}][b{i}];\
+                 [a{i}]{},scale={ow}:{ha}:flags=lanczos,setsar=1[ma{i}];\
+                 [b{i}]{},scale={ow}:{hb}:flags=lanczos,setsar=1[mb{i}];\
+                 {stack}[c{i}]", a.crop(), b.crop()))
+        }
+        _ => Err("Mise en page inconnue".into()),
+    }
+}
+
+/// Video d'une sequence : mise en page, vitesse, zoom (fixe ou anime), 60 fps -> [sv{i}].
+fn seg_video(s: &ShortSpec, i: usize, g: &SegSpec, len: f64) -> Result<String, String> {
+    let mut f = format!("{};[c{i}]setpts=(PTS-STARTPTS)/{:.4},fps=60", composite(s, i)?, g.speed);
+    if g.zoom > 1.001 {
+        if g.anim {
+            // zoom progressif de x1 vers x{zoom} sur toute la sequence (centre du cadre)
+            f += &format!(",zoompan=z='1+({:.4}-1)*min(1,on/{:.1})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={}x{}:fps=60",
+                          g.zoom, (len * 60.0).max(1.0), s.out_w, s.out_h);
+        } else {
+            // punch-in fixe
+            f += &format!(",crop=w=trunc({ow}/{z:.4}/2)*2:h=trunc({oh}/{z:.4}/2)*2,scale={ow}:{oh}:flags=lanczos", z = g.zoom, ow = s.out_w, oh = s.out_h);
+        }
+    }
+    f += &format!(",format=yuv420p,setsar=1[sv{i}]");
+    Ok(f)
+}
+
+fn atempo(speed: f64) -> String {
+    if (speed - 1.0).abs() < 1e-3 { return String::new(); }
+    let (mut s, mut out) = (speed, String::new());
+    while s > 2.0 { out += ",atempo=2.0"; s /= 2.0; }
+    while s < 0.5 { out += ",atempo=0.5"; s *= 2.0; }
+    out + &format!(",atempo={s:.4}")
+}
+
+/// Audio d'une sequence -> [sa{i}] (silence genere si la source n'a pas de piste audio).
+fn seg_audio(i: usize, has_a: bool, speed: f64, len: f64) -> String {
+    if has_a {
+        format!("[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{},asetpts=PTS-STARTPTS[sa{i}]", atempo(speed))
+    } else {
+        format!("anullsrc=r=48000:cl=stereo,atrim=duration={len:.3},asetpts=PTS-STARTPTS[sa{i}]")
+    }
+}
+
+fn trans_name(t: &str) -> Option<&'static str> {
+    Some(match t {
+        "fade" => "fade", "fadeblack" => "fadeblack", "slideleft" => "slideleft", "wipeleft" => "wipeleft",
+        "circleopen" => "circleopen", "zoomin" => "zoomin", "pixelize" => "pixelize",
+        _ => return None,
+    })
+}
+
+fn checked(dir: &PathBuf, video: &str) -> Result<(PathBuf, PathBuf), String> {
+    let root = dir.canonicalize().map_err(|e| e.to_string())?;
+    let src = PathBuf::from(video).canonicalize().map_err(|e| e.to_string())?;
+    if !src.starts_with(&root) { return Err("Chemin refuse".into()); }
+    Ok((root, src))
+}
+
+/// Telecharge (et met en cache) une icone Data Dragon. Seul ddragon.leagueoflegends.com est autorise.
+async fn fetch_icon(root: &Path, url: &str) -> Option<PathBuf> {
+    if !url.starts_with("https://ddragon.leagueoflegends.com/") { return None; }
+    let dir = root.join("icons");
+    std::fs::create_dir_all(&dir).ok()?;
+    let name: String = url.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let p = dir.join(format!("{}.png", &name[name.len().saturating_sub(120)..]));
+    if p.is_file() { return Some(p); }
+    let bytes = reqwest::get(url).await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    std::fs::write(&p, &bytes).ok()?;
+    Some(p)
+}
+
+async fn has_audio(src: &Path) -> bool {
+    ffmpeg_cmd().args(["-hide_banner", "-i"]).arg(src).stdin(Stdio::null()).output().await
+        .map(|o| String::from_utf8_lossy(&o.stderr).contains("Audio:")).unwrap_or(false)
+}
+
+#[tauri::command]
+pub async fn render_vertical(app: AppHandle, state: State<'_, AppState>, spec: ShortSpec) -> Result<String, String> {
+    if BUSY.swap(true, Ordering::SeqCst) { return Err("Un export est deja en cours".into()); }
+    CANCEL.store(false, Ordering::SeqCst);
+    let dir = state.dir.clone();
+    let r = render(&app, dir, spec).await;
+    BUSY.store(false, Ordering::SeqCst);
+    r
+}
+
+#[tauri::command]
+pub fn cancel_export() { CANCEL.store(true, Ordering::SeqCst); }
+
+async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String, String> {
+    let (root, src) = checked(&dir, &spec.video)?;
+    if !matches!((spec.out_w, spec.out_h), (1080, 1920) | (1920, 1080) | (1080, 1080) | (1080, 1350)) { return Err("Format de sortie non pris en charge".into()); }
+    let (ow, oh) = (spec.out_w as f64, spec.out_h as f64);
+    let n = spec.segs.len();
+    if n == 0 || n > 30 { return Err("Aucune sequence a exporter".into()); }
+    let segs: Vec<SegSpec> = spec.segs.iter().map(|g| SegSpec {
+        start: g.start.max(0.0), end: g.end, speed: g.speed.clamp(0.25, 4.0), zoom: g.zoom.clamp(1.0, 2.5),
+        anim: g.anim, tr: g.tr.clone(), trd: g.trd.clamp(0.0, 1.5),
+    }).collect();
+    if segs.iter().any(|g| !(g.end - g.start >= 0.2 && g.end - g.start <= 180.0)) { return Err("Sequence invalide".into()); }
+    for a in &spec.audios {
+        if !Path::new(&a.path).is_file() { return Err(format!("Fichier audio introuvable : {}", a.path)); }
+        if a.len < 0.1 { return Err("Piste audio trop courte".into()); }
+    }
+    let mut ov_audio: Vec<bool> = Vec::new();
+    for o in &spec.overlays {
+        if !Path::new(&o.path).is_file() { return Err(format!("Video importee introuvable : {}", o.path)); }
+        if o.len < 0.1 { return Err("Incrustation trop courte".into()); }
+        ov_audio.push(o.vol > 0.001 && has_audio(Path::new(&o.path)).await);
+    }
+    if spec.stickers.iter().any(|s| s.png.len() > 4_000_000) { return Err("Sticker trop lourd".into()); }
+
+    let has_a = has_audio(&src).await;
+    let lens: Vec<f64> = segs.iter().map(|g| (g.end - g.start) / g.speed).collect();
+
+    // --- sequences, puis assemblage (coupe franche ou transition) ---
+    let mut parts: Vec<String> = Vec::new();
+    for (i, g) in segs.iter().enumerate() {
+        parts.push(seg_video(&spec, i, g, lens[i])?);
+        parts.push(seg_audio(i, has_a, g.speed, lens[i]));
+    }
+    let (mut cv, mut ca, mut cur) = ("sv0".to_string(), "sa0".to_string(), lens[0]);
+    for i in 1..n {
+        let d = segs[i].trd.min(0.5 * cur.min(lens[i]));
+        match trans_name(&segs[i].tr) {
+            Some(t) if d >= 0.05 => {
+                parts.push(format!("[{cv}][sv{i}]xfade=transition={t}:duration={d:.3}:offset={:.3}[xv{i}]", cur - d));
+                parts.push(format!("[{ca}][sa{i}]acrossfade=d={d:.3}:c1=tri:c2=tri[xa{i}]"));
+                cur += lens[i] - d;
+            }
+            _ => {
+                parts.push(format!("[{cv}][sv{i}]concat=n=2:v=1:a=0,settb=1/60,fps=60[xv{i}]"));
+                parts.push(format!("[{ca}][sa{i}]concat=n=2:v=0:a=1[xa{i}]"));
+                cur += lens[i];
+            }
+        }
+        cv = format!("xv{i}");
+        ca = format!("xa{i}");
+    }
+    let total = cur;
+    if !(1.0..=180.0).contains(&total) { return Err("Duree totale invalide (1 a 180 s)".into()); }
+
+    let m = spec.audios.len();
+    let oc = spec.overlays.len();
+    let tmp = std::env::temp_dir().join("lolclip_export");
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let mut vl = cv.clone();
+
+    // --- piste video secondaire : incrustations libres (placees sur la timeline de sortie) ---
+    for (k, o) in spec.overlays.iter().enumerate() {
+        let idx = n + m + k;
+        let (cx, cy, at) = (o.x.clamp(0.0, 1.0) * ow, o.y.clamp(0.0, 1.0) * oh, o.at.max(0.0));
+        parts.push(format!(
+            "[{idx}:v]setpts=PTS-STARTPTS+{at:.3}/TB,scale={:.0}:-2,format=rgba[ov{k}];\
+             [{vl}][ov{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:eof_action=pass:enable='between(t,{at:.3},{:.3})'[vo{k}]",
+            o.w.clamp(0.1, 1.0) * ow, at + o.len));
+        vl = format!("vo{k}");
+    }
+    // --- sous-titres et textes (ASS) ---
+    if let Some(a) = spec.ass.as_ref().filter(|a| !a.trim().is_empty()) {
+        std::fs::write(tmp.join("cap.ass"), a).map_err(|e| e.to_string())?;
+        parts.push(format!("[{vl}]ass=cap.ass[va]"));
+        vl = "va".into();
+    }
+    // --- overlay d'actions : icones des sorts / objets (le fond et les touches sont dessines dans le fichier ASS) ---
+    let sc = spec.stickers.len();
+    let mut kb_in: Vec<(usize, PathBuf)> = Vec::new();
+    for (ii, ic) in spec.kb_icons.iter().enumerate() {
+        if let Some(p) = fetch_icon(&root, &ic.url).await { kb_in.push((ii, p)); }
+    }
+    for (pos, (ii, _)) in kb_in.iter().enumerate() {
+        let id = &spec.kb_icons[*ii].id;
+        let insts: Vec<&KbInst> = spec.kb.iter().filter(|k| &k.icon == id && k.te > k.ts).take(400).collect();
+        if insts.is_empty() { continue; }
+        let idx = n + m + oc + sc + pos;
+        let size = insts[0].size.clamp(16.0, 600.0).round();
+        if insts.len() == 1 {
+            parts.push(format!("[{idx}:v]scale={size:.0}:{size:.0},format=rgba[kb{pos}_0]"));
+        } else {
+            let outs: String = (0..insts.len()).map(|j| format!("[kb{pos}_{j}]")).collect();
+            parts.push(format!("[{idx}:v]scale={size:.0}:{size:.0},format=rgba,split={}{outs}", insts.len()));
+        }
+        for (j, k) in insts.iter().enumerate() {
+            let mut chain: Vec<String> = Vec::new();
+            if k.fi > 0.0 { chain.push(format!("fade=t=in:st={:.3}:d={:.3}:alpha=1", k.ts, k.fi)); }
+            if k.fo > 0.0 { chain.push(format!("fade=t=out:st={:.3}:d={:.3}:alpha=1", (k.te - k.fo).max(0.0), k.fo)); }
+            if k.opacity < 0.999 { chain.push(format!("colorchannelmixer=aa={:.3}", k.opacity.clamp(0.0, 1.0))); }
+            if chain.is_empty() { chain.push("null".into()); }
+            parts.push(format!("[kb{pos}_{j}]{}[kbx{pos}_{j}]", chain.join(",")));
+            let (x0, y0, x1, y1, ts, te, sl) = (k.x0, k.y0, k.x1, k.y1, k.ts, k.te, k.slide.max(0.001));
+            parts.push(format!(
+                "[{vl}][kbx{pos}_{j}]overlay=x='{x0:.1}+({x1:.1}-{x0:.1})*min(1,max(0,(t-{ts:.3})/{sl:.3}))-w/2':y='{y0:.1}+({y1:.1}-{y0:.1})*min(1,max(0,(t-{ts:.3})/{sl:.3}))-h/2':enable='between(t,{ts:.3},{te:.3})'[kbo{pos}_{j}]"));
+            vl = format!("kbo{pos}_{j}");
+        }
+    }
+    // --- stickers ---
+    for (k, st) in spec.stickers.iter().enumerate() {
+        std::fs::write(tmp.join(format!("stk{k}.png")), &st.png).map_err(|e| e.to_string())?;
+        let (cx, cy) = (st.x.clamp(0.0, 1.0) * ow, st.y.clamp(0.0, 1.0) * oh);
+        parts.push(format!(
+            "[{}:v]scale={:.0}:-1,format=rgba[st{k}];[{vl}][st{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:enable='between(t,{:.3},{:.3})'[vs{k}]",
+            n + m + oc + k, st.w.clamp(40.0, ow), st.start.max(0.0), st.end));
+        vl = format!("vs{k}");
+    }
+    parts.push(format!("[{vl}]format=yuv420p[v]"));
+
+    // --- audio : jeu (volume) + pistes externes (decalage, fondus, ducking) + audio des incrustations ---
+    parts.push(format!("[{ca}]volume={:.3}[am]", spec.main_vol.clamp(0.0, 2.0)));
+    let duck: Vec<usize> = spec.audios.iter().enumerate().filter(|(_, a)| a.duck).map(|(j, _)| j).collect();
+    let d = duck.len();
+    let main_lab = if d > 0 {
+        let outs: String = (0..=d).map(|i| format!("[am{i}]")).collect();
+        parts.push(format!("[am]asplit={}{outs}", d + 1));
+        "am0".to_string()
+    } else { "am".to_string() };
+    let mut mix = format!("[{main_lab}]");
+    let mut cnt = 1;
+    for (j, a) in spec.audios.iter().enumerate() {
+        let ms = (a.at.max(0.0) * 1000.0) as i64;
+        let mut f = format!("[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo", n + j);
+        if a.fi > 0.05 { f += &format!(",afade=t=in:st=0:d={:.3}", a.fi.min(a.len)); }
+        if a.fo > 0.05 { f += &format!(",afade=t=out:st={:.3}:d={:.3}", (a.len - a.fo).max(0.0), a.fo.min(a.len)); }
+        f += &format!(",adelay={ms}|{ms},volume={:.3}", a.vol.clamp(0.0, 2.0));
+        parts.push(format!("{f}[ax{j}]"));
+        if let Some(p) = duck.iter().position(|&x| x == j) {
+            // la musique est comprimee par le signal de l'audio du jeu
+            parts.push(format!("[ax{j}][am{}]sidechaincompress=threshold=0.04:ratio=9:attack=20:release=400:makeup=1[axd{j}]", p + 1));
+            mix += &format!("[axd{j}]");
+        } else { mix += &format!("[ax{j}]"); }
+        cnt += 1;
+    }
+    for (k, o) in spec.overlays.iter().enumerate() {
+        if !ov_audio[k] { continue; }
+        let ms = (o.at.max(0.0) * 1000.0) as i64;
+        parts.push(format!("[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={ms}|{ms},volume={:.3}[oa{k}]",
+                           n + m + k, o.vol.clamp(0.0, 2.0)));
+        mix += &format!("[oa{k}]");
+        cnt += 1;
+    }
+    if cnt > 1 { parts.push(format!("{mix}amix=inputs={cnt}:duration=first:normalize=0[aout]")); }
+    else { parts.push(format!("[{main_lab}]anull[aout]")); }
+
+    // --- commande ---
+    let out_dir = root.join("Shorts");
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let out = out_dir.join(format!("short_{ts}.mp4"));
+
+    let mut cmd = ffmpeg_cmd();
+    cmd.current_dir(&tmp).args(["-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats"]);
+    for g in &segs {
+        cmd.args(["-ss", &format!("{:.3}", g.start), "-t", &format!("{:.3}", g.end - g.start), "-i"]).arg(&src);
+    }
+    for a in &spec.audios {
+        cmd.args(["-ss", &format!("{:.3}", a.src_in.max(0.0)), "-t", &format!("{:.3}", a.len), "-i"]).arg(&a.path);
+    }
+    for o in &spec.overlays {
+        cmd.args(["-ss", &format!("{:.3}", o.src_in.max(0.0)), "-t", &format!("{:.3}", o.len), "-i"]).arg(&o.path);
+    }
+    for k in 0..spec.stickers.len() {
+        cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{total:.3}"), "-i"]).arg(format!("stk{k}.png"));
+    }
+    for (_, p) in &kb_in {
+        cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{total:.3}"), "-i"]).arg(p);
+    }
+    cmd.arg("-filter_complex").arg(parts.join(";"))
+        .args(["-map", "[v]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
+        .args(export_encoder())
+        .args(["-b:v", "14000k", "-colorspace", "bt709", "-color_primaries", "bt709",
+               "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart", "-t", &format!("{total:.3}")])
+        .arg(&out)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+
+    let err_task = {
+        let mut e = child.stderr.take();
+        tokio::spawn(async move {
+            let mut s = String::new();
+            if let Some(e) = e.as_mut() { let _ = e.read_to_string(&mut s).await; }
+            s
+        })
+    };
+
+    let mut lines = BufReader::new(child.stdout.take().ok_or("sortie ffmpeg indisponible")?).lines();
+    while let Ok(Some(l)) = lines.next_line().await {
+        if CANCEL.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            let _ = std::fs::remove_file(&out);
+            return Err("Export annule".into());
+        }
+        if let Some(v) = l.strip_prefix("out_time_us=").or_else(|| l.strip_prefix("out_time_ms=")) {
+            if let Ok(us) = v.trim().parse::<f64>() {
+                let _ = app.emit("export-progress", (us / 1e6 / total).clamp(0.0, 1.0));
+            }
+        }
+    }
+    let st = child.wait().await.map_err(|e| e.to_string())?;
+    if !st.success() {
+        let msg = err_task.await.unwrap_or_default();
+        let _ = std::fs::remove_file(&out);
+        return Err(format!("ffmpeg a echoue : {}", msg.trim()));
+    }
+    let _ = app.emit("export-progress", 1.0_f64);
+    Ok(out.to_string_lossy().into_owned())
+}
+
+/// Moments forts audio : on decode la piste en mono 8 kHz et on cherche les pics d'energie (fenetres de 0,5 s).
+#[tauri::command]
+pub async fn detect_peaks(state: State<'_, AppState>, video: String) -> Result<Vec<f64>, String> {
+    let (_, src) = checked(&state.dir, &video)?;
+    let mut child = ffmpeg_cmd()
+        .args(["-v", "error", "-i"]).arg(&src)
+        .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn().map_err(|e| e.to_string())?;
+    let mut out = child.stdout.take().ok_or("sortie ffmpeg indisponible")?;
+
+    const WIN: usize = 4000; // 0,5 s a 8 kHz
+    let (mut rms, mut acc, mut n) = (Vec::<f32>::new(), 0f64, 0usize);
+    let (mut buf, mut pending) = (vec![0u8; 65_536], Vec::<u8>::new());
+    loop {
+        let k = out.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if k == 0 { break; }
+        pending.extend_from_slice(&buf[..k]);
+        let even = pending.len() & !1;
+        for c in pending[..even].chunks_exact(2) {
+            let s = i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0;
+            acc += s * s; n += 1;
+            if n == WIN { rms.push((acc / n as f64).sqrt() as f32); acc = 0.0; n = 0; }
+        }
+        pending.drain(..even);
+    }
+    let _ = child.wait().await;
+    Ok(find_peaks(&rms))
+}
+
+fn find_peaks(rms: &[f32]) -> Vec<f64> {
+    if rms.len() < 8 { return vec![]; }
+    // lissage sur 3 fenetres
+    let sm: Vec<f32> = (0..rms.len()).map(|i| {
+        let (a, b) = (i.saturating_sub(1), (i + 1).min(rms.len() - 1));
+        rms[a..=b].iter().sum::<f32>() / (b - a + 1) as f32
+    }).collect();
+    let mean = sm.iter().sum::<f32>() / sm.len() as f32;
+    let std = (sm.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / sm.len() as f32).sqrt();
+    let thr = (mean + 1.8 * std).max(0.02);
+
+    let mut cand: Vec<usize> = (1..sm.len() - 1).filter(|&i| sm[i] > thr && sm[i] >= sm[i - 1] && sm[i] >= sm[i + 1]).collect();
+    cand.sort_by(|&a, &b| sm[b].partial_cmp(&sm[a]).unwrap_or(std::cmp::Ordering::Equal));
+    let mut kept: Vec<usize> = Vec::new();
+    for i in cand {
+        if kept.iter().all(|&k| k.abs_diff(i) >= 20) { kept.push(i); } // 10 s minimum entre deux pics
+        if kept.len() >= 20 { break; }
+    }
+    kept.sort_unstable();
+    kept.into_iter().map(|i| i as f64 * 0.5 + 0.25).collect()
+}

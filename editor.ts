@@ -1,0 +1,1300 @@
+/* Editeur de Shorts 9:16 : timeline multipiste (sequences, texte/stickers, audio, sous-titres), transitions,
+   vitesse, zoom, cadrage et export. Module isole : rien ne tourne tant que l'editeur n'est pas ouvert. */
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import { label, LEv, LGame } from "./labels";
+
+export interface EdGame extends LGame {
+  id: string; video: string; duration: number; champion: string; events: (LEv & { video_time: number })[];
+  inputs?: { t: number; k: string }[]; loadout?: { champion_id: string; spell_d: string; spell_f: string; item_log: { t: number; items: { slot: number; id: number }[] }[] };
+}
+export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
+interface Box { x: number; y: number; w: number; h: number }
+interface Seg { s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
+interface Cap { s: number; e: number; t: string }
+interface Aud { path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
+interface Ovl { path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
+interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
+/** Overlay d'actions (sorts, objets, touches) : reglages memorises. */
+interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean }
+/** Une apparition d'icone : glisse de (x0,y0) vers (x1,y1) (centre de la carte, pixels de SORTIE). */
+interface KInst { key: string; icon: string; glyph: string; ts: number; te: number; slide: number; fi: number; fo: number; x0: number; y0: number; x1: number; y1: number; S: number; cardH: number }
+interface Preset { name: string; layout: Layout; A: Box; B: Box; pipTop: boolean; pipRatio: number; fg?: { s: number; x: number; y: number } }
+interface Txt { t: string; x: number; y: number; s: number; e: number; size: number; color: string }
+interface Stk { emoji: string; x: number; y: number; size: number; s: number; e: number }
+interface Style { font: string; size: number; color: string; hl: string; outline: string; outlineW: number; shadow: number; anim: "none" | "word" | "highlight"; pos: number }
+type Layout = "center" | "blur" | "split";
+type K = "A" | "B";
+type Kind = "txt" | "stk" | "aud" | "cap" | "ovl";
+type Sel = { k: Kind; i: number } | null;
+
+export const isEditorOpen = () => alive;
+let W = 540, H = 960, OW = 1080, OH = 1920;   // apercu = moitie de la sortie
+const MAXT = 180;
+const ASP: Record<string, [number, number]> = { "9:16": [1080, 1920], "16:9": [1920, 1080], "1:1": [1080, 1080], "4:5": [1080, 1350] };
+const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
+const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+const clamp = (x: number, a: number, b: number) => Math.min(b, Math.max(a, x));
+const fmt = (t: number) => { const s = Math.max(0, Math.floor(t)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+const fmt1 = (t: number) => `${fmt(t)}.${Math.floor((Math.max(0, t) % 1) * 10)}`;
+const FONTS = ["Impact", "Arial Black", "Segoe UI Black", "Bahnschrift", "Comic Sans MS"];
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
+const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu"], ["fadeblack", "Fondu au noir"], ["slideleft", "Glissement"],
+  ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
+const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
+const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
+const TABTIP: Record<string, string> = { seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", kb: "Actions : overlay des sorts, objets et touches", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
+const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["media", "Médias"], ["text", "Texte"], ["kb", "Actions"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
+const VEXT = ["mp4", "mov", "webm", "mkv", "m4v"], AEXT = ["mp3", "wav", "ogg", "m4a", "aac", "flac"];
+
+let alive = false, g: EdGame, ctx: Ctx, v: HTMLVideoElement, cv: CanvasRenderingContext2D, tc: CanvasRenderingContext2D, bg: CanvasRenderingContext2D, cvEl: HTMLCanvasElement;
+let SW = 1920, SH = 1080, layout: Layout = "blur", boxes: Record<K, Box>, active: K = "A", pipTop = true, pipRatio = 0.35, tab = "seq";
+let segs: Seg[] = [], sel = 0, ci = 0, cursor = 0, starts: number[] = [], lens: number[] = [], total = 0;
+let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] = [], stks: Stk[] = [], auds: Aud[] = [], ovls: Ovl[] = [], mainVol = 1;
+let lib: Lib[] = [], safe = localStorage.getItem("vsafe") === "1", unl2: UnlistenFn | null = null;
+let style: Style = { ...DEF }, selItem: Sel = null, dirty = true, raf = 0, exporting = false, dragO = false;
+let asp = "9:16", mz = "fit", tool: "sel" | "razor" = "sel", tz = 1, gmode: "content" | "layer" = "content", fg = { s: 1, sy: 1, x: 0, y: 0 }, bgLayer = { s: 1, sy: 1, x: 0, y: 0 }, blurSigma = 5, cropMode = false, layerLock = { gameplay: true, background: true }, selectedLayer: "gameplay" | "background" = "gameplay", ro: ResizeObserver | null = null;
+const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 14, opacity: 1, dur: 2.2, hist: 4, rc: false };
+let kb: Kb = { ...DEFKB }, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [];
+const imgs = new Map<string, HTMLImageElement>();
+let tipEl: HTMLElement | null = null, fsFn: (() => void) | null = null;
+let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
+const dur = () => g.duration || 1;
+
+/* ================= modele de la timeline ================= */
+const lenOf = (s: Seg) => (s.e - s.s) / s.speed;
+/** Duree effective de la transition d'entree de la sequence i (meme regle que le rendu Rust). */
+const tdur = (i: number, cur: number) => { const d = Math.min(segs[i].trd, 0.5 * Math.min(cur, lens[i])); return segs[i].tr !== "cut" && d >= 0.05 ? d : 0; };
+function lay() {
+  kbCache = null;   // l'overlay d'actions depend de la timeline
+  lens = segs.map(lenOf); starts = [0]; let cur = lens[0];
+  for (let i = 1; i < segs.length; i++) { const d = tdur(i, cur); starts[i] = cur - d; cur += lens[i] - d; }
+  total = cur;
+}
+const segAt = (T: number) => { let c = 0; for (let i = 0; i < segs.length; i++) if (T >= starts[i]) c = i; return c; };
+const curOut = () => starts[ci] + (v.currentTime - segs[ci].s) / segs[ci].speed;
+function seekOut(T: number) {
+  cursor = clamp(T, 0, Math.max(0, total - 0.01)); ci = segAt(cursor);
+  const sg = segs[ci]; v.playbackRate = sg.speed;
+  if (!v.seeking) v.currentTime = sg.s + clamp(cursor - starts[ci], 0, lens[ci]) * sg.speed;
+  dirty = true;
+}
+const zoomAt = (c: number, T: number) => { const sg = segs[c]; if (sg.zoom <= 1.001) return 1; return sg.anim ? 1 + (sg.zoom - 1) * clamp((T - starts[c]) / lens[c], 0, 1) : sg.zoom; };
+
+/* ================= geometrie du cadrage (presets 9:16 conserves) ================= */
+const hb = () => Math.round((pipRatio * OH) / 2) * 2;
+const target = (k: K): number | null => layout === "center" ? OW / OH : layout === "blur" ? null : k === "A" ? OW / (OH - hb()) : OW / hb();
+const hOf = (w: number, ar: number) => (w * SW) / ar / SH;
+const wOf = (h: number, ar: number) => (h * SH * ar) / SW;
+function fitBox(k: K) {
+  const ar = target(k), b = boxes[k]; if (!ar) return;
+  let w = Math.min(b.w, 1), h = hOf(w, ar);
+  if (h > 1) { h = 1; w = wOf(h, ar); }
+  b.w = w; b.h = h; b.x = clamp(b.x, 0, 1 - w); b.y = clamp(b.y, 0, 1 - h);
+}
+function resetBoxes() {
+  fg = { s: 1, sy: 1, x: 0, y: 0 }; bgLayer = { s: 1, sy: 1, x: 0, y: 0 }; blurSigma = 5;
+  boxes = { A: { x: 0, y: 0, w: 1, h: 1 }, B: { x: 0.78, y: 0.7, w: 0.22, h: 0.2 } };
+  if (layout !== "blur") { fitBox("A"); boxes.A.x = (1 - boxes.A.w) / 2; }
+  if (layout === "split") { fitBox("B"); boxes.B.y = clamp(0.97 - boxes.B.h, 0, 1 - boxes.B.h); }
+}
+
+/* ================= ouverture / fermeture ================= */
+/* ================= overlay d'actions : sorts, objets, touches ================= */
+const saveKb = () => localStorage.setItem("vkb", JSON.stringify(kb));
+const champKey = (n: string) => n.replace(/[^A-Za-z]/g, "");
+async function ensureKbData() {
+  try {
+    if (!ddv) { const vs: string[] = await (await fetch("https://ddragon.leagueoflegends.com/api/versions.json")).json(); ddv = vs[0]; }
+    const id = g.loadout?.champion_id || champKey(g.champion);
+    const j = await (await fetch(`https://ddragon.leagueoflegends.com/cdn/${ddv}/data/en_US/champion/${id}.json`)).json();
+    champSp = (j.data?.[id]?.spells ?? []).map((sp: { image: { full: string } }) => sp.image.full);
+  } catch { /* hors ligne : les cartes affichent la touche sans icone */ }
+  kbCache = null; dirty = true; if (tab === "kb") renderPanel();
+}
+function getImg(url: string): HTMLImageElement {
+  let im = imgs.get(url);
+  if (!im) { im = new Image(); im.onload = () => { dirty = true; }; im.src = url; imgs.set(url, im); }
+  return im;
+}
+/** Icone d'une touche a l'instant t (temps video) : sorts du champion, sorts d'invocateur, objet du bon emplacement. */
+function kbIcon(key: string, t: number): { url: string; glyph: string; skip?: boolean } {
+  const lo = g.loadout, base = "https://ddragon.leagueoflegends.com/cdn/" + ddv;
+  if (key.length === 1 && "QWER".includes(key)) { const f = champSp["QWER".indexOf(key)]; return { url: f && ddv ? `${base}/img/spell/${f}` : "", glyph: key }; }
+  if (key === "D" || key === "F") { const id = key === "D" ? lo?.spell_d : lo?.spell_f; return { url: id && ddv ? `${base}/img/spell/${id}.png` : "", glyph: key }; }
+  if (/^[1-7]$/.test(key)) {
+    let snap = lo?.item_log[0]; for (const sn of lo?.item_log ?? []) if (sn.t <= t) snap = sn;
+    const it = snap?.items.find(i => i.slot === Number(key) - 1);
+    if (!it || !it.id) return { url: "", glyph: key, skip: true };   // emplacement vide : la touche ne fait rien
+    return { url: ddv ? `${base}/img/item/${it.id}.png` : "", glyph: key };
+  }
+  return { url: "", glyph: key === "A" ? "⚔" : "◉" };
+}
+/** Actions dans le temps de SORTIE du montage (suit les coupes et la vitesse). */
+function kbActions(): { T: number; key: string; label: string; icon: string; glyph: string }[] {
+  const out: { T: number; key: string; label: string; icon: string; glyph: string }[] = [];
+  for (const e of g.inputs ?? []) {
+    if (e.k === "RC" && !kb.rc) continue;
+    const k = segs.findIndex(s => e.t >= s.s && e.t < s.e); if (k < 0) continue;
+    const ic = kbIcon(e.k, e.t); if (ic.skip) continue;
+    out.push({ T: starts[k] + (e.t - segs[k].s) / segs[k].speed, key: e.k, label: e.k === "A" ? "AA" : e.k, icon: ic.url, glyph: ic.glyph });
+  }
+  return out.sort((a, b) => a.T - b.T);
+}
+function kbGeom() {
+  const S = (110 * kb.scale) / 100, chipH = S * 0.34, cardH = S + chipH + 6, N = kb.hist, horiz = kb.orient === "h";
+  const pitch = horiz ? S + kb.gap : cardH + kb.gap;
+  return { S, chipH, cardH, N, horiz, pitch, bw: horiz ? N * S + (N - 1) * kb.gap : S, bh: horiz ? cardH : N * cardH + (N - 1) * kb.gap };
+}
+/** Historique : la nouvelle action arrive en bout de bande, les precedentes reculent d'un cran ; chacune disparait apres `dur` s. */
+function kbInst(): KInst[] {
+  if (kbCache) return kbCache;
+  const A = kbActions(), G = kbGeom(), res: KInst[] = [];
+  const slot = (j: number): [number, number] => G.horiz ? [kb.x * OW + ((G.N - 1) / 2 - j) * G.pitch, kb.y * OH] : [kb.x * OW, kb.y * OH + ((G.N - 1) / 2 - j) * G.pitch];
+  const enter = (): [number, number] => { const [x, y] = slot(0); return G.horiz ? [x + G.pitch * 0.6, y] : [x, y + G.pitch * 0.6]; };
+  for (let i = 0; i < A.length; i++) {
+    const end = Math.min(A[i].T + kb.dur, i + G.N < A.length ? A[i + G.N].T : Infinity);
+    for (let j = 0; j < G.N; j++) {
+      const a = j === 0 ? A[i].T : i + j < A.length ? A[i + j].T : Infinity;
+      if (a >= end) break;
+      const b = Math.min(i + j + 1 < A.length ? A[i + j + 1].T : Infinity, end);
+      if (b - a < 0.02) continue;
+      const [x1, y1] = slot(j), [x0, y0] = j === 0 ? enter() : slot(j - 1);
+      res.push({ key: A[i].label, icon: A[i].icon, glyph: A[i].glyph, ts: a, te: b, slide: 0.12, fi: j === 0 ? 0.1 : 0, fo: b === end ? Math.min(0.25, b - a) : 0, x0, y0, x1, y1, S: G.S, cardH: G.cardH });
+      if (res.length >= 600) return (kbCache = res);
+    }
+  }
+  return (kbCache = res);
+}
+function rrPath(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
+}
+function paintCard(c: CanvasRenderingContext2D, cx: number, cy: number, k: KInst, a: number, f: number) {
+  const S = k.S * f, ch = k.cardH * f, x = cx - S / 2, y = cy - ch / 2, r = S * 0.16, chipH = S * 0.34;
+  c.save(); c.globalAlpha = a;
+  rrPath(c, x, y, S, ch, r); c.fillStyle = "rgba(8,12,22,.78)"; c.fill(); c.lineWidth = 2 * f; c.strokeStyle = "rgba(255,255,255,.4)"; c.stroke();
+  const img = k.icon ? getImg(k.icon) : null;
+  if (img && img.complete && img.naturalWidth) { c.save(); rrPath(c, x + 3 * f, y + 3 * f, S - 6 * f, S - 6 * f, r * 0.8); c.clip(); c.drawImage(img, x + 3 * f, y + 3 * f, S - 6 * f, S - 6 * f); c.restore(); }
+  else { c.fillStyle = "#fff"; c.font = `bold ${S * 0.5}px "Segoe UI Symbol","Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.glyph, cx, y + S / 2 + 1); }
+  rrPath(c, x + S * 0.14, y + S + 3 * f, S * 0.72, chipH, chipH * 0.4); c.fillStyle = "rgba(255,255,255,.92)"; c.fill();
+  c.fillStyle = "#0b1020"; c.font = `bold ${chipH * 0.7}px "Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.key, cx, y + S + 3 * f + chipH / 2 + 1);
+  c.restore();
+}
+function drawKb() {
+  if (!kb.on || !g.inputs?.length) return;
+  const f = W / OW, t = cursor;
+  for (const k of kbInst()) {
+    if (t < k.ts || t >= k.te) continue;
+    const e = clamp((t - k.ts) / k.slide, 0, 1);
+    let a = kb.opacity; if (k.fi > 0) a *= clamp((t - k.ts) / k.fi, 0, 1); if (k.fo > 0) a *= clamp((k.te - t) / k.fo, 0, 1);
+    if (a > 0.01) paintCard(cv, (k.x0 + (k.x1 - k.x0) * e) * f, (k.y0 + (k.y1 - k.y0) * e) * f, k, a, f);
+  }
+}
+/** Meme overlay pour l'export : fonds arrondis, touches et glissements en ASS (les icones sont incrustees par FFmpeg). */
+function kbAss(): string[] {
+  if (!kb.on || !g.inputs?.length) return [];
+  const out: string[] = [], R = Math.round, ms = (x: number) => R(x * 1000);
+  const hexA = (op: number) => R((1 - clamp(op, 0, 1)) * 255).toString(16).padStart(2, "0").toUpperCase();
+  const path = (w: number, h: number, r: number) => { const a = R(w), b = R(h), q = R(r); return `m ${q} 0 l ${a - q} 0 b ${a} 0 ${a} 0 ${a} ${q} l ${a} ${b - q} b ${a} ${b} ${a} ${b} ${a - q} ${b} l ${q} ${b} b 0 ${b} 0 ${b} 0 ${b - q} l 0 ${q} b 0 0 0 0 ${q} 0`; };
+  for (const k of kbInst()) {
+    if (k.ts >= total) continue;
+    const S = k.S, cH = k.cardH, chipH = S * 0.34, line = (txt: string) => out.push(`Dialogue: 1,${ts(k.ts)},${ts(Math.min(k.te, total))},Default,,0,0,0,,${txt}`);
+    const mv = (dx: number, dy: number) => `\\move(${R(k.x0 + dx)},${R(k.y0 + dy)},${R(k.x1 + dx)},${R(k.y1 + dy)},0,${ms(k.slide)})`, fad = `\\fad(${ms(k.fi)},${ms(k.fo)})`;
+    line(`{\\an7${mv(-S / 2, -cH / 2)}${fad}\\p1\\bord2\\shad0\\1c&H160C08&\\1a&H${hexA(0.78 * kb.opacity)}&\\3c&HFFFFFF&\\3a&H${hexA(0.4 * kb.opacity)}&}${path(S, cH, S * 0.16)}{\\p0}`);
+    const chipTop = -cH / 2 + S + 3;
+    line(`{\\an7${mv(-S / 2 + S * 0.14, chipTop)}${fad}\\p1\\bord0\\shad0\\1c&HFFFFFF&\\1a&H${hexA(0.92 * kb.opacity)}&}${path(S * 0.72, chipH, chipH * 0.4)}{\\p0}`);
+    line(`{\\an5${mv(0, chipTop + chipH / 2)}${fad}\\fnSegoe UI\\b1\\fs${R(chipH * 0.78)}\\bord0\\shad0\\1c&H20100B&\\alpha&H${hexA(kb.opacity)}&}${k.key}`);
+    if (!k.icon) line(`{\\an5${mv(0, -cH / 2 + S / 2)}${fad}\\fnSegoe UI Symbol\\b1\\fs${R(S * 0.55)}\\bord0\\shad0\\1c&HFFFFFF&\\alpha&H${hexA(kb.opacity)}&}${k.glyph}`);
+  }
+  return out;
+}
+
+/* ================= format de sortie, moniteur, panneaux ================= */
+function setAspect(a: string, init = false) {
+  const [w, h] = ASP[a] ?? ASP["9:16"]; asp = ASP[a] ? a : "9:16"; OW = w; OH = h; W = w / 2; H = h / 2;
+  localStorage.setItem("vasp", asp);
+  if (init) return;
+  cvEl.width = W; cvEl.height = H; tc.canvas.width = W; tc.canvas.height = H;
+  bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
+  fitBox("A"); fitBox("B"); applyBoxes(); layoutMonitor(); applySafe(); dirty = true;
+}
+/** Taille du moniteur de programme : Ajuster (Fit) ou pourcentage de la resolution de sortie. */
+function layoutMonitor() {
+  const view = document.querySelector<HTMLElement>("#pmview"), box = document.querySelector<HTMLElement>("#cvw"); if (!view || !box) return;
+  let cw: number, ch: number;
+  if (mz === "fit" || document.fullscreenElement) { const k = Math.max(0.05, Math.min((view.clientWidth - 16) / OW, (view.clientHeight - 16) / OH)); cw = OW * k; ch = OH * k; }
+  else { const z = Number(mz) / 100; cw = OW * z; ch = OH * z; }
+  box.style.width = `${Math.round(cw)}px`; box.style.height = `${Math.round(ch)}px`;
+  const f = document.querySelector("#pmfmt"); if (f) f.textContent = `${OW}×${OH} · ${asp}`;
+}
+function layoutSource() {
+  const body = document.querySelector<HTMLElement>(".srcbody"), box = document.querySelector<HTMLElement>("#srcw"); if (!body || !box) return;
+  const k = Math.max(0.05, Math.min((body.clientWidth - 16) / SW, (body.clientHeight - 16) / SH));
+  box.style.width = `${Math.round(SW * k)}px`; box.style.height = `${Math.round(SH * k)}px`;
+}
+function togglePreviewFs() { const pm = $("#pm"); document.fullscreenElement ? document.exitFullscreen() : pm.requestFullscreen(); }
+function relayout() { layoutMonitor(); layoutSource(); drawMaster(); dirty = true; }
+function setActivePanel(p: Element | null) { document.querySelectorAll("#ed .pnl").forEach(x => x.classList.toggle("active", x === p)); }
+/** Infobulles : nom de l'action + raccourci, sans etre rognees par les panneaux. */
+function bindTips() {
+  const root = $("#ed"); tipEl = document.createElement("div"); tipEl.id = "tip"; tipEl.style.display = "none"; document.body.appendChild(tipEl);
+  const hide = () => { if (tipEl) tipEl.style.display = "none"; };
+  root.addEventListener("mouseover", e => {
+    const el = (e.target as HTMLElement).closest<HTMLElement>("[title],[data-tip]");
+    if (!el || !root.contains(el) || !tipEl) return hide();
+    if (el.hasAttribute("title")) { el.dataset.tip = el.getAttribute("title") ?? ""; el.removeAttribute("title"); }
+    const txt = el.dataset.tip; if (!txt) return hide();
+    const m = /^(.*?)\s*\(([^()]{1,16})\)\s*$/.exec(txt);
+    tipEl.innerHTML = m ? `${esc(m[1])}<kbd>${esc(m[2])}</kbd>` : esc(txt);
+    tipEl.style.display = "block";
+    const r = el.getBoundingClientRect(), t = tipEl.getBoundingClientRect();
+    tipEl.style.left = `${clamp(r.left + r.width / 2 - t.width / 2, 6, innerWidth - t.width - 6)}px`;
+    tipEl.style.top = `${r.top - t.height - 8 < 6 ? r.bottom + 8 : r.top - t.height - 8}px`;
+  });
+  root.addEventListener("mouseleave", hide); root.addEventListener("pointerdown", hide, true);
+}
+function applySafe() {
+  document.querySelector("#safe")?.classList.toggle("on", safe && asp === "9:16");   // zones TikTok / Shorts : format vertical uniquement
+  document.querySelector("#safeb")?.classList.toggle("on", safe);
+}
+
+/** Separateur glissable entre deux panneaux (taille memorisee). */
+function bindSplit(id: string, axis: "x" | "y", panel: string, prop: string, sign: 1 | -1, min: number, max: () => number) {
+  const el = $(id); let p0 = 0, v0 = 0, down = false;
+  el.onpointerdown = e => { down = true; el.setPointerCapture(e.pointerId); el.classList.add("on"); p0 = axis === "x" ? e.clientX : e.clientY; const r = $(panel).getBoundingClientRect(); v0 = axis === "x" ? r.width : r.height; };
+  el.onpointermove = e => {
+    if (!down) return;
+    const d = (axis === "x" ? e.clientX : e.clientY) - p0, nv = clamp(v0 + sign * d, min, max());
+    $("#edws").style.setProperty(prop, `${Math.round(nv)}px`);
+  };
+  el.onpointerup = el.onpointercancel = () => {
+    down = false; el.classList.remove("on");
+    const ws = $("#edws"); localStorage.setItem("edlayout", JSON.stringify({ lw: ws.style.getPropertyValue("--lw"), pw: ws.style.getPropertyValue("--pw"), bh: ws.style.getPropertyValue("--bh") }));
+  };
+}
+
+/* ================= poignees sur le moniteur + reperes magnetiques ================= */
+type GT = { cx: number; cy: number; w: number; h: number; kind: "ovl" | "stk" | "txt" | "fg" | "bg" | "kb" };
+function gizTarget(): GT | null {
+  if (selItem) {
+    const { k, i } = selItem;
+    if (k === "ovl" && ovls[i] && cursor >= ovls[i].at && cursor < ovls[i].at + ovls[i].len) { const o = ovls[i]; return { cx: o.x, cy: o.y, w: o.w, h: ovlH(o), kind: "ovl" }; }
+    if (k === "stk" && stks[i] && cursor >= stks[i].s && cursor < stks[i].e) { const t = stks[i]; return { cx: t.x, cy: t.y, w: t.size / OW, h: t.size / OH, kind: "stk" }; }
+    if (k === "txt" && txts[i] && cursor >= txts[i].s && cursor < txts[i].e) {
+      const t = txts[i]; cv.font = `bold ${t.size / 2}px "${style.font}"`;
+      const tw = cv.measureText(t.t).width, lines = Math.max(1, Math.ceil(tw / (W * 0.88)));
+      return { cx: t.x, cy: t.y, w: Math.min(tw + 14, W * 0.92) / W, h: (lines * (t.size / 2) * 1.2 + 8) / H, kind: "txt" };
+    }
+  }
+  if (kbSel && kb.on && !selItem && g.inputs?.length) { const G = kbGeom(); return { cx: kb.x, cy: kb.y, w: G.bw / OW, h: G.bh / OH, kind: "kb" }; }
+  if (gmode === "layer" && layout === "blur") {
+    if (selectedLayer === "background") return { cx: 0.5 + bgLayer.x, cy: 0.5 + bgLayer.y, w: bgLayer.s, h: bgLayer.s * bgLayer.sy * W / H, kind: "bg" };
+    const A = boxes.A; return { cx: 0.5 + fg.x, cy: 0.5 + fg.y, w: fg.s, h: (fg.s * fg.sy * W * (A.h * SH)) / (A.w * SW) / H, kind: "fg" };
+  }
+  return null;
+}
+function drawGizmo() {
+  const box = document.querySelector<HTMLElement>("#gz .gbox"); if (!box) return;
+  const t = gizTarget();
+  if (!t) { box.style.display = "none"; return; }
+  box.style.cssText = `display:block;left:${(t.cx - t.w / 2) * 100}%;top:${(t.cy - t.h / 2) * 100}%;width:${t.w * 100}%;height:${t.h * 100}%`;
+}
+const showGuides = (v2: boolean, h2: boolean) => { document.querySelector("#gz .gl.v")?.classList.toggle("on", v2); document.querySelector("#gz .gl.h")?.classList.toggle("on", h2); };
+/** Aimantation au centre du cadre (tolerance 1,5 %). */
+function snapXY(nx: number, ny: number): [number, number, boolean, boolean] {
+  const sx = Math.abs(nx - 0.5) < 0.015, sy = Math.abs(ny - 0.5) < 0.015;
+  return [sx ? 0.5 : nx, sy ? 0.5 : ny, sx, sy];
+}
+function gizSize(k: GT["kind"]): number { if (k === "kb") return kb.scale; if (k === "bg") return bgLayer.s; const i = selItem?.i ?? 0; return k === "ovl" ? ovls[i].w : k === "stk" ? stks[i].size : k === "txt" ? txts[i].size : fg.s; }
+function gizSet(k: GT["kind"], val: number) {
+  if (k === "kb") { kb.scale = clamp(val, 30, 300); kbCache = null; return; }
+  if (k === "bg") { bgLayer.s = clamp(val, 1, 3); if (layerLock.background) bgLayer.sy = bgLayer.s; saveComposition(); return; }
+  const i = selItem?.i ?? 0;
+  if (k === "ovl") ovls[i].w = clamp(val, 0.1, 1); else if (k === "stk") stks[i].size = clamp(val, 80, 900); else if (k === "txt") txts[i].size = clamp(val, 30, 220); else fg.s = clamp(val, 0.2, 2.5);
+}
+function bindGizmo() {
+  const gz = $("#gz"); let mode = "", ox = 0, oy = 0, d0 = 1, v0 = 1, sx0 = 1, sy0 = 1, px0 = 0, py0 = 0, crop0: Box | null = null, edge = "";
+  const pos = (e: PointerEvent): [number, number, DOMRect] => { const r = $("#cvw").getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, r]; };
+  gz.onpointerdown = e => {
+    const tg = e.target as HTMLElement; if (!tg.closest(".gbox")) return;
+    const t = gizTarget(); if (!t) return; const [px, py, r] = pos(e);
+    if (t.kind === "bg") {
+      const A = boxes.A, gh = (fg.s * fg.sy * W * (A.h * SH)) / (A.w * SW) / H, gx = 0.5 + fg.x, gy = 0.5 + fg.y;
+      if (Math.abs(px - gx) <= fg.s / 2 && Math.abs(py - gy) <= gh / 2) { selectedLayer = "gameplay"; cropMode = false; drawMaster(); renderPanel(); dirty = true; return; }
+    }
+    gz.setPointerCapture(e.pointerId); e.preventDefault();
+    if (tg.classList.contains("gh")) {
+      edge = ["n", "e", "s", "w", "nw", "ne", "sw", "se"].find(x => tg.classList.contains(x)) ?? "se";
+      if (cropMode && t.kind === "fg") { mode = "crop"; px0 = px; py0 = py; crop0 = { ...boxes.A }; }
+      else mode = tg.classList.contains("e") || tg.classList.contains("w") ? "sizeX" : tg.classList.contains("n") || tg.classList.contains("s") ? "sizeY" : "size";
+      d0 = Math.max(1, Math.hypot((px - t.cx) * r.width, (py - t.cy) * r.height)); v0 = gizSize(t.kind);
+      sx0 = t.kind === "bg" ? bgLayer.s : fg.s; sy0 = t.kind === "bg" ? bgLayer.sy : fg.sy;
+    }
+    else { mode = "move"; ox = px - t.cx; oy = py - t.cy; }
+  };
+  gz.onpointermove = e => {
+    if (!mode) return; const t = gizTarget(); if (!t) return; const [px, py, r] = pos(e);
+    if (mode === "crop" && crop0) {
+      const dx = px - px0, dy = py - py0, b = boxes.A, st = crop0, min = 0.06;
+      if (edge.includes("w")) { const nx = clamp(st.x + dx, 0, st.x + st.w - min); b.x = nx; b.w = st.w - (nx - st.x); }
+      if (edge.includes("e")) b.w = clamp(st.w + dx, min, 1 - st.x);
+      if (edge.includes("n")) { const ny = clamp(st.y + dy, 0, st.y + st.h - min); b.y = ny; b.h = st.h - (ny - st.y); }
+      if (edge.includes("s")) b.h = clamp(st.h + dy, min, 1 - st.y);
+      applyBoxes();
+    } else if (mode === "size" || mode === "sizeX" || mode === "sizeY") {
+      const lock = t.kind === "bg" ? layerLock.background : layerLock.gameplay;
+      const ratio = mode === "sizeX" ? Math.max(0.2, 1 + ((px - t.cx) * r.width * (edge.includes("w") ? -2 : 2)) / Math.max(1, t.w * r.width)) : mode === "sizeY" ? Math.max(0.2, 1 + ((py - t.cy) * r.height * (edge.includes("n") ? -2 : 2)) / Math.max(1, t.h * r.height)) : Math.hypot((px - t.cx) * r.width, (py - t.cy) * r.height) / d0;
+      if (t.kind === "fg" || t.kind === "bg") {
+        const obj = t.kind === "bg" ? bgLayer : fg;
+        if (mode === "sizeX") { obj.s = clamp(sx0 * ratio, t.kind === "bg" ? 1 : 0.2, 3); if (lock) obj.sy = clamp(sy0 * ratio, t.kind === "bg" ? 1 : 0.2, 3); }
+        else if (mode === "sizeY") { obj.sy = clamp(sy0 * ratio, t.kind === "bg" ? 1 : 0.2, 3); if (lock) obj.s = clamp(sx0 * ratio, t.kind === "bg" ? 1 : 0.2, 3); }
+        else { obj.s = clamp(sx0 * ratio, t.kind === "bg" ? 1 : 0.2, 3); obj.sy = clamp(sy0 * ratio, t.kind === "bg" ? 1 : 0.2, 3); }
+      } else gizSet(t.kind, v0 * ratio);
+    } else {
+      const [nx, ny, sx, sy] = snapXY(clamp(px - ox, 0.03, 0.97), clamp(py - oy, 0.03, 0.97)); showGuides(sx, sy);
+      if (t.kind === "fg") { fg.x = nx - 0.5; fg.y = ny - 0.5; }
+      else if (t.kind === "bg") { bgLayer.x = nx - 0.5; bgLayer.y = ny - 0.5; }
+      else if (t.kind === "kb") { kb.x = nx; kb.y = ny; kbCache = null; }
+      else { const it = t.kind === "ovl" ? ovls[selItem!.i] : t.kind === "stk" ? stks[selItem!.i] : txts[selItem!.i]; it.x = nx; it.y = ny; }
+    }
+    saveComposition(); dirty = true;
+  };
+  gz.onpointerup = gz.onpointercancel = () => { if ((mode === "size" || mode === "sizeX" || mode === "sizeY") && (selItem || kbSel)) renderPanel(); if (mode) saveKb(); saveComposition(); mode = ""; crop0 = null; showGuides(false, false); };
+}
+
+/* ================= ouverture / fermeture ================= */
+export function openEditor(game: EdGame, c: Ctx, at = 0) {
+  closeEditor();
+  g = game; ctx = c; alive = true; layout = "blur"; active = "A"; tab = "seq"; tool = "sel"; tz = 1; gmode = "layer"; fg = { s: 1, sy: 1, x: 0, y: 0 }; bgLayer = { s: 1, sy: 1, x: 0, y: 0 }; blurSigma = 5; cropMode = false; layerLock = { gameplay: true, background: true }; selectedLayer = "gameplay";
+  peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true;
+  try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
+  try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
+  try { kb = { ...DEFKB, ...JSON.parse(localStorage.getItem("vkb") ?? "{}") }; } catch { kb = { ...DEFKB }; }
+  kbSel = false; dragKb = false; kbCache = null; champSp = [];
+  setAspect(localStorage.getItem("vasp") ?? "9:16", true); mz = localStorage.getItem("vmz") ?? "fit";
+  const s0 = Math.max(0, g.duration ? Math.min(at, g.duration - 3) : at);
+  segs = [{ s: s0, e: g.duration ? Math.min(g.duration, s0 + 30) : s0 + 30, speed: 1, zoom: 1, anim: false, tr: "fade", trd: 0.4 }];
+  lay();
+
+  SW = 1920; SH = 1080; resetBoxes();
+  loadComposition();
+  // valeurs par defaut : l'editeur reste utilisable meme si la video ne se charge pas
+  const host = $("#page"); host.classList.add("ed-mode");
+  host.innerHTML = `
+  <div class="ed" id="ed">
+    <header class="edbar">
+      <button class="back" id="eback" title="Retour : ferme l'éditeur">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.champion)}</small><span class="sp"></span>
+      <div class="prog" id="eprog" hidden><div id="ebar"></div><span id="epct">0 %</span><button class="btn s" id="ecan">Annuler</button></div>
+      <button class="btn pri" id="eexp" title="Exporter le Short en MP4 (60 fps)">Exporter</button>
+    </header>
+    <div class="edws" id="edws">
+      <div class="edtop">
+        <section class="pnl" id="lp"><div class="ph">Projet <span class="mu">médias · presets · effets</span></div>
+          <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<button data-t="${k}" title="${TABTIP[k]}">${l}</button>`).join("")}</div><div id="pn" class="pbody"></div></section>
+        <div class="spl x" id="spl1" title="Glisse pour redimensionner"></div>
+        <section class="pnl" id="sm"><div class="ph">Moniteur source <span class="mu">cadrage du jeu</span></div>
+          <div class="srcbody"><div class="srcw" id="srcw"><video id="ev" preload="auto"></video><div id="boxes"></div></div></div></section>
+        <div class="spl x" id="spl2" title="Glisse pour redimensionner"></div>
+        <section class="pnl" id="pm"><div class="ph">Moniteur de programme <span class="mu" id="pmfmt"></span></div>
+          <div class="pmview" id="pmview"><div class="cvw" id="cvw"><canvas id="cv" width="${W}" height="${H}"></canvas>
+            <div id="safe"><i class="sz t">Barre du haut</i><i class="sz r">Boutons</i><i class="sz b">Légende · musique</i></div>
+            <div id="gz"><div class="gbox"><i class="gh nw"></i><i class="gh n"></i><i class="gh ne"></i><i class="gh e"></i><i class="gh se"></i><i class="gh s"></i><i class="gh sw"></i><i class="gh w"></i></div><i class="gl v"></i><i class="gl h"></i></div></div></div>
+          <div class="mctl">
+            <button class="ib" id="fbk" title="Image précédente ( , )">${SVGI("M6 6h2v12H6zM20 6v12L9.5 12z")}</button>
+            <button class="btn" id="eplay" title="Lecture / Pause (Espace)">Lecture</button>
+            <button class="ib" id="ffw" title="Image suivante ( ; )">${SVGI("M16 6h2v12h-2zM4 6v12l10.5-6z")}</button>
+            <span id="etime" class="mu" title="Position / durée du montage">0:00 / 0:00</span>
+            <button class="ib" id="pfs" title="Plein écran de l'aperçu (F)">${SVGI("M4 4h6v2H6v4H4zM14 4h6v6h-2V6h-4zM4 14h2v4h4v2H4zM18 14h2v6h-6v-2h4z")}</button><span class="sp"></span>
+            <select id="asp" title="Format de sortie">${[["9:16", "9:16 Vertical"], ["16:9", "16:9 Paysage"], ["1:1", "1:1 Carré"], ["4:5", "4:5 Portrait"]].map(([k, l]) => `<option value="${k}"${k === asp ? " selected" : ""}>${l}</option>`).join("")}</select>
+            <select id="mzoom" title="Zoom du moniteur">${[["fit", "Ajuster"], ["25", "25 %"], ["50", "50 %"], ["75", "75 %"], ["100", "100 %"], ["150", "150 %"]].map(([k, l]) => `<option value="${k}"${k === mz ? " selected" : ""}>${l}</option>`).join("")}</select>
+            <div class="seg" id="gm" title="Contenu : déplacer / zoomer l'image dans le cadre. Calque : déplacer / redimensionner la vidéo (Fond flouté)."><button data-g="content" title="Contenu : déplacer et zoomer l'image dans le cadre">Contenu</button><button data-g="layer" class="on" title="Calque : sélectionner et transformer les calques">Calque</button></div>
+            <button class="btn s" id="safeb" title="Affiche l'emplacement des boutons TikTok / Shorts / Reels (format vertical)">Zone de sécurité</button>
+          </div></section>
+      </div>
+      <div class="spl y" id="spl3" title="Glisse pour redimensionner"></div>
+      <section class="pnl" id="tp">
+        <div class="tbar">
+          <button class="btn s tool on" id="tsel" title="Sélection (V)">Sélection</button><button class="btn s tool" id="trz" title="Outil Rasoir : clique sur un élément pour le couper (C)">Rasoir</button><span class="vsep"></span>
+          <button class="btn s" id="splitb" title="Scinder le clip à la position de lecture (S)">Scinder (S)</button><button class="btn s" id="delb" title="Supprime la sélection (Suppr)">Supprimer</button><button class="btn s" id="addb" title="Ajouter une séquence à la position de lecture">+ Séquence</button><span class="vsep"></span>
+          <button class="btn s" id="mk" title="Ajouter un marqueur à la position de lecture (M)">+ Marqueur (M)</button><button class="btn s" id="pk" title="Détecter les pics audio : analyse le son pour suggérer des moments forts">Détecter les pics audio</button>
+          <span class="sp"></span><span class="mu">Sortie <b id="tot"></b></span><span class="vsep"></span>
+          <span class="mu">Zoom</span><button class="btn s" id="tzout" title="Dézoomer la timeline (Ctrl+molette)">−</button><button class="btn s" id="tzin" title="Zoomer la timeline (Ctrl+molette)">+</button><button class="btn s" id="tzfit" title="Ajuster la timeline à la largeur">Ajuster</button>
+        </div>
+        <div class="tover"><div id="ovw"></div></div>
+        <div class="edrow" id="bnd"></div>
+        <div id="mt" class="mscroll"></div>
+        <div id="sug" class="chips"></div>
+      </section>
+    </div>
+  </div>`;
+
+  v = $<HTMLVideoElement>("#ev");
+  cvEl = $<HTMLCanvasElement>("#cv"); cv = cvEl.getContext("2d")!;
+  const mkc = () => { const c2 = document.createElement("canvas"); c2.width = W; c2.height = H; return c2.getContext("2d")!; };
+  tc = mkc(); bg = document.createElement("canvas").getContext("2d")!; bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
+  v.volume = clamp(Number(localStorage.getItem("vol") ?? 0.6), 0, 1);
+  v.src = convertFileSrc(g.video);
+  v.onloadedmetadata = () => {
+    SW = v.videoWidth || 1920; SH = v.videoHeight || 1080;
+    if (!g.duration) { g.duration = v.duration; const s0b = clamp(segs[0].s, 0, Math.max(0, g.duration - 3)); segs[0].s = s0b; segs[0].e = Math.min(g.duration, s0b + 30); }
+    resetBoxes(); loadComposition(); buildBoxes(); lay(); layoutSource(); layoutMonitor(); seekOut(0); update();
+  };
+  v.onseeked = () => { dirty = true; };
+  v.onplay = () => { $("#eplay").textContent = "Pause"; };
+  v.onpause = () => { $("#eplay").textContent = "Lecture"; dirty = true; auds.forEach(a => a.el.pause()); ovls.forEach(o => o.el.pause()); };
+
+  /* disposition : separateurs glissables, tailles memorisees, adaptation a la fenetre */
+  const ws = $("#edws");
+  try { const l = JSON.parse(localStorage.getItem("edlayout") ?? "{}"); for (const [k, p] of [["lw", "--lw"], ["pw", "--pw"], ["bh", "--bh"]]) if (l[k]) ws.style.setProperty(p, l[k]); } catch { /* defaut */ }
+  const wsW = () => ws.clientWidth, wsH = () => ws.clientHeight, pwid = (id: string) => $(id).getBoundingClientRect().width;
+  bindSplit("#spl1", "x", "#lp", "--lw", 1, 220, () => wsW() - pwid("#pm") - 12 - 200);
+  bindSplit("#spl2", "x", "#pm", "--pw", -1, 250, () => wsW() - pwid("#lp") - 12 - 200);
+  bindSplit("#spl3", "y", "#tp", "--bh", -1, 170, () => wsH() - 6 - 200);
+  ro = new ResizeObserver(relayout);
+  fsFn = relayout; window.addEventListener("resize", fsFn); document.addEventListener("fullscreenchange", fsFn);
+  ro.observe(ws); ro.observe($("#pmview")); ro.observe(document.querySelector(".srcbody")!); ro.observe($("#mt"));
+
+  $("#eback").onclick = () => { closeEditor(); ctx.back(); };
+  $("#eplay").onclick = togglePlay; v.onclick = togglePlay; $("#pfs").onclick = togglePreviewFs;
+  $("#edws").addEventListener("pointerdown", e => setActivePanel((e.target as HTMLElement).closest(".pnl")), true); setActivePanel($("#pm")); bindTips();
+  $("#fbk").onclick = () => { v.pause(); seekOut(cursor - 1 / 60); }; $("#ffw").onclick = () => { v.pause(); seekOut(cursor + 1 / 60); };
+  $("#splitb").onclick = splitAtCursor; $("#delb").onclick = deleteSel; $("#addb").onclick = addSeg;
+  $("#mk").onclick = addMarker; $("#pk").onclick = detect;
+  $("#tsel").onclick = () => setTool("sel"); $("#trz").onclick = () => setTool("razor");
+  $("#tzin").onclick = () => setTz(tz * 1.5); $("#tzout").onclick = () => setTz(tz / 1.5); $("#tzfit").onclick = () => setTz(1);
+  const asel = $<HTMLSelectElement>("#asp"); asel.onchange = () => { setAspect(asel.value); asel.blur(); };
+  const zsel = $<HTMLSelectElement>("#mzoom"); zsel.onchange = () => { mz = zsel.value; localStorage.setItem("vmz", mz); layoutMonitor(); zsel.blur(); };
+  document.querySelectorAll<HTMLElement>("#gm button").forEach(b => (b.onclick = () => {
+    gmode = b.dataset.g as "content" | "layer";
+    document.querySelectorAll<HTMLElement>("#gm button").forEach(x => x.classList.toggle("on", x === b));
+    if (gmode === "layer" && layout !== "blur") ctx.toast("Le mode Calque s'applique à la mise en page « Fond flouté ».");
+    dirty = true;
+  }));
+  $("#safeb").onclick = () => { safe = !safe; localStorage.setItem("vsafe", safe ? "1" : "0"); applySafe(); }; applySafe();
+  listen<{ paths: string[] }>("tauri://drag-drop", e => { if (alive) importPaths(e.payload.paths ?? []); }).then(u => { if (alive) unl2 = u; else u(); });
+  $("#eexp").onclick = exportNow; $("#ecan").onclick = () => invoke("cancel_export");
+  $("#tabs").onclick = e => { const t = (e.target as HTMLElement).dataset.t; if (t) { tab = t; renderPanel(); } };
+  bindOverview(); bindMaster(); bindCanvas(); bindGizmo();
+  keyFn = onKey; document.addEventListener("keydown", keyFn);
+  listen<number>("export-progress", e => {
+    const p = Math.round(e.payload * 100);
+    const bar = document.querySelector<HTMLElement>("#ebar"); if (bar) bar.style.width = p + "%";
+    const t = document.querySelector<HTMLElement>("#epct"); if (t) t.textContent = p + " %";
+  }).then(u => { if (alive) unl = u; else u(); });
+
+  layoutMonitor(); renderPanel(); update(); ensureKbData();
+  raf = requestAnimationFrame(tick);
+}
+const SVGI = (d: string) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="${d}"/></svg>`;
+
+export function closeEditor() {
+  if (!alive) return;
+  alive = false; cancelAnimationFrame(raf);
+  auds.forEach(a => { a.el.pause(); a.el.removeAttribute("src"); }); ovls.forEach(o => { o.el.pause(); o.el.removeAttribute("src"); });
+  unl2?.(); unl2 = null;
+  if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
+  if (keyFn) document.removeEventListener("keydown", keyFn);
+  keyFn = null; unl?.(); unl = null;
+  if (fsFn) { window.removeEventListener("resize", fsFn); document.removeEventListener("fullscreenchange", fsFn); fsFn = null; }
+  if (document.fullscreenElement) document.exitFullscreen();
+  tipEl?.remove(); tipEl = null;
+  ro?.disconnect(); ro = null; document.querySelector("#page")?.classList.remove("ed-mode");
+}
+
+/* ================= lecture : sequences, vitesse, audio additionnel ================= */
+function tick() {
+  if (!alive) return;
+  if (!v.paused && segs.length) {
+    cursor = curOut();
+    const nextStart = ci + 1 < segs.length ? starts[ci + 1] : total;
+    if (cursor >= nextStart - 0.001 || v.currentTime >= segs[ci].e) {
+      if (ci + 1 < segs.length) { ci++; v.playbackRate = segs[ci].speed; v.currentTime = segs[ci].s; cursor = starts[ci]; }
+      else seekOut(0);
+    }
+    syncAudio(); syncOvl(true);
+  }
+  if (!v.paused || dirty) {
+    if (v.paused && ovls.length) syncOvl(false); try { draw(); drawGizmo(); } catch (e) { console.error(e); } playhead(); dirty = false; }
+  raf = requestAnimationFrame(tick);
+}
+function syncAudio() {
+  for (const a of auds) {
+    const rel = cursor - a.at, el = a.el;
+    if (rel >= 0 && rel < a.len) {
+      const f = Math.min(a.fi > 0 ? rel / a.fi : 1, a.fo > 0 ? (a.len - rel) / a.fo : 1, 1);   // fondus d'entree / sortie
+      el.volume = clamp(a.vol * Math.max(0, f), 0, 1);
+      const want = a.src_in + rel;
+      if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
+      else if (Math.abs(el.currentTime - want) > 0.35) el.currentTime = want;
+    } else if (!el.paused) el.pause();
+  }
+}
+function syncOvl(playing: boolean) {
+  for (const o of ovls) {
+    const rel = cursor - o.at, el = o.el;
+    if (rel < 0 || rel >= o.len) { if (!el.paused) el.pause(); continue; }
+    const want = o.src_in + rel; el.volume = clamp(o.vol, 0, 1);
+    if (playing) {
+      if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
+      else if (Math.abs(el.currentTime - want) > 0.3) el.currentTime = want;
+    } else { if (!el.paused) el.pause(); if (!el.seeking && Math.abs(el.currentTime - want) > 0.04) el.currentTime = want; }
+  }
+}
+function togglePlay() {
+  if (v.paused) { if (cursor >= total - 0.05) seekOut(0); v.volume = clamp(mainVol, 0, 1); v.play(); } else v.pause();
+}
+function update() {
+  lay(); drawOverview(); drawMaster(); drawBounds(); drawSuggestions(); applyBoxes();
+  $("#tot").textContent = `${total.toFixed(1)} s`; $("#tot").className = total > MAXT ? "warn" : "";
+  dirty = true;
+}
+function addMarker() { manual.push(segs[ci].s + (v.currentTime - segs[ci].s)); manual.sort((a, b) => a - b); update(); }
+
+/* ================= edition des sequences ================= */
+/** Applique une modification ; annulee si la duree totale depasse la limite. */
+function setSeg(i: number, p: Partial<Seg>, quiet = false): boolean {
+  const old = { ...segs[i] }; Object.assign(segs[i], p);
+  const s = segs[i]; s.s = clamp(s.s, 0, dur() - 0.3); s.e = clamp(s.e, s.s + 0.3, dur());
+  lay();
+  if (total > MAXT) { segs[i] = old; lay(); if (!quiet) ctx.toast(`Durée maximale : ${MAXT} s`); return false; }
+  return true;
+}
+function splitSeg() {
+  const sg = segs[ci], T = sg.s + (cursor - starts[ci]) * sg.speed;   // position source calculee depuis la timeline
+  if (T - sg.s < 0.2 || sg.e - T < 0.2) return ctx.toast("Place la tête de lecture à l'intérieur d'une séquence.");
+  segs.splice(ci, 1, { ...sg, e: T }, { ...sg, s: T, tr: "cut", trd: 0.4 });
+  sel = ci + 1; update(); seekOut(starts[sel]); renderPanel();
+}
+/** Rasoir : scinde l'element selectionne (texte, sticker, sous-titre, audio, incrustation) ou, sinon, la sequence video. */
+function splitAtCursor() {
+  if (!selItem) { splitSeg(); return; }
+  const { k, i } = selItem, T = cursor, bad = () => ctx.toast("Place la tête de lecture à l'intérieur de l'élément sélectionné.");
+  if (k === "txt" || k === "stk" || k === "cap") {
+    const arr = (k === "txt" ? txts : k === "stk" ? stks : caps) as { s: number; e: number }[], it = arr[i];
+    if (T <= it.s + 0.15 || T >= it.e - 0.15) return bad();
+    arr.splice(i, 1, { ...it, e: T }, { ...it, s: T });
+  } else if (k === "aud") {
+    const it = auds[i]; if (T <= it.at + 0.15 || T >= it.at + it.len - 0.15) return bad();
+    const cut = T - it.at; auds.splice(i, 1, { ...it, len: cut, fo: 0 }, { ...it, at: T, src_in: it.src_in + cut, len: it.len - cut, fi: 0, el: mkAudio(it.path) });
+  } else {
+    const it = ovls[i]; if (T <= it.at + 0.15 || T >= it.at + it.len - 0.15) return bad();
+    const cut = T - it.at; ovls.splice(i, 1, { ...it, len: cut }, { ...it, at: T, src_in: it.src_in + cut, len: it.len - cut, el: mkVideo(it.path) });
+  }
+  selItem = null; drawMaster(); renderPanel(); dirty = true;
+}
+function deleteSel() {
+  if (selItem) { deleteItem(); return; }
+  if (segs.length < 2) return ctx.toast("Il doit rester au moins une séquence.");
+  segs.splice(sel, 1); sel = Math.min(sel, segs.length - 1); update(); seekOut(starts[sel]); renderPanel();
+}
+function addSeg() {
+  const t = v.currentTime, e = Math.min(dur(), t + 10), s = Math.max(0, e - 10);
+  segs.splice(sel + 1, 0, { s, e, speed: 1, zoom: 1, anim: false, tr: "fade", trd: 0.4 }); lay();
+  if (total > MAXT) { segs.splice(sel + 1, 1); lay(); return ctx.toast(`Durée maximale : ${MAXT} s`); }
+  sel++; update(); seekOut(starts[sel]); renderPanel();
+}
+function moveSeg(d: number) {
+  const j = sel + d; if (j < 0 || j >= segs.length) return;
+  [segs[sel], segs[j]] = [segs[j], segs[sel]]; sel = j; update(); seekOut(starts[sel]); renderPanel();
+}
+function dupSeg() { segs.splice(sel + 1, 0, { ...segs[sel], tr: "cut" }); lay(); if (total > MAXT) { segs.splice(sel + 1, 1); lay(); return ctx.toast(`Durée maximale : ${MAXT} s`); } sel++; update(); renderPanel(); }
+function focusAt(t: number) {
+  const len = Math.min(30, segs[sel].e - segs[sel].s), s = clamp(t - 12, 0, Math.max(0, dur() - len));
+  if (setSeg(sel, { s, e: s + len })) { update(); seekOut(starts[sel]); renderPanel(); }
+}
+function nudge(k: string) {
+  const [w, d] = k.split(":"), dd = d === "f" ? 1 / 60 : d === "-f" ? -1 / 60 : Number(d);
+  if (!setSeg(sel, w === "s" ? { s: segs[sel].s + dd } : { e: segs[sel].e + dd })) return;
+  update(); seekOut(w === "s" ? starts[sel] : starts[sel] + lens[sel] - 0.02); v.pause();
+}
+
+function onKey(e: KeyboardEvent) {
+  const tg = e.target as HTMLElement;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(tg.tagName)) return;
+  const k = e.key.toLowerCase();
+  if (k === " ") { e.preventDefault(); togglePlay(); }
+  else if (k === "s") splitAtCursor();
+  else if (k === "f") togglePreviewFs();
+  else if (k === "v") setTool("sel");
+  else if (k === "c") setTool("razor");
+  else if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSel(); }
+  else if (k === "i") { if (setSeg(sel, { s: segs[ci].s + (v.currentTime - segs[ci].s) })) update(); }
+  else if (k === "o") { if (setSeg(sel, { e: v.currentTime })) update(); }
+  else if (k === "m") addMarker();
+  else if (k === "arrowleft") { e.preventDefault(); seekOut(cursor - 1); }
+  else if (k === "arrowright") { e.preventDefault(); seekOut(cursor + 1); }
+  else if (k === ",") { v.pause(); seekOut(cursor - 1 / 60); }
+  else if (k === ";" || k === ".") { v.pause(); seekOut(cursor + 1 / 60); }
+}
+
+/* ================= apercu vertical (canvas) ================= */
+function compose(c: CanvasRenderingContext2D) {
+  c.fillStyle = "#000"; c.fillRect(0, 0, W, H); c.imageSmoothingEnabled = true; c.imageSmoothingQuality = "high";
+  const src = (b: Box): [number, number, number, number] => [b.x * SW, b.y * SH, b.w * SW, b.h * SH];
+  const A = boxes.A;
+  if (layout === "center") c.drawImage(v, ...src(A), 0, 0, W, H);
+  else if (layout === "blur") {
+    const ar = W / H; let sw = SH * ar, sh = SH; if (sw > SW) { sw = SW; sh = SW / ar; }
+    bg.save(); bg.clearRect(0, 0, bg.canvas.width, bg.canvas.height);
+    bg.filter = `blur(${Math.max(0, blurSigma) / 2}px)`;
+    const bw = bg.canvas.width * bgLayer.s, bh = bg.canvas.height * bgLayer.s * bgLayer.sy;
+    bg.drawImage(v, (SW - sw) / 2, (SH - sh) / 2, sw, sh, (bg.canvas.width - bw) / 2 + bgLayer.x * bg.canvas.width, (bg.canvas.height - bh) / 2 + bgLayer.y * bg.canvas.height, bw, bh);
+    bg.restore(); c.drawImage(bg.canvas, 0, 0, W, H); c.fillStyle = "rgba(0,0,0,.28)"; c.fillRect(0, 0, W, H);
+    const fw = W * fg.s, fh = (fw * (A.h * SH)) / (A.w * SW) * fg.sy;
+    c.drawImage(v, ...src(A), W / 2 + fg.x * W - fw / 2, H / 2 + fg.y * H - fh / 2, fw, fh);
+  } else {
+    const h2 = hb() / 2, ha = H - h2;
+    c.drawImage(v, ...src(A), 0, pipTop ? h2 : 0, W, ha);
+    c.drawImage(v, ...src(boxes.B), 0, pipTop ? 0 : ha, W, h2);
+  }
+}
+function draw() {
+  if (v.readyState < 2) return;
+  const z = zoomAt(ci, cursor);
+  if (z === 1) compose(cv);
+  else { compose(tc); cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); cv.drawImage(tc.canvas, (W * (1 - z)) / 2, (H * (1 - z)) / 2, W * z, H * z); }
+  for (const o of ovls) if (cursor >= o.at && cursor < o.at + o.len && o.el.readyState >= 2 && o.el.videoWidth) {
+    const w = o.w * W, h = w * (o.el.videoHeight / o.el.videoWidth);
+    cv.drawImage(o.el, o.x * W - w / 2, o.y * H - h / 2, w, h);
+  }
+  for (const s of stks) if (cursor >= s.s && cursor < s.e) {
+    cv.font = `${s.size / 2}px "Segoe UI Emoji","Apple Color Emoji",sans-serif`; cv.textAlign = "center"; cv.textBaseline = "middle"; cv.fillStyle = "#fff";
+    cv.fillText(s.emoji, s.x * W, s.y * H);
+  }
+  drawKb();
+  for (const t of txts) if (cursor >= t.s && cursor < t.e) paintWords(t.t.trim().split(/\s+/).filter(Boolean), 999, -1, t.y * H, t.size / 2, t.color, t.x * W);
+  const c = caps.find(x => cursor >= x.s && cursor < x.e);
+  if (c) {
+    const words = c.t.trim().split(/\s+/).filter(Boolean); if (!words.length) return;
+    const idx = Math.min(words.length - 1, Math.floor(((cursor - c.s) / (c.e - c.s)) * words.length));
+    paintWords(words, style.anim === "word" ? idx + 1 : words.length, style.anim === "none" ? -1 : idx, style.pos * H, style.size / 2, style.color, W / 2);
+  }
+}
+function paintWords(words: string[], shown: number, hi: number, yc: number, px: number, color: string, cx: number) {
+  if (!words.length) return;
+  cv.font = `bold ${px}px "${style.font}"`; cv.textBaseline = "middle"; cv.textAlign = "left"; cv.lineJoin = "round";
+  const sp = cv.measureText(" ").width, ws = words.slice(0, shown).map(w => cv.measureText(w).width);
+  const lines: number[][] = []; let line: number[] = [], lw = 0;
+  ws.forEach((m, i) => { if (line.length && lw + sp + m > W * 0.88) { lines.push(line); line = []; lw = 0; } lw += (line.length ? sp : 0) + m; line.push(i); });
+  if (line.length) lines.push(line);
+  const lh = px * 1.15; let y = yc - ((lines.length - 1) * lh) / 2;
+  for (const ln of lines) {
+    let x = cx - (ln.reduce((s, i) => s + ws[i], 0) + sp * (ln.length - 1)) / 2;
+    for (const i of ln) {
+      if (style.outlineW > 0) {
+        cv.shadowColor = "rgba(0,0,0,.85)"; cv.shadowOffsetX = cv.shadowOffsetY = style.shadow / 2;
+        cv.lineWidth = style.outlineW; cv.strokeStyle = style.outline; cv.strokeText(words[i], x, y);
+      }
+      cv.shadowColor = "transparent"; cv.fillStyle = i === hi ? style.hl : color; cv.fillText(words[i], x, y);
+      x += ws[i] + sp;
+    }
+    y += lh;
+  }
+}
+/** Bande de l'apercu occupee par un calque (pour cadrer directement sur le canevas). */
+function bandAt(ny: number): { k: K; hgt: number } {
+  if (layout === "split") { const f = hb() / OH; return pipTop ? (ny < f ? { k: "B", hgt: f } : { k: "A", hgt: 1 - f }) : (ny < 1 - f ? { k: "A", hgt: 1 - f } : { k: "B", hgt: f }); }
+  if (layout === "blur") return { k: "A", hgt: Math.min(1, (W * (boxes.A.h * SH)) / (boxes.A.w * SW) / H) };
+  return { k: "A", hgt: 1 };
+}
+const ovlH = (o: Ovl) => (o.w * W * ((o.el.videoHeight || 9) / (o.el.videoWidth || 16))) / H;
+function hitOvl(nx: number, ny: number): number {
+  for (let i = ovls.length - 1; i >= 0; i--) { const o = ovls[i]; if (cursor >= o.at && cursor < o.at + o.len && Math.abs(nx - o.x) <= o.w / 2 && Math.abs(ny - o.y) <= ovlH(o) / 2) return i; }
+  return -1;
+}
+/** Texte / sticker / incrustation : on les deplace en glissant sur l'apercu ; sinon, glisser = cadrer la video, molette = zoom. */
+function bindCanvas() {
+  let pan: { k: K; st: Box; x0: number; y0: number; hpx: number } | null = null;
+  cvEl.onpointerdown = e => {
+    const r = cvEl.getBoundingClientRect(), nx = (e.clientX - r.left) / r.width, ny = (e.clientY - r.top) / r.height;
+    let best: Sel = null, bd = 0.13;
+    txts.forEach((t, i) => { if (cursor >= t.s && cursor < t.e) { const d = Math.hypot(nx - t.x, ny - t.y); if (d < bd) { bd = d; best = { k: "txt", i }; } } });
+    stks.forEach((t, i) => { if (cursor >= t.s && cursor < t.e) { const d = Math.hypot(nx - t.x, ny - t.y); if (d < bd) { bd = d; best = { k: "stk", i }; } } });
+    if (!best) { const oi = hitOvl(nx, ny); if (oi >= 0) best = { k: "ovl", i: oi }; }
+    cvEl.setPointerCapture(e.pointerId);
+    if (!best && kb.on && g.inputs?.length) {   // clic sur l'overlay d'actions : on le selectionne pour le deplacer / redimensionner
+      const G = kbGeom();
+      if (Math.abs(nx - kb.x) <= G.bw / OW / 2 && Math.abs(ny - kb.y) <= G.bh / OH / 2) { kbSel = true; selItem = null; dragO = true; dragKb = true; drawMaster(); dirty = true; return; }
+    }
+    if (best) kbSel = false;
+    if (best) { selItem = best; dragO = true; drawMaster(); dirty = true; return; }
+    kbSel = false;
+    if (gmode === "layer" && layout === "blur") {
+      selItem = null;
+      const A = boxes.A, gh = (fg.s * W * (A.h * SH)) / (A.w * SW) / H;
+      const gx = 0.5 + fg.x, gy = 0.5 + fg.y;
+      selectedLayer = Math.abs(nx - gx) <= fg.s / 2 && Math.abs(ny - gy) <= gh / 2 ? "gameplay" : "background";
+      drawMaster(); renderPanel(); dirty = true; return;
+    }
+    if (gmode === "layer") return;   // mode Calque : on ne deplace pas le contenu
+    const bd2 = bandAt(ny); pan = { k: bd2.k, st: { ...boxes[bd2.k] }, x0: e.clientX, y0: e.clientY, hpx: bd2.hgt * r.height }; active = bd2.k; applyBoxes();
+  };
+  cvEl.onpointermove = e => {
+    const r = cvEl.getBoundingClientRect();
+    if (dragO && dragKb) {
+      const [sx2, sy2, gx, gy] = snapXY(clamp((e.clientX - r.left) / r.width, 0.03, 0.97), clamp((e.clientY - r.top) / r.height, 0.03, 0.97));
+      kb.x = sx2; kb.y = sy2; kbCache = null; showGuides(gx, gy); dirty = true;
+    } else if (dragO && selItem) {
+      const it = selItem.k === "txt" ? txts[selItem.i] : selItem.k === "stk" ? stks[selItem.i] : ovls[selItem.i];
+      const [sx2, sy2, gx, gy] = snapXY(clamp((e.clientX - r.left) / r.width, 0.03, 0.97), clamp((e.clientY - r.top) / r.height, 0.03, 0.97));
+      it.x = sx2; it.y = sy2; showGuides(gx, gy); dirty = true;
+    } else if (pan) {
+      const b = boxes[pan.k];
+      b.x = clamp(pan.st.x - ((e.clientX - pan.x0) / r.width) * pan.st.w, 0, 1 - b.w);
+      b.y = clamp(pan.st.y - ((e.clientY - pan.y0) / pan.hpx) * pan.st.h, 0, 1 - b.h);
+      applyBoxes(); dirty = true;
+    }
+  };
+  cvEl.onpointerup = cvEl.onpointercancel = () => { if (dragKb) saveKb(); dragO = false; dragKb = false; pan = null; showGuides(false, false); };
+  cvEl.onwheel = e => {
+    e.preventDefault();
+    const r = cvEl.getBoundingClientRect(), nx = (e.clientX - r.left) / r.width, ny = (e.clientY - r.top) / r.height;
+    const oi = hitOvl(nx, ny);
+    if (oi >= 0) { ovls[oi].w = clamp(ovls[oi].w * (e.deltaY < 0 ? 1.06 : 0.94), 0.1, 1); dirty = true; return; }
+    const k = bandAt(ny).k, b = boxes[k], f = e.deltaY < 0 ? 0.93 : 1.07, ar = target(k), cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    if (ar) { let w = clamp(b.w * f, 0.06, 1), h = hOf(w, ar); if (h > 1) { h = 1; w = wOf(h, ar); } b.w = w; b.h = h; }
+    else { b.w = clamp(b.w * f, 0.06, 1); b.h = clamp(b.h * f, 0.06, 1); }
+    b.x = clamp(cx - b.w / 2, 0, 1 - b.w); b.y = clamp(cy - b.h / 2, 0, 1 - b.h); active = k; applyBoxes(); dirty = true;
+  };
+}
+
+/* ================= recadrage sur la video source ================= */
+function buildBoxes() {
+  const host = $("#boxes"), ks: K[] = layout === "split" ? ["A", "B"] : ["A"];
+  host.innerHTML = ks.map(k => `<div class="cb ${k}" data-k="${k}"><span class="hd"></span><i>${k}</i></div>`).join("");
+  host.querySelectorAll<HTMLElement>(".cb").forEach(el => {
+    const k = el.dataset.k as K; let mode = "", sx = 0, sy = 0, st: Box = boxes[k];
+    el.onpointerdown = e => { active = k; mode = (e.target as HTMLElement).classList.contains("hd") ? "size" : "move"; sx = e.clientX; sy = e.clientY; st = { ...boxes[k] }; el.setPointerCapture(e.pointerId); e.preventDefault(); applyBoxes(); };
+    el.onpointermove = e => {
+      if (!mode) return;
+      const r = $("#srcw").getBoundingClientRect(), dx = (e.clientX - sx) / r.width, dy = (e.clientY - sy) / r.height, b = boxes[k];
+      if (mode === "move") { b.x = clamp(st.x + dx, 0, 1 - b.w); b.y = clamp(st.y + dy, 0, 1 - b.h); }
+      else {
+        const ar = target(k);
+        if (ar) { let w = clamp(st.w + dx, 0.06, 1 - st.x), h = hOf(w, ar); if (st.y + h > 1) { h = 1 - st.y; w = wOf(h, ar); } b.w = w; b.h = h; }
+        else { b.w = clamp(st.w + dx, 0.06, 1 - st.x); b.h = clamp(st.h + dy, 0.06, 1 - st.y); }
+      }
+      applyBoxes(); saveComposition(); dirty = true;
+    };
+    el.onpointerup = el.onpointercancel = () => { mode = ""; saveComposition(); };
+  });
+  applyBoxes();
+}
+function applyBoxes() {
+  document.querySelectorAll<HTMLElement>(".cb").forEach(el => {
+    const b = boxes[el.dataset.k as K];
+    el.style.cssText = `left:${b.x * 100}%;top:${b.y * 100}%;width:${b.w * 100}%;height:${b.h * 100}%`;
+    el.classList.toggle("act", el.dataset.k === active);
+  });
+}
+
+/* ================= vue d'ensemble de la partie ================= */
+const catOf = (k: string) => k === "kill" || k === "multikill" ? "k" : k === "death" ? "d" : k === "assist" ? "a" : "o";
+function drawOverview() {
+  const d = dur(), pc = (t: number) => (t / d) * 100;
+  const ev = g.events.filter(e => e.mine && e.kind !== "assist").map(e => `<i class="m ${catOf(e.kind)}" style="left:${pc(e.video_time)}%"></i>`).join("");
+  const pk = peaks.map(t => `<i class="m p" style="left:${pc(t)}%"></i>`).join("");
+  const mn = manual.map(t => `<i class="m u" style="left:${pc(t)}%"></i>`).join("");
+  const bl = segs.map((s, i) => `<div class="sg2${i === sel ? " sel" : ""}" data-i="${i}" style="left:${pc(s.s)}%;width:${pc(s.e - s.s)}%">${i === sel ? '<span class="hl"></span><span class="hr"></span>' : `<b>${i + 1}</b>`}</div>`).join("");
+  $("#ovw").innerHTML = `${ev}${pk}${mn}${bl}`;
+}
+function bindOverview() {
+  const el = $("#ovw"); let mode = "", off = 0;
+  const tAt = (e: PointerEvent) => { const r = el.getBoundingClientRect(); return clamp((e.clientX - r.left) / r.width, 0, 1) * dur(); };
+  el.onpointerdown = e => {
+    const t = tAt(e), tg = e.target as HTMLElement, c = tg.classList, blk = tg.closest<HTMLElement>(".sg2");
+    if (c.contains("hl")) mode = "l"; else if (c.contains("hr")) mode = "r";
+    else if (blk && +blk.dataset.i! === sel) { mode = "m"; off = t - segs[sel].s; }
+    else if (blk) { sel = +blk.dataset.i!; update(); seekOut(starts[sel]); renderPanel(); return; }
+    else { focusAt(t + 12); return; }
+    el.setPointerCapture(e.pointerId);
+  };
+  el.onpointermove = e => {
+    if (!mode) return;
+    const t = tAt(e), sg = segs[sel], len = sg.e - sg.s;
+    if (mode === "l") setSeg(sel, { s: clamp(t, Math.max(0, sg.e - 180), sg.e - 0.3) }, true);
+    else if (mode === "r") setSeg(sel, { e: clamp(t, sg.s + 0.3, dur()) }, true);
+    else { const s = clamp(t - off, 0, dur() - len); setSeg(sel, { s, e: s + len }, true); }
+    update(); seekOut(mode === "r" ? starts[sel] + lens[sel] - 0.05 : starts[sel]);
+  };
+  el.onpointerup = el.onpointercancel = () => { if (mode) renderPanel(); mode = ""; };
+}
+function drawBounds() {
+  const sg = segs[sel], btn = (w: string, a: string, b: string) =>
+    `<button class="btn s" data-n="${w}:-1">−1 s</button><button class="btn s" data-n="${w}:-f">−1 img</button><button class="btn s" data-n="${w}:f">+1 img</button><button class="btn s" data-n="${w}:1">+1 s</button>`;
+  $("#bnd").innerHTML = `<span>Séquence ${sel + 1} · début <b>${fmt1(sg.s)}</b></span>${btn("s", "", "")}<span class="sp"></span><span>fin <b>${fmt1(sg.e)}</b></span>${btn("e", "", "")}`;
+  document.querySelectorAll<HTMLElement>("#bnd [data-n]").forEach(b => (b.onclick = () => nudge(b.dataset.n!)));
+}
+
+/* ================= timeline multipiste ================= */
+function seItem(k: Kind, i: number): [number, number] {
+  if (k === "txt") return [txts[i].s, txts[i].e]; if (k === "stk") return [stks[i].s, stks[i].e];
+  if (k === "cap") return [caps[i].s, caps[i].e];
+  if (k === "ovl") return [ovls[i].at, ovls[i].at + ovls[i].len];
+  return [auds[i].at, auds[i].at + auds[i].len];
+}
+function setSE(k: Kind, i: number, s: number, e: number) {
+  if (k === "aud" || k === "ovl") {
+    const it = k === "aud" ? auds[i] : ovls[i]; it.at = Math.max(0, s);
+    it.len = clamp(e - it.at, 0.3, Math.max(0.3, it.fdur - it.src_in)); return;
+  }
+  const it = k === "txt" ? txts[i] : k === "stk" ? stks[i] : caps[i]; it.s = Math.max(0, s); it.e = Math.max(it.s + 0.3, e);
+}
+function drawMaster() {
+  const T = Math.max(total, 1), pc = (t: number) => (t / T) * 100;
+  const blk = (k: string, i: number, s: number, e: number, txt: string, cls = "", rz = true) =>
+    `<div class="blk ${k}${cls}" data-k="${k}" data-i="${i}" style="left:${pc(s)}%;width:${Math.max(0.8, pc(e - s))}%"><span>${esc(txt)}</span>${rz ? '<i class="rz"></i>' : ""}</div>`;
+  const on = (k: Kind, i: number) => (selItem && selItem.k === k && selItem.i === i ? " sel" : "");
+  const rows = [
+    segs.map((s, i) => blk("seg", i, starts[i], starts[i] + lens[i], `${i + 1} · ${s.speed}×${s.zoom > 1.001 ? " ⌕" : ""}`, i === sel ? " sel" : "", false)).join(""),
+    ovls.map((o, i) => blk("ovl", i, o.at, o.at + o.len, o.name, on("ovl", i))).join(""),
+    txts.map((t, i) => blk("txt", i, t.s, t.e, t.t, on("txt", i))).join("") + stks.map((t, i) => blk("stk", i, t.s, t.e, t.emoji, on("stk", i))).join(""),
+    blk("gam", 0, 0, total, `Jeu · ${Math.round(mainVol * 100)} %`, "", false),
+    auds.map((a, i) => blk("aud", i, a.at, a.at + a.len, a.name + (a.duck ? " · duck" : ""), on("aud", i))).join(""),
+    caps.map((c, i) => blk("cap", i, c.s, c.e, c.t, on("cap", i))).join(""),
+    kb.on ? kbActions().map(a => `<i class="kt" style="left:${pc(a.T)}%" title="${esc(a.label)}"></i>`).join("") : "",
+  ];
+  const mt = $("#mt"), wpx = Math.max(300, mt.clientWidth - 78) * tz;
+  const step = [1, 2, 5, 10, 15, 30, 60, 120].find(s => (s / T) * wpx >= 64) ?? 120;
+  let ticks = ""; for (let t = 0; t <= T + 0.01; t += step) ticks += `<i style="left:${pc(t)}%"><b>${fmt(t)}</b></i>`;
+  mt.innerHTML = `<div class="mrows" style="width:calc(78px + (100% - 78px) * ${tz})">
+    <div class="ml"><span class="rl"></span>${["Vidéo", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres", "Actions"].map((n, i) => `<span class="l${i % 2}">${n}</span>`).join("")}</div>
+    <div class="mtr" id="mtr"><div class="ruler">${ticks}</div>${rows.map((r, i) => `<div class="trk r${i % 2}">${r}</div>`).join("")}<div id="mph"></div></div></div>`;
+}
+function setTool(t: "sel" | "razor") {
+  tool = t;
+  document.querySelector("#tsel")?.classList.toggle("on", t === "sel"); document.querySelector("#trz")?.classList.toggle("on", t === "razor");
+  document.querySelector("#mt")?.classList.toggle("razor", t === "razor");
+}
+function setTz(z: number) { tz = clamp(z, 1, 30); drawMaster(); dirty = true; }
+function bindMaster() {
+  const el = $("#mt"); let drag = "", it: { k: Kind; i: number } | null = null, o: [number, number] = [0, 0], x0 = 0, segI = 0, moved = false;
+  const rect = () => $("#mtr").getBoundingClientRect();
+  const tAt = (x: number) => { const r = rect(); return clamp((x - r.left) / r.width, 0, 1) * Math.max(total, 1); };
+  el.onpointerdown = e => {
+    const tg = e.target as HTMLElement, b = tg.closest<HTMLElement>(".blk");
+    if (!tg.closest("#mtr")) return;
+    el.setPointerCapture(e.pointerId);
+    if (!b || b.dataset.k === "gam") { drag = "scrub"; seekOut(tAt(e.clientX)); if (b) { tab = "audio"; renderPanel(); } return; }
+    const k = b.dataset.k as string, i = +b.dataset.i!;
+    if (tool === "razor") {   // outil Rasoir : un clic coupe l'element a cet endroit
+      seekOut(tAt(e.clientX));
+      if (k === "seg") { sel = ci; selItem = null; splitSeg(); } else { selItem = { k: k as Kind, i }; splitAtCursor(); }
+      drag = ""; return;
+    }
+    if (k === "seg") { sel = i; selItem = null; segI = i; x0 = e.clientX; moved = false; drag = "seg"; update(); seekOut(tAt(e.clientX)); renderPanel(); return; }
+    it = { k: k as Kind, i }; selItem = it; o = seItem(it.k, i); x0 = e.clientX;
+    drag = tg.classList.contains("rz") ? "rz" : "mv"; drawMaster(); renderPanel(); dirty = true;
+  };
+  el.onpointermove = e => {
+    if (drag === "scrub") { seekOut(tAt(e.clientX)); return; }
+    if (drag === "seg") { if (Math.abs(e.clientX - x0) > 6) { moved = true; el.classList.add("moving"); } return; }
+    if (!drag || !it) return;
+    const dt = ((e.clientX - x0) / rect().width) * Math.max(total, 1);
+    if (drag === "mv") setSE(it.k, it.i, o[0] + dt, o[1] + dt); else setSE(it.k, it.i, o[0], o[1] + dt);
+    drawMaster(); dirty = true;
+  };
+  el.onpointerup = el.onpointercancel = e => {
+    if (drag === "seg" && moved) {   // glisser-deposer : reordonne les sequences
+      const j = segAt(tAt(e.clientX));
+      if (j !== segI) { const [m] = segs.splice(segI, 1); segs.splice(j, 0, m); sel = j; update(); seekOut(starts[sel]); renderPanel(); }
+    } else if (drag === "mv" || drag === "rz") renderPanel();
+    el.classList.remove("moving"); drag = ""; it = null; moved = false;
+  };
+  el.onwheel = e => { if (e.ctrlKey) { e.preventDefault(); setTz(tz * (e.deltaY < 0 ? 1.25 : 0.8)); } };   // Ctrl + molette = zoom timeline
+}
+function playhead() {
+  const ph = document.querySelector<HTMLElement>("#mph"); if (ph) ph.style.left = `${clamp((cursor / Math.max(total, 1)) * 100, 0, 100)}%`;
+  const t = document.querySelector<HTMLElement>("#etime"); if (t) t.textContent = `${fmt1(cursor)} / ${fmt1(total)}`;
+  const mtr = document.querySelector<HTMLElement>("#mtr");
+  if (tz > 1 && !v.paused && mtr) {   // la timeline suit la lecture quand elle est zoomee
+    const mt = $("#mt"), x = (cursor / Math.max(total, 1)) * mtr.offsetWidth + 78;
+    if (x < mt.scrollLeft + 90 || x > mt.scrollLeft + mt.clientWidth - 30) mt.scrollLeft = Math.max(0, x - mt.clientWidth * 0.3);
+  }
+}
+function deleteItem() {
+  if (!selItem) return; const { k, i } = selItem;
+  if (k === "txt") txts.splice(i, 1); else if (k === "stk") stks.splice(i, 1); else if (k === "cap") caps.splice(i, 1);
+  else if (k === "ovl") { ovls[i].el.pause(); ovls.splice(i, 1); }
+  else { auds[i].el.pause(); auds.splice(i, 1); }
+  selItem = null; drawMaster(); renderPanel(); dirty = true;
+}
+
+/* ================= moments forts ================= */
+const hms = (t: number) => fmt(t);
+function drawSuggestions() {
+  const items = [
+    ...g.events.filter(e => e.mine && e.kind !== "assist").map(e => { const l = label(g, e); return { t: e.video_time, c: catOf(e.kind), l: l.title + (l.sub ? " " + l.sub : "") }; }),
+    ...peaks.map(t => ({ t, c: "p", l: "Pic audio" })), ...manual.map(t => ({ t, c: "u", l: "Marqueur" })),
+  ].sort((a, b) => a.t - b.t);
+  $("#sug").innerHTML = items.length
+    ? items.map((x, i) => `<button class="chip2 ${x.c}" data-i="${i}">${esc(x.l)} ${hms(x.t)}${x.c === "u" ? ' <span class="rm" data-rm="1">×</span>' : ""}</button>`).join("")
+    : `<span class="mu">Aucun moment pour l'instant. Utilise « Détecter les moments forts audio » ou ajoute des marqueurs.</span>`;
+  $("#sug").querySelectorAll<HTMLElement>(".chip2").forEach(b => (b.onclick = e => {
+    const it = items[+b.dataset.i!];
+    if ((e.target as HTMLElement).dataset.rm) { manual = manual.filter(t => t !== it.t); update(); } else focusAt(it.t);
+  }));
+}
+async function detect() {
+  const b = $<HTMLButtonElement>("#pk"); b.disabled = true; b.textContent = "Analyse de l'audio…";
+  try { peaks = await invoke<number[]>("detect_peaks", { video: g.video }); update(); ctx.toast(peaks.length ? `${peaks.length} moments forts détectés` : "Aucun pic audio marqué détecté"); }
+  catch (e) { ctx.toast("Analyse impossible : " + String(e)); }
+  b.disabled = false; b.textContent = "Détecter les moments forts audio";
+}
+
+/* ================= mediatheque (import local : MP4 / MOV / WebM / MP3 / WAV) ================= */
+const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
+const kindOf = (p: string): "video" | "audio" | null => { const x = (p.split(".").pop() ?? "").toLowerCase(); return VEXT.includes(x) ? "video" : AEXT.includes(x) ? "audio" : null; };
+const mkAudio = (p: string) => { const el = new Audio(convertFileSrc(p)); el.preload = "auto"; return el; };
+const mkVideo = (p: string) => { const el = document.createElement("video"); el.src = convertFileSrc(p); el.preload = "auto"; el.playsInline = true; el.onseeked = () => { dirty = true; }; el.onloadeddata = () => { dirty = true; }; return el; };
+function probeDur(p: string, kind: string): Promise<number> {
+  return new Promise(res => {
+    const el = kind === "video" ? document.createElement("video") : new Audio();
+    el.preload = "metadata"; el.onloadedmetadata = () => res(isFinite(el.duration) ? el.duration : 0); el.onerror = () => res(0); el.src = convertFileSrc(p);
+  });
+}
+const saveLib = () => localStorage.setItem("vlib", JSON.stringify(lib));
+async function addToLib(path: string): Promise<Lib | null> {
+  const kind = kindOf(path); if (!kind) return null;
+  const ex = lib.find(l => l.path === path); if (ex) return ex;
+  const item: Lib = { path, name: base(path), kind, dur: (await probeDur(path, kind)) || 60 };
+  lib.push(item); saveLib(); return item;
+}
+async function importPaths(paths: string[]) {
+  let n = 0; for (const p of paths) { if (await addToLib(p)) n++; }
+  if (!n) return ctx.toast("Format non pris en charge (MP4, MOV, WebM, MP3, WAV…).");
+  ctx.toast(`${n} fichier(s) importé(s) dans la médiathèque`); if (tab === "media") renderPanel();
+}
+async function importDialog() {
+  const p = await open({ multiple: true, filters: [{ name: "Médias", extensions: [...VEXT, ...AEXT] }] });
+  await importPaths(Array.isArray(p) ? p : p ? [p] : []);
+}
+function addAudioFrom(l: Lib) {
+  const at = clamp(cursor, 0, Math.max(0, total - 0.5));
+  auds.push({ path: l.path, name: l.name, at, src_in: 0, len: Math.min(l.dur, Math.max(total - at, 3)), fdur: l.dur, vol: 1, fi: 0, fo: 0, duck: false, el: mkAudio(l.path) });
+  selItem = { k: "aud", i: auds.length - 1 }; drawMaster(); dirty = true;
+}
+function addOverlayFrom(l: Lib) {
+  const at = clamp(cursor, 0, Math.max(0, total - 0.5));
+  ovls.push({ path: l.path, name: l.name, x: 0.5, y: 0.28, w: 0.6, at, src_in: 0, len: Math.min(l.dur, 5), fdur: l.dur, vol: 1, el: mkVideo(l.path) });
+  selItem = { k: "ovl", i: ovls.length - 1 }; drawMaster(); dirty = true;
+}
+
+/* ================= presets personnalises ================= */
+const getPresets = (): Preset[] => { try { return JSON.parse(localStorage.getItem("vpresets") ?? "[]"); } catch { return []; } };
+function savePreset(name: string) {
+  const list = getPresets().filter(p => p.name !== name);
+  list.push({ name, layout, A: { ...boxes.A }, B: { ...boxes.B }, pipTop, pipRatio, fg: { ...fg } });
+  localStorage.setItem("vpresets", JSON.stringify(list)); ctx.toast(`Preset « ${name} » sauvegardé`);
+}
+function applyPreset(p: Preset) {
+  layout = p.layout; boxes = { A: { ...p.A }, B: { ...p.B } }; pipTop = p.pipTop; pipRatio = p.pipRatio; active = "A"; fg = p.fg ? { s: p.fg.s, sy: (p.fg as typeof fg).sy ?? 1, x: p.fg.x, y: p.fg.y } : { s: 1, sy: 1, x: 0, y: 0 };
+  fitBox("A"); if (layout === "split") fitBox("B");
+  buildBoxes(); renderPanel(); dirty = true;
+}
+
+/* ================= panneaux ================= */
+const row = (l: string, inner: string) => `<div class="srow"><span>${l}</span>${inner}</div>`;
+const opts = (list: [string, string][], cur: string) => list.map(([v2, l]) => `<option value="${v2}"${v2 === cur ? " selected" : ""}>${l}</option>`).join("");
+function renderPanel() {
+  document.querySelectorAll<HTMLElement>("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === tab));
+  const pn = $("#pn");
+  if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn); else if (tab === "kb") panelKb(pn);
+  else if (tab === "audio") panelAudio(pn); else if (tab === "caps") panelCaps(pn); else panelStyle(pn);
+}
+function panelSeq(pn: HTMLElement) {
+  const sg = segs[sel];
+  pn.innerHTML = `<div class="grp"><div class="lbl">Séquences (${segs.length}) — l'ordre de la liste = l'ordre du montage</div>
+    <div class="sgl">${segs.map((s, i) => `<button class="sgc${i === sel ? " on" : ""}" data-i="${i}"><b>${i + 1}</b><span>${fmt1(s.s)} → ${fmt1(s.e)}</span><small>${s.speed}× · ${lens[i].toFixed(1)} s</small></button>`).join("")}</div>
+    <div class="edrow"><button class="btn s" id="mvl">◀ Avant</button><button class="btn s" id="mvr">Après ▶</button><button class="btn s" id="dup">Dupliquer</button><button class="btn s" id="rmv">Supprimer</button></div></div>
+    <div class="grp"><div class="lbl">Séquence ${sel + 1}</div>
+    ${row("Vitesse", `<select id="spd">${SPEEDS.map(x => `<option value="${x}"${x === sg.speed ? " selected" : ""}>${x === 1 ? "Normale" : x < 1 ? `Ralenti ${x}×` : `Accéléré ${x}×`}</option>`).join("")}</select>`)}
+    ${row(`Zoom : <b id="zv">${Math.round(sg.zoom * 100)} %</b>`, `<input id="zm" type="range" min="100" max="250" value="${Math.round(sg.zoom * 100)}">`)}
+    ${row("Zoom progressif", `<input id="za" type="checkbox"${sg.anim ? " checked" : ""}>`)}
+    ${sel > 0 ? row("Transition d'entrée", `<select id="tr">${opts(TRANS, sg.tr)}</select>`) + row(`Durée : <b id="tv">${sg.trd.toFixed(2)} s</b>`, `<input id="td" type="range" min="10" max="150" value="${Math.round(sg.trd * 100)}">`) : ""}
+    <p class="hint">Astuce punch-in : scinde la séquence autour de l'action (S), puis donne un zoom à la partie centrale. Ralenti : choisis une vitesse &lt; 1.</p></div>`;
+  pn.querySelectorAll<HTMLElement>(".sgc").forEach(b => (b.onclick = () => { sel = +b.dataset.i!; update(); seekOut(starts[sel]); renderPanel(); }));
+  $("#mvl").onclick = () => moveSeg(-1); $("#mvr").onclick = () => moveSeg(1); $("#dup").onclick = dupSeg; $("#rmv").onclick = () => { selItem = null; deleteSel(); };
+  const apply = (p: Partial<Seg>) => { if (setSeg(sel, p)) { drawMaster(); drawOverview(); drawBounds(); $("#tot").textContent = `${total.toFixed(1)} s`; dirty = true; } else renderPanel(); };
+  const spd = $<HTMLSelectElement>("#spd"); spd.onchange = () => { apply({ speed: Number(spd.value) }); renderPanel(); seekOut(cursor); };
+  const zm = $<HTMLInputElement>("#zm"); zm.oninput = () => { $("#zv").textContent = zm.value + " %"; apply({ zoom: Number(zm.value) / 100 }); };
+  const za = $<HTMLInputElement>("#za"); za.onchange = () => apply({ anim: za.checked });
+  if (sel > 0) {
+    const tr = $<HTMLSelectElement>("#tr"); tr.onchange = () => apply({ tr: tr.value });
+    const td = $<HTMLInputElement>("#td"); td.oninput = () => { $("#tv").textContent = (Number(td.value) / 100).toFixed(2) + " s"; apply({ trd: Number(td.value) / 100 }); };
+  }
+}
+function loadComposition() {
+  try { const saved = JSON.parse(localStorage.getItem(`vcomp:${g.id}`) ?? "null"); if (saved) { layout = saved.layout ?? layout; boxes = saved.boxes ?? boxes; fg = { s: saved.fg?.s ?? 1, sy: saved.fg?.sy ?? 1, x: saved.fg?.x ?? 0, y: saved.fg?.y ?? 0 }; bgLayer = { s: saved.bgLayer?.s ?? 1, sy: saved.bgLayer?.sy ?? 1, x: saved.bgLayer?.x ?? 0, y: saved.bgLayer?.y ?? 0 }; blurSigma = saved.blurSigma ?? blurSigma; layerLock = saved.layerLock ?? layerLock; } } catch { /* composition par defaut */ }
+}
+function saveComposition() {
+  if (!g?.id || !boxes) return;
+  try { localStorage.setItem(`vcomp:${g.id}`, JSON.stringify({ layout, boxes, fg, bgLayer, blurSigma, layerLock })); } catch { /* stockage local indisponible */ }
+}
+function panelLayout(pn: HTMLElement) {
+  pn.innerHTML = `<div class="grp"><div class="lbl">Mise en page</div>
+    <div class="lay">${([["center", "Plein cadre"], ["blur", "Fond flouté"], ["split", "Split / PiP"]] as [Layout, string][])
+      .map(([k, l]) => `<button data-l="${k}" class="${layout === k ? "on" : ""}"><span class="lg ${k}"></span>${l}</button>`).join("")}</div></div>
+    ${layout === "split" ? `<div class="grp"><div class="lbl">Zone B (mini-carte, HUD…)</div>
+      <div class="seg"><button data-p="top" class="${pipTop ? "on" : ""}">En haut</button><button data-p="bottom" class="${pipTop ? "" : "on"}">En bas</button></div>
+      <div class="lbl">Taille de la zone B : <b id="prl">${Math.round(pipRatio * 100)} %</b></div><input id="pr" type="range" min="20" max="50" value="${Math.round(pipRatio * 100)}">
+      <div class="lbl">Zone modifiée sur la vidéo</div>
+      <div class="seg"><button data-a="A" class="${active === "A" ? "on" : ""}">A · principale</button><button data-a="B" class="${active === "B" ? "on" : ""}">B · mini-carte</button></div></div>` : ""}
+    ${layout === "blur" ? `<div class="grp layer-tools"><div class="lbl">Calques du moniteur programme</div>
+      <div class="seg"><button id="pick-game" class="${selectedLayer === "gameplay" ? "on" : ""}">Gameplay</button><button id="pick-bg" class="${selectedLayer === "background" ? "on" : ""}">Arrière-plan flou</button></div>
+      <div class="seg"><button id="cropmode" class="${cropMode ? "on" : ""}">${cropMode ? "Recadrage actif" : "Recadrer le gameplay"}</button></div>
+      <label class="srow">Intensité du flou <b id="blurlab">${blurSigma.toFixed(1)}</b></label><input id="blursigma" type="range" min="0" max="20" step="0.5" value="${blurSigma}">
+      <label class="srow">Échelle de l'arrière-plan <b id="bgscaleval">${Math.round(bgLayer.s * 100)} × ${Math.round(bgLayer.sy * 100)} %</b></label><input id="bgscale" type="range" min="100" max="300" value="${Math.round(bgLayer.s * 100)}">
+      <label class="srow"><span>Verrouiller les proportions</span><input id="ratiolock" type="checkbox" ${layerLock[selectedLayer] ? "checked" : ""}></label>
+      <p class="hint">Clique sur un calque pour le sélectionner. Déplace-le avec la souris ; utilise les poignées pour le redimensionner. Le mode Recadrer permet d'ajuster la source depuis le moniteur Programme.</p>
+    </div>` : ""}
+    <p class="hint">Le zoom du moniteur ne change pas la résolution exportée. Les réglages de composition sont mémorisés pour cette partie.</p>
+    <button class="btn" id="rst">Réinitialiser le cadre</button>
+    <div class="grp" style="margin-top:14px"><div class="lbl">Mes presets</div><div id="plist"></div>
+      <div class="edrow"><input id="pname" class="tx" placeholder="Nom du preset…"><button class="btn" id="psave">Sauvegarder comme nouveau preset</button></div></div>`;
+  pn.querySelectorAll<HTMLElement>("[data-l]").forEach(b => (b.onclick = () => { layout = b.dataset.l as Layout; active = "A"; resetBoxes(); buildBoxes(); renderPanel(); saveComposition(); dirty = true; }));
+  const pickGame = pn.querySelector<HTMLButtonElement>("#pick-game"), pickBg = pn.querySelector<HTMLButtonElement>("#pick-bg");
+  if (pickGame) pickGame.onclick = () => { selectedLayer = "gameplay"; cropMode = false; drawMaster(); renderPanel(); };
+  if (pickBg) pickBg.onclick = () => { selectedLayer = "background"; cropMode = false; drawMaster(); renderPanel(); };
+  const cropBtn = pn.querySelector<HTMLButtonElement>("#cropmode"); if (cropBtn) cropBtn.onclick = () => { selectedLayer = "gameplay"; cropMode = !cropMode; drawMaster(); renderPanel(); };
+  const blur = pn.querySelector<HTMLInputElement>("#blursigma"); if (blur) blur.oninput = () => { blurSigma = Number(blur.value); $("#blurlab").textContent = blurSigma.toFixed(1); dirty = true; saveComposition(); };
+  const bgs = pn.querySelector<HTMLInputElement>("#bgscale"); if (bgs) bgs.oninput = () => { bgLayer.s = Math.max(1, Number(bgs.value) / 100); if (layerLock.background) bgLayer.sy = bgLayer.s; $("#bgscaleval").textContent = Math.round(bgLayer.s * 100) + " × " + Math.round(bgLayer.sy * 100) + " %"; dirty = true; saveComposition(); };
+  const lock = pn.querySelector<HTMLInputElement>("#ratiolock"); if (lock) lock.onchange = () => { layerLock[selectedLayer] = lock.checked; saveComposition(); };
+
+  pn.querySelectorAll<HTMLElement>("[data-p]").forEach(b => (b.onclick = () => { pipTop = b.dataset.p === "top"; renderPanel(); dirty = true; }));
+  pn.querySelectorAll<HTMLElement>("[data-a]").forEach(b => (b.onclick = () => { active = b.dataset.a as K; renderPanel(); applyBoxes(); }));
+  const pr = pn.querySelector<HTMLInputElement>("#pr");
+  if (pr) pr.oninput = () => { pipRatio = Number(pr.value) / 100; fitBox("A"); fitBox("B"); $("#prl").textContent = pr.value + " %"; applyBoxes(); dirty = true; };
+  $("#rst").onclick = () => { resetBoxes(); applyBoxes(); saveComposition(); dirty = true; };
+  const pl = $("#plist"), ps = getPresets();
+  pl.innerHTML = ps.length ? ps.map((p, i) => `<div class="pre"><button data-i="${i}" class="ap">${esc(p.name)}<small>${p.layout === "center" ? "Plein cadre" : p.layout === "blur" ? "Fond flouté" : "Split / PiP"}</small></button><button class="x" data-d="${i}" aria-label="Supprimer">×</button></div>`).join("")
+    : `<p class="hint">Aucun preset perso. Règle ton cadrage puis sauvegarde-le pour le réutiliser en un clic.</p>`;
+  pl.querySelectorAll<HTMLElement>(".ap").forEach(b => (b.onclick = () => applyPreset(ps[+b.dataset.i!])));
+  pl.querySelectorAll<HTMLElement>(".x").forEach(b => (b.onclick = () => { localStorage.setItem("vpresets", JSON.stringify(ps.filter((_, i) => i !== +b.dataset.d!))); renderPanel(); }));
+  $("#psave").onclick = () => { const n = $<HTMLInputElement>("#pname").value.trim(); if (!n) return ctx.toast("Donne un nom à ton preset."); savePreset(n); renderPanel(); };
+}
+function panelMedia(pn: HTMLElement) {
+  pn.innerHTML = `<div class="grp"><button class="btn" id="imp">Importer des fichiers…</button>
+    <p class="hint">Ou glisse-dépose des vidéos (MP4, MOV, WebM) et des sons (MP3, WAV) dans la fenêtre.</p></div>
+    <div class="lbl">Médiathèque (${lib.length})</div><div id="liblist"></div>
+    <div class="lbl">Incrustations vidéo (${ovls.length})</div><div id="ovlist"></div>`;
+  $("#imp").onclick = importDialog;
+  const ll = $("#liblist");
+  ll.innerHTML = lib.length ? lib.map((l, i) => `<div class="lib"><b title="${esc(l.path)}">${esc(l.name)}</b><small>${l.kind === "video" ? "Vidéo" : "Audio"} · ${fmt(l.dur)}</small>
+    <button class="btn s" data-a="${i}">${l.kind === "video" ? "+ Incrustation" : "+ Piste audio"}</button><button class="x" data-r="${i}" aria-label="Retirer">×</button></div>`).join("")
+    : `<p class="hint">Aucun média importé.</p>`;
+  ll.querySelectorAll<HTMLElement>("[data-a]").forEach(b => (b.onclick = () => { const l = lib[+b.dataset.a!]; if (l.kind === "video") addOverlayFrom(l); else addAudioFrom(l); renderPanel(); }));
+  ll.querySelectorAll<HTMLElement>("[data-r]").forEach(b => (b.onclick = () => { lib.splice(+b.dataset.r!, 1); saveLib(); renderPanel(); }));
+  const ol = $("#ovlist");
+  ol.innerHTML = ovls.map((o, i) => `<div class="au${selItem && selItem.k === "ovl" && selItem.i === i ? " on" : ""}" data-i="${i}"><b title="${esc(o.path)}">${esc(o.name)}</b><button class="x" aria-label="Supprimer">×</button>
+    <label>Départ <input type="number" class="n" step="0.1" min="0" value="${o.at.toFixed(1)}" data-f="at"> s · durée <input type="number" class="n" step="0.1" min="0.3" value="${o.len.toFixed(1)}" data-f="len"> s</label>
+    <label>Taille <b>${Math.round(o.w * 100)} %</b><input type="range" min="10" max="100" value="${Math.round(o.w * 100)}" data-f="w"></label>
+    <label>Volume <b>${Math.round(o.vol * 100)} %</b><input type="range" min="0" max="200" value="${Math.round(o.vol * 100)}" data-f="vol"></label></div>`).join("")
+    || `<p class="hint">Ajoute une vidéo depuis la médiathèque. Glisse-la sur l'aperçu pour la placer, molette = taille.</p>`;
+  ol.querySelectorAll<HTMLElement>(".au").forEach(r => {
+    const i = +r.dataset.i!, o = ovls[i];
+    (r.querySelector(".x") as HTMLElement).onclick = () => { selItem = { k: "ovl", i }; deleteItem(); };
+    r.querySelectorAll<HTMLInputElement>("input").forEach(inp => (inp.oninput = inp.onchange = () => {
+      const f = inp.dataset.f!, val = Number(inp.value);
+      if (f === "at") o.at = Math.max(0, val); else if (f === "len") o.len = clamp(val, 0.3, Math.max(0.3, o.fdur - o.src_in));
+      else if (f === "w") { o.w = val / 100; (inp.previousElementSibling as HTMLElement).textContent = inp.value + " %"; }
+      else { o.vol = val / 100; (inp.previousElementSibling as HTMLElement).textContent = inp.value + " %"; }
+      drawMaster(); dirty = true;
+    }));
+  });
+}
+function overlayRows(pn: HTMLElement) {
+  const l = pn.querySelector<HTMLElement>("#olist"); if (!l) return;
+  const all = [...txts.map((t, i) => ({ k: "txt" as Kind, i, n: t.t, it: t })), ...stks.map((t, i) => ({ k: "stk" as Kind, i, n: t.emoji, it: t }))];
+  l.innerHTML = all.map(o => `<div class="cr o${selItem && selItem.k === o.k && selItem.i === o.i ? " on" : ""}" data-k="${o.k}" data-i="${o.i}">
+    <input class="n" type="number" step="0.1" value="${o.it.s.toFixed(1)}" data-f="s"><input class="n" type="number" step="0.1" value="${o.it.e.toFixed(1)}" data-f="e">
+    <button class="pick">${esc(o.n)}</button><button class="x" aria-label="Supprimer">×</button>
+    <input type="range" class="szr" min="${o.k === "txt" ? 30 : 80}" max="${o.k === "txt" ? 160 : 600}" value="${o.it.size}" title="Taille"></div>`).join("");
+  l.querySelectorAll<HTMLElement>(".cr").forEach(r => {
+    const k = r.dataset.k as Kind, i = +r.dataset.i!, it = (k === "txt" ? txts[i] : stks[i]);
+    (r.querySelector(".pick") as HTMLElement).onclick = () => { selItem = { k, i }; seekOut(Math.min(total - 0.05, it.s)); drawMaster(); overlayRows(pn); };
+    (r.querySelector(".x") as HTMLElement).onclick = () => { selItem = { k, i }; deleteItem(); };
+    r.querySelectorAll<HTMLInputElement>("input.n").forEach(inp => (inp.onchange = () => { const f = inp.dataset.f as "s" | "e"; it[f] = Math.max(0, Number(inp.value)); if (it.e <= it.s) it.e = it.s + 0.5; drawMaster(); dirty = true; }));
+    (r.querySelector(".szr") as HTMLInputElement).oninput = ev => { it.size = Number((ev.target as HTMLInputElement).value); dirty = true; };
+  });
+}
+function panelKb(pn: HTMLElement) {
+  const n = g.inputs?.length ?? 0;
+  pn.innerHTML = `<div class="grp"><label class="chk"><input type="checkbox" id="kbon"${kb.on ? " checked" : ""}> Afficher l'overlay des sorts et actions</label>
+    <p class="hint">${n ? `${n} touches enregistrées pendant cette partie : sorts Q W E R, sorts d'invocateur D / F, objets 1-7 et attaque-déplacement (A, affichée « AA »). Riot ne fournit pas les auto-attaques réelles.` : "Aucune donnée d'actions pour cette vidéo. L'overlay est disponible pour les parties enregistrées avec cette version de LoL Clip (Parties → Éditeur), pas pour les clips déjà exportés."}</p></div>
+    ${row("Orientation", `<div class="seg" id="kbo"><button data-o="h" class="${kb.orient === "h" ? "on" : ""}">Horizontal</button><button data-o="v" class="${kb.orient === "v" ? "on" : ""}">Vertical</button></div>`)}
+    ${row(`Échelle : <b>${kb.scale} %</b>`, `<input type="range" data-k="scale" min="40" max="250" value="${kb.scale}">`)}
+    ${row(`Espacement : <b>${kb.gap} px</b>`, `<input type="range" data-k="gap" min="0" max="60" value="${kb.gap}">`)}
+    ${row(`Opacité : <b>${Math.round(kb.opacity * 100)} %</b>`, `<input type="range" data-k="opacity" min="20" max="100" value="${Math.round(kb.opacity * 100)}">`)}
+    ${row(`Durée d'affichage : <b>${kb.dur.toFixed(1)} s</b>`, `<input type="range" data-k="dur" min="5" max="60" value="${Math.round(kb.dur * 10)}">`)}
+    ${row(`Actions visibles : <b>${kb.hist}</b>`, `<input type="range" data-k="hist" min="1" max="8" value="${kb.hist}">`)}
+    ${row("Inclure les clics droits (RC)", `<input type="checkbox" id="kbrc"${kb.rc ? " checked" : ""}>`)}
+    <div class="edrow"><button class="btn s" id="kbc" title="Recentrer l'overlay horizontalement">Centrer</button><button class="btn s" id="kbr" title="Remettre la position, la taille et les réglages par défaut">Réinitialiser</button></div>
+    <p class="hint">Glisse l'overlay sur l'aperçu (aimantation au centre) et redimensionne-le avec les poignées d'angle ou avec l'échelle. Il est incrusté tel quel à l'export.</p>`;
+  const touch = () => { kbCache = null; saveKb(); drawMaster(); dirty = true; };
+  $("#kbon").onchange = () => { kb.on = ($("#kbon") as HTMLInputElement).checked; if (!kb.on) kbSel = false; touch(); };
+  $("#kbrc").onchange = () => { kb.rc = ($("#kbrc") as HTMLInputElement).checked; touch(); };
+  pn.querySelectorAll<HTMLElement>("#kbo button").forEach(b => (b.onclick = () => { kb.orient = b.dataset.o as "h" | "v"; touch(); renderPanel(); }));
+  pn.querySelectorAll<HTMLInputElement>("input[data-k]").forEach(i => (i.oninput = () => {
+    const k = i.dataset.k as "scale" | "gap" | "opacity" | "dur" | "hist", v2 = Number(i.value);
+    if (k === "opacity") kb.opacity = v2 / 100; else if (k === "dur") kb.dur = v2 / 10; else kb[k] = v2;
+    const lab = i.previousElementSibling?.querySelector("b");
+    if (lab) lab.textContent = k === "scale" || k === "opacity" ? `${v2} %` : k === "gap" ? `${v2} px` : k === "dur" ? `${(v2 / 10).toFixed(1)} s` : `${v2}`;
+    touch();
+  }));
+  $("#kbc").onclick = () => { kb.x = 0.5; touch(); };
+  $("#kbr").onclick = () => { kb = { ...DEFKB, on: kb.on }; touch(); renderPanel(); };
+}
+function panelText(pn: HTMLElement) {
+  pn.innerHTML = `<div class="grp"><div class="lbl">Texte libre</div>
+    <div class="edrow"><input id="tt" class="tx" placeholder="Ton texte…"><input id="tcol" type="color" value="#ffffff" title="Couleur"><button class="btn" id="tadd">Ajouter</button></div></div>
+    <div class="grp"><div class="lbl">Autocollants</div><div class="stk">${STICKERS.map(s => `<button data-e="${s}">${s}</button>`).join("")}</div></div>
+    <div class="lbl">Éléments (début · fin · taille)</div><div id="olist"></div>
+    <p class="hint">Glisse un élément directement sur l'aperçu pour le placer. Ajuste sa durée d'apparition avec les blocs de la piste « Texte ».</p>`;
+  const at = () => clamp(cursor, 0, Math.max(0, total - 0.5));
+  $("#tadd").onclick = () => {
+    const i = $<HTMLInputElement>("#tt"), t = i.value.trim(); if (!t) return;
+    txts.push({ t, x: 0.5, y: 0.3, s: at(), e: Math.min(Math.max(total, at() + 0.5), at() + 3), size: 80, color: $<HTMLInputElement>("#tcol").value });
+    selItem = { k: "txt", i: txts.length - 1 }; i.value = ""; drawMaster(); overlayRows(pn); dirty = true;
+  };
+  pn.querySelectorAll<HTMLElement>("[data-e]").forEach(b => (b.onclick = () => {
+    stks.push({ emoji: b.dataset.e!, x: 0.5, y: 0.4, size: 260, s: at(), e: Math.min(Math.max(total, at() + 0.5), at() + 3) });
+    selItem = { k: "stk", i: stks.length - 1 }; drawMaster(); overlayRows(pn); dirty = true;
+  }));
+  overlayRows(pn);
+}
+function panelAudio(pn: HTMLElement) {
+  pn.innerHTML = `<div class="grp"><div class="lbl">Audio du jeu : <b id="mvv">${Math.round(mainVol * 100)} %</b></div>
+    <input id="mv" type="range" min="0" max="200" value="${Math.round(mainVol * 100)}"></div>
+    <div class="grp"><div class="lbl">Musiques / effets sonores (fichiers audio)</div><button class="btn" id="aadd">+ Importer et ajouter un son</button></div>
+    <div id="alist"></div>
+    <p class="hint">Chaque piste a son volume, ses fondus et son point de départ (glisse son bloc dans la timeline, scinde-la avec S). « Atténuation auto » baisse la musique quand l'audio du jeu est fort (appliquée à l'export). L'aperçu limite le volume à 100 %.</p>`;
+  const mv = $<HTMLInputElement>("#mv"); mv.oninput = () => { mainVol = Number(mv.value) / 100; $("#mvv").textContent = mv.value + " %"; v.volume = clamp(mainVol, 0, 1); drawMaster(); };
+  $("#aadd").onclick = async () => {
+    const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
+    const path = Array.isArray(p) ? p[0] : p; if (!path || typeof path !== "string") return;
+    const l = await addToLib(path); if (l && l.kind === "audio") { addAudioFrom(l); panelAudio(pn); }
+  };
+  const l = pn.querySelector<HTMLElement>("#alist")!;
+  l.innerHTML = auds.map((a, i) => `<div class="au${selItem && selItem.k === "aud" && selItem.i === i ? " on" : ""}" data-i="${i}"><b title="${esc(a.path)}">${esc(a.name)}</b>
+    <button class="x" aria-label="Supprimer">×</button>
+    <label>Départ <input type="number" class="n" step="0.1" min="0" value="${a.at.toFixed(1)}" data-f="at"> s · durée <input type="number" class="n" step="0.1" min="0.3" value="${a.len.toFixed(1)}" data-f="len"> s</label>
+    <label>Volume <b>${Math.round(a.vol * 100)} %</b><input type="range" min="0" max="200" value="${Math.round(a.vol * 100)}" data-f="vol"></label>
+    <label>Fondu entrant <b>${a.fi.toFixed(1)} s</b><input type="range" min="0" max="50" value="${Math.round(a.fi * 10)}" data-f="fi"></label>
+    <label>Fondu sortant <b>${a.fo.toFixed(1)} s</b><input type="range" min="0" max="50" value="${Math.round(a.fo * 10)}" data-f="fo"></label>
+    <label><input type="checkbox" data-f="duck"${a.duck ? " checked" : ""}> Atténuation auto quand le jeu est fort</label></div>`).join("");
+  l.querySelectorAll<HTMLElement>(".au").forEach(r => {
+    const i = +r.dataset.i!, a = auds[i];
+    (r.querySelector(".x") as HTMLElement).onclick = () => { selItem = { k: "aud", i }; deleteItem(); };
+    r.querySelectorAll<HTMLInputElement>("input").forEach(inp => (inp.oninput = inp.onchange = () => {
+      const f = inp.dataset.f!, val = Number(inp.value), lab = inp.previousElementSibling as HTMLElement | null;
+      if (f === "at") a.at = Math.max(0, val); else if (f === "len") a.len = clamp(val, 0.3, Math.max(0.3, a.fdur - a.src_in));
+      else if (f === "vol") { a.vol = val / 100; if (lab) lab.textContent = inp.value + " %"; }
+      else if (f === "fi") { a.fi = val / 10; if (lab) lab.textContent = a.fi.toFixed(1) + " s"; }
+      else if (f === "fo") { a.fo = val / 10; if (lab) lab.textContent = a.fo.toFixed(1) + " s"; }
+      else if (f === "duck") a.duck = inp.checked;
+      drawMaster();
+    }));
+  });
+}
+function panelCaps(pn: HTMLElement) {
+  pn.innerHTML = `<div class="grp"><div class="lbl">Texte rapide : collé puis réparti sur toute la vidéo</div>
+    <textarea id="ct" rows="3" placeholder="Colle ou écris ton texte ici…"></textarea><button class="btn" id="csp">Répartir sur la vidéo</button></div>
+    <div class="grp"><div class="lbl">Ajouter une ligne à la position de lecture</div>
+    <div class="edrow"><input id="cl" class="tx" placeholder="Texte…"><button class="btn" id="cad">Ajouter</button></div></div>
+    <div class="lbl">Lignes (${caps.length})</div><div id="clist"></div>
+    <p class="hint">Transcription automatique (Whisper) : pas encore incluse, la saisie est manuelle.</p>`;
+  $("#csp").onclick = () => {
+    const w = $<HTMLTextAreaElement>("#ct").value.trim().split(/\s+/).filter(Boolean); if (!w.length) return;
+    const chunks: string[] = []; for (let i = 0; i < w.length; i += 4) chunks.push(w.slice(i, i + 4).join(" "));
+    const d = total / chunks.length; caps = chunks.map((t, i) => ({ s: i * d, e: (i + 1) * d, t })); capsChanged(pn);
+  };
+  $("#cad").onclick = () => { const i = $<HTMLInputElement>("#cl"), t = i.value.trim(); if (!t) return; const s = clamp(cursor, 0, Math.max(0, total - 0.5)); caps.push({ s, e: Math.min(total, s + 2.5), t }); i.value = ""; capsChanged(pn); };
+  renderCapList(pn);
+}
+function capsChanged(pn: HTMLElement) { caps.sort((a, b) => a.s - b.s); selItem = null; renderCapList(pn); drawMaster(); dirty = true; }
+function renderCapList(pn: HTMLElement) {
+  const l = pn.querySelector<HTMLElement>("#clist"); if (!l) return;
+  l.innerHTML = caps.map((c, i) => `<div class="cr"><input class="n" type="number" step="0.1" value="${c.s.toFixed(1)}" data-i="${i}" data-f="s">
+    <input class="n" type="number" step="0.1" value="${c.e.toFixed(1)}" data-i="${i}" data-f="e"><input class="tx" value="${esc(c.t)}" data-i="${i}" data-f="t">
+    <button class="x" data-d="${i}" aria-label="Supprimer">×</button></div>`).join("");
+  l.querySelectorAll<HTMLInputElement>("input").forEach(i => (i.onchange = () => {
+    const c = caps[+i.dataset.i!], f = i.dataset.f!;
+    if (f === "t") c.t = i.value; else (c as any)[f] = Math.max(0, Number(i.value));
+    if (c.e <= c.s) c.e = c.s + 0.5; capsChanged(pn);
+  }));
+  l.querySelectorAll<HTMLElement>(".x").forEach(b => (b.onclick = () => { caps.splice(+b.dataset.d!, 1); capsChanged(pn); }));
+}
+function panelStyle(pn: HTMLElement) {
+  pn.innerHTML = `<div class="grp">
+    ${row("Police", `<select data-s="font">${FONTS.map(f => `<option${f === style.font ? " selected" : ""}>${f}</option>`).join("")}</select>`)}
+    ${row("Taille", `<input type="range" data-s="size" min="40" max="130" value="${style.size}">`)}
+    ${row("Couleur du texte", `<input type="color" data-s="color" value="${style.color}">`)}
+    ${row("Mot en surbrillance", `<input type="color" data-s="hl" value="${style.hl}">`)}
+    ${row("Contour", `<input type="color" data-s="outline" value="${style.outline}">`)}
+    ${row("Épaisseur du contour", `<input type="range" data-s="outlineW" min="0" max="14" value="${style.outlineW}">`)}
+    ${row("Ombre portée", `<input type="range" data-s="shadow" min="0" max="10" value="${style.shadow}">`)}
+    ${row("Position verticale", `<input type="range" data-s="pos" min="30" max="92" value="${Math.round(style.pos * 100)}">`)}
+    ${row("Animation", `<select data-s="anim">${opts([["none", "Aucune"], ["word", "Mot par mot"], ["highlight", "Surbrillance"]], style.anim)}</select>`)}
+    <p class="hint">Style des sous-titres et des textes libres.</p></div>`;
+  pn.querySelectorAll<HTMLInputElement>("[data-s]").forEach(i => (i.oninput = i.onchange = () => {
+    const k = i.dataset.s as keyof Style, val = i.value;
+    (style as any)[k] = ["font", "color", "hl", "outline", "anim"].includes(k) ? val : k === "pos" ? Number(val) / 100 : Number(val);
+    localStorage.setItem("vstyle", JSON.stringify(style)); dirty = true;
+  }));
+}
+
+/* ================= sous-titres + textes (ASS, temps = temps de sortie) ================= */
+const bgr = (hex: string) => hex.slice(5, 7) + hex.slice(3, 5) + hex.slice(1, 3);
+const ts = (t: number) => { const c = Math.round(Math.max(0, t) * 100), h = Math.floor(c / 360000), m = Math.floor((c % 360000) / 6000), s = Math.floor((c % 6000) / 100); return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`; };
+function buildAss(): string | null {
+  const list = caps.filter(c => c.t.trim() && c.s < total), tl = txts.filter(t => t.t.trim() && t.s < total);
+  const kbl = kbAss();
+  if (!list.length && !tl.length && !kbl.length) return null;
+  const out: string[] = [], y = Math.round(style.pos * OH), pre = `{\\an5\\pos(${OW / 2},${y})}`;
+  const ev = (s: number, e: number, txt: string, p = pre) => { if (e > s) out.push(`Dialogue: 0,${ts(s)},${ts(Math.min(e, total))},Default,,0,0,0,,${p}${txt}`); };
+  for (const c of list) {
+    const w = c.t.replace(/[{}\\]/g, "").trim().split(/\s+/), per = (c.e - c.s) / w.length, at = (i: number) => c.s + i * per;
+    if (style.anim === "none") ev(c.s, c.e, w.join(" "));
+    else if (style.anim === "word") w.forEach((_, i) => ev(at(i), i === w.length - 1 ? c.e : at(i + 1), w.slice(0, i + 1).join(" ")));
+    else w.forEach((_, i) => ev(at(i), i === w.length - 1 ? c.e : at(i + 1), w.map((x, j) => j === i ? `{\\c&H${bgr(style.hl)}&}${x}{\\c&H${bgr(style.color)}&}` : x).join(" ")));
+  }
+  for (const t of tl) ev(t.s, t.e, t.t.replace(/[{}\\]/g, ""), `{\\an5\\pos(${Math.round(t.x * OW)},${Math.round(t.y * OH)})\\fs${t.size}\\c&H${bgr(t.color)}&\\fad(150,150)}`);
+  return `[Script Info]\nScriptType: v4.00+\nPlayResX: ${OW}\nPlayResY: ${OH}\nWrapStyle: 0\n\n[V4+ Styles]\n` +
+    `Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n` +
+    `Style: Default,${style.font},${style.size},&H00${bgr(style.color)},&H00${bgr(style.color)},&H00${bgr(style.outline)},&H99000000,-1,0,0,0,100,100,0,0,1,${style.outlineW},${style.shadow},5,80,80,0,1\n\n` +
+    `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${[...out, ...kbl].join("\n")}\n`;
+}
+
+/* ================= export ================= */
+async function emojiPng(emoji: string): Promise<number[]> {
+  const c = document.createElement("canvas"); c.width = c.height = 256;
+  const x = c.getContext("2d")!; x.font = '200px "Segoe UI Emoji","Apple Color Emoji",sans-serif'; x.textAlign = "center"; x.textBaseline = "middle"; x.fillText(emoji, 128, 140);
+  const blob = await new Promise<Blob | null>(r => c.toBlob(r, "image/png"));
+  return blob ? Array.from(new Uint8Array(await blob.arrayBuffer())) : [];
+}
+async function exportNow() {
+  if (exporting) return;
+  if (total > MAXT) return ctx.toast(`Durée maximale : ${MAXT} s`);
+  exporting = true; v.pause(); $("#eprog").hidden = false;
+  const btn = $<HTMLButtonElement>("#eexp"), pg = $("#eprog");
+  btn.disabled = true; pg.hidden = false; $("#ebar").style.width = "0%"; $("#epct").textContent = "0 %";
+  try {
+    const stickers = await Promise.all(stks.map(async s => ({ png: await emojiPng(s.emoji), x: s.x, y: s.y, w: s.size, start: s.s, end: s.e })));
+    const ki = kb.on ? kbInst().filter(k => k.icon && k.ts < total) : [];
+    const kbIcons = [...new Set(ki.map(k => k.icon))].map(u => ({ id: u, url: u }));
+    const kbOut = ki.map(k => ({ icon: k.icon, x0: k.x0, y0: k.y0 - k.cardH / 2 + k.S / 2, x1: k.x1, y1: k.y1 - k.cardH / 2 + k.S / 2, ts: k.ts, te: Math.min(k.te, total), slide: k.slide, fi: k.fi, fo: k.fo, size: k.S - 6, opacity: kb.opacity }));
+    const spec = {
+      kb_icons: kbIcons, kb: kbOut,
+      video: g.video, out_w: OW, out_h: OH, fg_s: fg.s, fg_sy: fg.sy, fg_h: (fg.s * fg.sy * W * (boxes.A.h * SH)) / (boxes.A.w * SW) / H, fg_x: fg.x, fg_y: fg.y, bg_s: bgLayer.s, bg_sy: bgLayer.sy, bg_x: bgLayer.x, bg_y: bgLayer.y, blur_sigma: blurSigma, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(),
+      segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd })),
+      main_vol: mainVol, stickers,
+      audios: auds.map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),
+      overlays: ovls.map(o => ({ path: o.path, src_in: o.src_in, len: o.len, at: o.at, x: o.x, y: o.y, w: o.w, vol: o.vol })),
+    };
+    const p = await invoke<string>("render_vertical", { spec });
+    ctx.toast("Short exporté (1080×1920, 60 fps)", p); ctx.changed?.();
+  } catch (e) { ctx.toast(String(e)); }
+  exporting = false; btn.disabled = false; pg.hidden = true;
+}
