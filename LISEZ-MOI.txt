@@ -17,3 +17,17 @@ Reglages (menu Reglages de l'app) : source audio (jeu seul / audio du PC), zone 
 (fenetre du jeu / ecran entier), couleurs (exactes / rapide GPU). Actifs des la prochaine partie.
 Lecteur : Espace lecture, fleches +-5 s, J L +-10 s, "," et ";" image par image, haut/bas volume,
 M muet, F plein ecran, N / B moment suivant / precedent, I / O / E pour creer un clip.
+
+
+=== Nouveautés de cette version ===
+Moniteur Programme (mise en page « Fond flouté ») : deux calques libres (Gameplay / Arrière-plan flou).
+  - Clic = sélection, glisser = déplacer (aimants sur centre et bords), poignées = taille, « Recadrer » = rogner.
+  - Verrou des proportions par calque (Maj = inverser, Alt = depuis le centre), champs X / Y / Largeur / Hauteur,
+    intensité du flou, Ctrl+molette = zoom du moniteur, clic molette = déplacer la vue. Rendu d'export identique.
+Frise d'actions (piste « Actions », sous la vidéo) :
+  - Clic / Maj+clic / glisser sur la piste = sélection ; Suppr = supprimer ; glisser un bloc = décaler ;
+    glisser ses bords = début et fin. Filtres : Sorts, Auto-attaques, Objets activables, Objets clutch, Événements.
+  - Objets clutch (Arc-bouclier, Sterak, Malmortius, Ange gardien) : déclenchement ESTIMÉ d'après ta vie
+    (Riot n'expose pas ces procs). Nécessite d'enregistrer une NOUVELLE partie.
+IMPORTANT : si ton dépôt GitHub contient des fichiers en double à la racine (editor.ts, style.css, shorts.rs, main.ts...),
+supprime-les : seuls ceux de src/ et src-tauri/ sont compilés.

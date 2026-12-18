@@ -40,11 +40,18 @@ pub struct GameMeta {
     pub inputs: Vec<InputEv>,
     #[serde(default)]
     pub loadout: Loadout,
+    /// Points de vie du joueur (fraction 0..1) une fois par seconde : sert a estimer les declenchements d'objets "clutch".
+    #[serde(default)]
+    pub hp_log: Vec<HpSample>,
 }
 
 /// Touche de jeu pressee (Q W E R D F A 1-7, clic droit "RC"), temps = temps video.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct InputEv { pub t: f64, pub k: String }
+
+/// Vie du joueur a un instant donne (temps video).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct HpSample { pub t: f64, pub hp: f64 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct ItemSlot { pub slot: u8, pub id: u32 }

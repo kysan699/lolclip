@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
 use super::{client::{same_player, LiveClient, Snapshot}, events::classify, input, process::Watcher};
-use crate::{models::{AudioMode, GameMeta, InputEv, ItemSnap, Loadout, Settings}, recorder::{self, Recorder, RecorderConfig}};
+use crate::{models::{AudioMode, GameMeta, HpSample, InputEv, ItemSnap, Loadout, Settings}, recorder::{self, Recorder, RecorderConfig}};
 
 const POLL: Duration = Duration::from_secs(1);
 const TAIL: Duration = Duration::from_secs(4);
@@ -65,6 +65,7 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
 
     // 3. Polling leger
     let (mut events, mut last_id) = (Vec::new(), -1i64);
+    let mut hp_log: Vec<HpSample> = Vec::new();
     let (mut snap, mut result) = (Snapshot::default(), None);
     let (mut fails, mut n, mut ended) = (0u8, 0u32, false);
     let mut tick = interval(POLL);
@@ -89,9 +90,17 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
             }
             Err(_) => fails += 1,
         }
+        // vie du joueur chaque seconde (estimation des objets "clutch" : boucliers, Ange gardien)
+        if let Ok(hp) = api.vitals().await {
+            hp_log.push(HpSample { t: (rec.elapsed().as_secs_f64() - STARTUP_LATENCY).max(0.0), hp: (hp * 1000.0).round() / 1000.0 });
+        }
         if n % 5 == 0 || ended {
             if let Ok(s) = api.snapshot(&me).await { snap = s; }
             if let Ok(mi) = api.me_info(&me).await {   // les objets changent : on garde un historique
+                // si la lecture initiale avait echoue (API muette au tout debut), on complete champion et sorts d'invocateur
+                if loadout.champion_id.is_empty() { loadout.champion_id = mi.champion_id.clone(); }
+                if loadout.spell_d.is_empty() { loadout.spell_d = mi.spell_d.clone(); }
+                if loadout.spell_f.is_empty() { loadout.spell_f = mi.spell_f.clone(); }
                 if loadout.item_log.last().map_or(true, |l| l.items != mi.items) {
                     loadout.item_log.push(ItemSnap { t: (rec.elapsed().as_secs_f64() - STARTUP_LATENCY).max(0.0), items: mi.items });
                 }
@@ -109,7 +118,7 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
     let meta = GameMeta {
         id: id.clone(), video: video.to_string_lossy().into_owned(), started_at, duration,
         champion: snap.champion, kills: snap.kills, deaths: snap.deaths, assists: snap.assists,
-        result, events, players, my_team, inputs, loadout,
+        result, events, players, my_team, inputs, loadout, hp_log,
     };
     std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec_pretty(&meta)?)?;
     let _ = app.emit("game-saved", &id);

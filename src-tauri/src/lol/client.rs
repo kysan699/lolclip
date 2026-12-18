@@ -82,6 +82,17 @@ impl LiveClient {
         })
     }
 
+    /// Vie actuelle du joueur actif en fraction (0..1) : `championStats.currentHealth / maxHealth`.
+    pub async fn vitals(&self) -> Result<f64> {
+        let v = self.get("activeplayer").await?;
+        let s = &v["championStats"];
+        let (cur, max) = (s["currentHealth"].as_f64(), s["maxHealth"].as_f64());
+        match (cur, max) {
+            (Some(c), Some(m)) if m > 0.0 => Ok((c / m).clamp(0.0, 1.0)),
+            _ => Err(anyhow!("vie indisponible")),
+        }
+    }
+
     pub async fn snapshot(&self, me: &str) -> Result<Snapshot> {
         let v = self.get("playerlist").await?;
         let p = v.as_array()

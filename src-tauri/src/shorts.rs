@@ -24,6 +24,24 @@ impl Box4 {
     }
 }
 
+/// Rectangle libre dans le cadre de sortie (fractions du cadre ; x, y = coin haut-gauche, peut deborder du cadre).
+#[derive(Deserialize, Clone)]
+pub struct Rect4 { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+impl Rect4 {
+    /// Position et taille en pixels de sortie, arrondies au pair (format 4:2:0).
+    fn px(&self, ow: i32, oh: i32) -> (i32, i32, i32, i32) {
+        let ev = |v: f64| ((v / 2.0).round() as i32) * 2;
+        let (x, y) = (ev(self.x.clamp(-8.0, 8.0) * ow as f64), ev(self.y.clamp(-8.0, 8.0) * oh as f64));
+        let w = ev(self.w.clamp(0.02, 8.0) * ow as f64).clamp(2, 16384);
+        let h = ev(self.h.clamp(0.02, 8.0) * oh as f64).clamp(2, 16384);
+        (x, y, w, h)
+    }
+}
+
+fn full_rect() -> Rect4 { Rect4 { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }
+fn full_crop() -> Box4 { Box4 { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }
+
 /// Une sequence de la timeline : un extrait de la source, sa vitesse, son zoom et la transition d'entree.
 #[derive(Deserialize)]
 pub struct SegSpec { pub start: f64, pub end: f64, pub speed: f64, pub zoom: f64, pub anim: bool, pub tr: String, pub trd: f64 }
@@ -58,7 +76,11 @@ pub struct KbInst {
 pub struct ShortSpec {
     pub video: String,
     pub out_w: u32, pub out_h: u32,           // format de sortie : 1080x1920, 1920x1080, 1080x1080, 1080x1350
-    pub fg_s: f64, pub fg_x: f64, pub fg_y: f64, // calque video du fond flou : taille et decalage (fractions du cadre)
+    // mise en page "blur" : deux calques libres poses sur un cadre noir (memes valeurs que le moniteur programme)
+    #[serde(default = "full_rect")] pub fg_rect: Rect4,   // calque gameplay net (zone source = `a`)
+    #[serde(default = "full_rect")] pub bg_rect: Rect4,   // calque d'arriere-plan flou
+    #[serde(default = "full_crop")] pub bg_crop: Box4,    // zone de la video source montree dans le fond
+    #[serde(default = "default_blur_sigma")] pub blur_sigma: f64,  // intensite 0..20 (1 = 1/108 de la largeur de sortie)
     pub layout: String,        // "center" | "blur" | "split"
     pub a: Box4,
     pub b: Option<Box4>,
@@ -76,6 +98,8 @@ pub struct ShortSpec {
     pub kb: Vec<KbInst>,
 }
 
+fn default_blur_sigma() -> f64 { 5.0 }
+
 /// Mise en page de la sequence i (entree [i:v], sortie [c{i}]) pour le format de sortie choisi.
 fn composite(s: &ShortSpec, i: usize) -> Result<String, String> {
     let a = &s.a;
@@ -83,15 +107,21 @@ fn composite(s: &ShortSpec, i: usize) -> Result<String, String> {
     match s.layout.as_str() {
         "center" => Ok(format!("[{i}:v]{},scale={ow}:{oh}:flags=lanczos,setsar=1[c{i}]", a.crop())),
         "blur" => {
-            // fond : meme flux zoome et flou (calcule en petit puis agrandi = leger) ; calque net transformable (taille + position)
-            let (bw, bh) = (ow / 5, oh / 5);
-            let fgw = (((ow as f64) * s.fg_s.clamp(0.2, 2.5) / 2.0).round() as i32 * 2).max(2);
-            let (dx, dy) = (s.fg_x.clamp(-1.0, 1.0) * ow as f64, s.fg_y.clamp(-1.0, 1.0) * oh as f64);
+            // Cadre noir, puis fond (zone source libre -> reduite au 1/5 -> floutee -> agrandie a la taille du calque),
+            // puis gameplay net. Les calques sont poses aux coordonnees du moniteur programme et peuvent deborder du cadre.
+            let (gx, gy, gw, gh) = s.fg_rect.px(ow, oh);
+            let (bx, by, bw, bh) = s.bg_rect.px(ow, oh);
+            let (sw, sh) = ((bw / 5).max(2), (bh / 5).max(2));
+            let sigma = s.blur_sigma.clamp(0.0, 20.0) * ow as f64 / 108.0 / 5.0;   // meme echelle que l'apercu
+            let blur = if sigma > 0.05 { format!(",gblur=sigma={sigma:.2}") } else { String::new() };
             Ok(format!(
-                "[{i}:v]split=2[a{i}][b{i}];\
-                 [a{i}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},gblur=sigma=5,scale={ow}:{oh}:flags=bilinear,eq=brightness=-0.1[g{i}];\
-                 [b{i}]{},scale={fgw}:-2:flags=lanczos,setsar=1[f{i}];\
-                 [g{i}][f{i}]overlay=x=(W-w)/2+{dx:.1}:y=(H-h)/2+{dy:.1}[c{i}]", a.crop()))
+                "[{i}:v]split=3[k{i}][a{i}][b{i}];\
+                 [k{i}]scale={ow}:{oh}:flags=neighbor,drawbox=x=0:y=0:w={ow}:h={oh}:color=black:t=fill[z{i}];\
+                 [a{i}]{bc},scale={sw}:{sh}:flags=bilinear{blur},scale={bw}:{bh}:flags=bilinear,eq=brightness=-0.1[g{i}];\
+                 [b{i}]{ac},scale={gw}:{gh}:flags=lanczos,setsar=1[f{i}];\
+                 [z{i}][g{i}]overlay=x={bx}:y={by}[w{i}];\
+                 [w{i}][f{i}]overlay=x={gx}:y={gy}[c{i}]",
+                bc = s.bg_crop.crop(), ac = a.crop()))
         }
         "split" => {
             let b = s.b.as_ref().ok_or("Seconde zone manquante")?;
