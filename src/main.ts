@@ -1,3 +1,4 @@
+import { confirmDialog, contextMenu } from "./dialog";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openEditor, closeEditor, isEditorOpen, EdGame } from "./editor";
@@ -111,38 +112,37 @@ function renderGames() {
     r.onclick = () => openGame(g);
     r.onkeydown = e => { if (e.key === "Enter" && e.target === r) openGame(g); };
     r.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDelete(g); };
+    r.addEventListener("keydown", e => { if (e.key === "Delete" && e.target === r) askDelete(g); });
+    r.oncontextmenu = e => contextMenu(e, [{ label: "Ouvrir", run: () => openGame(g) }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
   });
 }
 
 const TRASH = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
 
-/* ---- Suppression d'une partie (confirmation, puis video + JSON effaces) ---- */
-function askDelete(g: Game) {
-  const m = document.createElement("div");
-  m.className = "modal";
-  m.innerHTML = `<div class="box dlg" role="dialog" aria-modal="true">
-    <h2>Supprimer cette partie ?</h2>
-    <p><b>${esc(g.champion)}</b> · ${when(g.started_at)} · ${g.kills} / ${g.deaths} / ${g.assists}</p>
-    <p class="sub">La vidéo et ses moments forts seront effacés définitivement du disque. Les clips déjà créés sont conservés.</p>
-    <div class="dact"><button class="btn" id="dn">Annuler</button><button class="btn danger" id="dy">Supprimer</button></div></div>`;
-  const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
-  const close = () => { m.remove(); document.removeEventListener("keydown", onKey); };
-  document.addEventListener("keydown", onKey);
-  m.onclick = e => { if (e.target === m) close(); };
-  document.body.appendChild(m);
-  const yes = m.querySelector<HTMLButtonElement>("#dy")!;
-  m.querySelector<HTMLElement>("#dn")!.onclick = close;
-  m.querySelector<HTMLElement>("#dn")!.focus();
-  yes.onclick = async () => {
-    yes.disabled = true;
-    try {
-      await invoke("delete_game", { id: g.id });
-      games = games.filter(x => x.id !== g.id);   // mise a jour immediate, sans rechargement
-      close();
-      renderGames();
-      toast("Partie supprimée");
-    } catch (e) { close(); toast("Suppression impossible : " + String(e)); }
-  };
+/* ---- Suppression (confirmation, puis fichier efface ; l'interface se met a jour aussitot) ---- */
+/** Oublie les retouches d'editeur d'une video supprimee (composition, actions). */
+const forgetEdits = (id: string) => { for (const k of [`vcomp:${id}`, `vacts:${id}`]) localStorage.removeItem(k); };
+/** Redessine la vue affichee (Replays, Clips ou accueil de l'Edition). */
+function repaint() {
+  if (page === "games") renderGames(); else if (page === "clips") renderClips(); else if (page === "editor" && !isEditorOpen()) void renderEditorHome();
+}
+async function askDelete(g: Game) {
+  const r = await confirmDialog({
+    title: "Supprimer cette partie ?", body: `<b>${esc(g.champion)}</b> · ${when(g.started_at)} · ${g.kills} / ${g.deaths} / ${g.assists}`,
+    note: "La vidéo et ses moments forts seront effacés définitivement du disque. Les clips déjà créés sont conservés.",
+  });
+  if (!r.ok) return;
+  try { await invoke("delete_game", { id: g.id }); games = games.filter(x => x.id !== g.id); forgetEdits(g.id); repaint(); toast("Partie supprimée"); }
+  catch (e) { toast("Suppression impossible : " + String(e)); }
+}
+async function askDeleteClip(c: ClipInfo) {
+  const r = await confirmDialog({
+    title: c.short ? "Supprimer ce short ?" : "Supprimer ce clip ?", body: `<b>${esc(c.name)}</b> · ${when(c.created)} · ${mo(c.size)}`,
+    note: "Le fichier sera effacé définitivement du disque. La partie d'origine n'est pas touchée.",
+  });
+  if (!r.ok) return;
+  try { await invoke("delete_clip", { path: c.path }); clips = clips.filter(x => x.path !== c.path); forgetEdits(c.name); repaint(); toast(c.short ? "Short supprimé" : "Clip supprimé"); }
+  catch (e) { toast("Suppression impossible : " + String(e)); }
 }
 
 /* ---- Detail d'une partie : lecteur + decoupage precis ---- */
@@ -408,13 +408,20 @@ function renderClips() {
   const pg = $("#page");
   pg.innerHTML = `<h1>Tes clips</h1><p class="sub">Les clips créés depuis tes parties.</p>` + (clips.length
     ? `<div class="rows">${clips.map((c, i) => `
-        <button class="row clip" data-i="${i}" style="grid-template-columns:4px 1fr 110px 90px">
+        <div class="row clip" role="button" tabindex="0" data-i="${i}" style="grid-template-columns:4px 1fr 110px 90px 36px">
           <span class="bar" style="background:var(--ac)"></span>
           <span class="name"><b>${esc(c.name)}</b><small>${when(c.created)}${c.short ? " · Short 9:16" : ""}</small></span>
           <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Lire</span>
-        </button>`).join("")}</div>`
+          <button class="del" title="Supprimer le clip" aria-label="Supprimer le clip">${TRASH}</button>
+        </div>`).join("")}</div>`
     : `<div class="empty"><b>Pas encore de clip</b>Ouvre une partie, puis clique sur « Clip » à côté d'un moment fort.</div>`);
-  pg.querySelectorAll<HTMLElement>(".row.clip").forEach(r => (r.onclick = () => playClip(clips[+r.dataset.i!])));
+  pg.querySelectorAll<HTMLElement>(".row.clip").forEach(r => {
+    const c = clips[+r.dataset.i!];
+    r.onclick = () => playClip(c);
+    r.onkeydown = e => { if (e.target !== r) return; if (e.key === "Enter") playClip(c); else if (e.key === "Delete") askDeleteClip(c); };
+    r.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDeleteClip(c); };
+    r.oncontextmenu = e => contextMenu(e, [{ label: "Lire", run: () => playClip(c) }, { label: "Afficher le fichier", run: () => void invoke("reveal", { path: c.path }) }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
+  });
 }
 function playClip(c: ClipInfo) {
   const m = document.createElement("div");
@@ -439,27 +446,37 @@ async function renderEditorHome() {
     <p class="sub">Choisis une vidéo : elle s'ouvre dans l'éditeur 9:16 (recadrage, sous-titres, export TikTok / Shorts / Reels).</p>
     <h3 class="sec">Clips (${src.length})</h3>
     ${src.length ? `<div class="rows">${src.map((c, i) => `
-      <button class="row" data-c="${i}" style="grid-template-columns:4px 1fr 100px 90px">
+      <div class="row" role="button" tabindex="0" data-c="${i}" style="grid-template-columns:4px 1fr 100px 90px 36px">
         <span class="bar" style="background:var(--ac)"></span>
         <span class="name"><b>${esc(c.name)}</b><small>${when(c.created)}</small></span>
         <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Éditer</span>
-      </button>`).join("")}</div>` : `<p class="hint">Aucun clip. Crée-en depuis une partie : il apparaîtra ici automatiquement.</p>`}
+        <button class="del" title="Supprimer le clip" aria-label="Supprimer le clip">${TRASH}</button>
+      </div>`).join("")}</div>` : `<p class="hint">Aucun clip. Crée-en depuis une partie : il apparaîtra ici automatiquement.</p>`}
     <h3 class="sec">Parties enregistrées (${games.length})</h3>
     ${games.length ? `<div class="rows">${games.map((g, i) => `
-      <button class="row ${rc(g)}" data-g="${i}" style="grid-template-columns:4px 48px 1fr 100px 90px">
+      <div class="row ${rc(g)}" role="button" tabindex="0" data-g="${i}" style="grid-template-columns:4px 48px 1fr 100px 90px 36px">
         <span class="bar"></span>${avatar(g)}
         <span class="name"><b>${esc(g.champion)}</b><small>${when(g.started_at)}</small></span>
         <span class="right">${fmt(g.duration)}</span><span class="right" style="color:var(--ac2)">Éditer</span>
-      </button>`).join("")}</div>` : `<p class="hint">Aucune partie enregistrée pour l'instant.</p>`}`;
+        <button class="del" title="Supprimer la partie" aria-label="Supprimer la partie">${TRASH}</button>
+      </div>`).join("")}</div>` : `<p class="hint">Aucune partie enregistrée pour l'instant.</p>`}`;
   fixImgs(pg);
-  pg.querySelectorAll<HTMLElement>("[data-c]").forEach(b => (b.onclick = () => {
+  pg.querySelectorAll<HTMLElement>("[data-c]").forEach(b => {
     const c = src[+b.dataset.c!];
-    openEditor({ id: c.name, video: c.path, duration: 0, champion: c.name, events: [] } as EdGame, ctx, 0);
-  }));
-  pg.querySelectorAll<HTMLElement>("[data-g]").forEach(b => (b.onclick = () => {
+    const edit = () => openEditor({ id: c.name, video: c.path, duration: 0, champion: c.name, events: [] } as EdGame, ctx, 0);
+    b.onclick = edit;
+    b.onkeydown = e => { if (e.target !== b) return; if (e.key === "Enter") edit(); else if (e.key === "Delete") askDeleteClip(c); };
+    b.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDeleteClip(c); };
+    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
+  });
+  pg.querySelectorAll<HTMLElement>("[data-g]").forEach(b => {
     const g = games[+b.dataset.g!], k = g.events.find(e => e.mine && e.kind === "kill");
-    openEditor(g, ctx, Math.max(0, (k?.video_time ?? 12) - 12));
-  }));
+    const edit = () => openEditor(g, ctx, Math.max(0, (k?.video_time ?? 12) - 12));
+    b.onclick = edit;
+    b.onkeydown = e => { if (e.target !== b) return; if (e.key === "Enter") edit(); else if (e.key === "Delete") askDelete(g); };
+    b.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDelete(g); };
+    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
+  });
 }
 
 /* ---- Page Reglages ---- */

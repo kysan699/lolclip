@@ -31,3 +31,10 @@ Frise d'actions (piste « Actions », sous la vidéo) :
     (Riot n'expose pas ces procs). Nécessite d'enregistrer une NOUVELLE partie.
 IMPORTANT : si ton dépôt GitHub contient des fichiers en double à la racine (editor.ts, style.css, shorts.rs, main.ts...),
 supprime-les : seuls ceux de src/ et src-tauri/ sont compilés.
+
+=== Suppression de fichiers ===
+Replays, Clips et accueil de l'Édition : poubelle (au survol), clic droit, ou touche Suppr sur une ligne sélectionnée.
+Une confirmation s'affiche toujours (Échap = annuler). La suppression met à jour toutes les vues aussitôt.
+Médiathèque de l'éditeur (onglet Médias) : poubelle -> retire le média de la médiathèque ET de la timeline ;
+case « Supprimer aussi le fichier du disque » pour l'effacer vraiment (décochée par défaut : tes fichiers d'origine restent intacts).
+Overlay d'actions : visible et déplaçable même sans touches enregistrées (aperçu grisé, jamais exporté).

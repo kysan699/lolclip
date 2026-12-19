@@ -431,3 +431,14 @@ h3.sec { font-size: 12.5px; color: var(--mu); margin: 24px 0 10px; font-weight: 
 .lab-act { cursor: pointer; } .lab-act:hover { color: #fff !important; }
 .kc { margin: 5px 0; } .kdot { width: 10px; height: 10px; border-radius: 3px; flex: none; }
 .kdot.c-spell { background: #5b8cff; } .kdot.c-aa { background: #94a3b8; } .kdot.c-item { background: #fbbf24; } .kdot.c-clutch { background: #f472b6; } .kdot.c-event { background: #34d399; }
+
+/* ===== suppression : dialogues, menu contextuel ===== */
+.modal { z-index: 60; }
+.dchk { display: flex; align-items: flex-start; gap: 9px; margin: 0 0 16px; font-size: 13px; color: var(--tx); cursor: pointer; }
+.dchk input { margin-top: 2px; accent-color: var(--lose); }
+.ctxm { position: fixed; z-index: 80; min-width: 190px; padding: 5px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 34px rgba(0,0,0,.5); display: flex; flex-direction: column; }
+.ctxm button { background: none; border: 0; border-radius: 8px; padding: 8px 11px; text-align: left; color: var(--tx); font: inherit; font-size: 13.5px; cursor: pointer; }
+.ctxm button:hover, .ctxm button:focus-visible { background: var(--hover); outline: none; }
+.ctxm button.danger { color: var(--lose); }
+.lib .x svg { display: block; }
+.lib .x { display: grid; place-items: center; }

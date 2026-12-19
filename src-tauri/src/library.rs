@@ -70,6 +70,37 @@ fn rm(p: &std::path::Path) -> Result<(), String> {
     }
 }
 
+/// Supprime un clip ou un short de la bibliotheque. Securite : uniquement un .mp4 situe directement dans
+/// `Clips\` ou `Shorts\` du dossier de l'application (aucun autre chemin n'est accepte).
+#[tauri::command]
+pub fn delete_clip(state: State<AppState>, path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    if !p.exists() { return Ok(()); }   // deja supprime : rien a faire
+    let canon = std::fs::canonicalize(&p).map_err(|e| format!("{path} : {e}"))?;
+    let in_lib = ["Clips", "Shorts"].iter().any(|sub| {
+        std::fs::canonicalize(state.dir.join(sub)).map_or(false, |d| canon.parent() == Some(d.as_path()))
+    });
+    let is_mp4 = canon.extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("mp4"));
+    if !in_lib || !is_mp4 { return Err("Ce fichier n'est pas un clip de la bibliothèque".into()); }
+    rm(&canon)
+}
+
+/// Supprime du disque un media importe dans l'editeur (MP4, MOV, WebM, MP3, WAV uniquement).
+/// Les fichiers de l'application (parties, clips) sont refuses : ils ont leurs propres commandes.
+#[tauri::command]
+pub fn delete_media(state: State<AppState>, path: String) -> Result<(), String> {
+    let p = std::path::PathBuf::from(&path);
+    if !p.exists() { return Ok(()); }
+    let canon = std::fs::canonicalize(&p).map_err(|e| format!("{path} : {e}"))?;
+    let ext_ok = canon.extension().and_then(|x| x.to_str())
+        .map_or(false, |x| matches!(x.to_ascii_lowercase().as_str(), "mp4" | "mov" | "webm" | "mp3" | "wav"));
+    if !canon.is_file() || !ext_ok { return Err("Seuls les médias importés (vidéo ou audio) peuvent être supprimés".into()); }
+    if std::fs::canonicalize(&state.dir).map_or(false, |d| canon.starts_with(d)) {
+        return Err("Ce fichier appartient à la bibliothèque de l'application : supprime-le depuis les onglets Replays ou Clips".into());
+    }
+    rm(&canon)
+}
+
 /// Supprime la video ET ses metadonnees. Si la video ne peut pas etre effacee (fichier utilise),
 /// le JSON est conserve : la partie reste visible et rien ne devient orphelin.
 #[tauri::command]

@@ -4,6 +4,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { label, LEv, LGame } from "./labels";
+import { confirmDialog } from "./dialog";
 
 export interface EdGame extends LGame {
   id: string; video: string; duration: number; champion: string; events: (LEv & { video_time: number })[];
@@ -258,8 +259,19 @@ function paintCard(c: CanvasRenderingContext2D, cx: number, cy: number, k: KInst
   c.fillStyle = "#0b1020"; c.font = `bold ${chipH * 0.7}px "Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.key, cx, y + S + 3 * f + chipH / 2 + 1);
   c.restore();
 }
+/** Aperçu de placement (jamais exporte) : sans touches enregistrees, on montre l'overlay avec des actions d'exemple pour pouvoir le placer et le dimensionner. */
+function drawKbDemo() {
+  const G = kbGeom(), f = W / OW, keys = ["Q", "W", "E", "R", "D", "F", "A", "1"];
+  for (let j = 0; j < G.N; j++) {
+    const x = G.horiz ? kb.x * OW + ((G.N - 1) / 2 - j) * G.pitch : kb.x * OW, y = G.horiz ? kb.y * OH : kb.y * OH + ((G.N - 1) / 2 - j) * G.pitch, key = keys[(G.N - 1 - j) % keys.length];
+    paintCard(cv, x * f, y * f, { key, icon: "", glyph: key, ts: 0, te: 0, slide: 0, fi: 0, fo: 0, x0: x, y0: y, x1: x, y1: y, S: G.S, cardH: G.cardH }, kb.opacity * 0.5, f);
+  }
+  cv.save(); cv.font = `${Math.max(10, 11 * f * 2)}px "Segoe UI"`; cv.textAlign = "center"; cv.textBaseline = "top"; cv.fillStyle = "rgba(255,255,255,.75)"; cv.shadowColor = "#000"; cv.shadowBlur = 4;
+  cv.fillText("Aperçu — aucune touche enregistrée pour cette partie", kb.x * W, Math.min(H - 16, (kb.y * OH + G.bh / 2) * f + 6)); cv.restore();
+}
 function drawKb() {
-  if (!kb.on || !g.inputs?.length) return;
+  if (!kb.on) return;
+  if (!g.inputs?.length) { drawKbDemo(); return; }
   const f = W / OW, t = cursor;
   for (const k of kbInst()) {
     if (t < k.ts || t >= k.te) continue;
@@ -488,7 +500,7 @@ function gizTarget(): GT | null {
       return { cx: t.x, cy: t.y, w: Math.min(tw + 14, W * 0.92) / W, h: (lines * (t.size / 2) * 1.2 + 8) / H, kind: "txt" };
     }
   }
-  if (kbSel && kb.on && !selItem && g.inputs?.length) { const G = kbGeom(); return { cx: kb.x, cy: kb.y, w: G.bw / OW, h: G.bh / OH, kind: "kb" }; }
+  if (kbSel && kb.on && !selItem) { const G = kbGeom(); return { cx: kb.x, cy: kb.y, w: G.bw / OW, h: G.bh / OH, kind: "kb" }; }
   if (layout === "blur" && selectedLayer && !selItem && !kbSel) { const r = rects[selectedLayer]; return { cx: r.x + r.w / 2, cy: r.y + r.h / 2, w: r.w, h: r.h, kind: selectedLayer === "background" ? "bg" : "fg" }; }
   return null;
 }
@@ -554,7 +566,7 @@ function bindGizmo() {
     }
     saveComposition(); dirty = true;
   };
-  gz.onpointerup = gz.onpointercancel = () => { if (mode === "size" && (selItem || kbSel)) renderPanel(); if (mode) saveKb(); saveComposition(); mode = ""; showGuides(false, false); showGuidesAt([], []); };
+  gz.onpointerup = gz.onpointercancel = () => { if ((mode === "size" || mode === "move") && (selItem || kbSel)) renderPanel(); if (mode) saveKb(); saveComposition(); mode = ""; showGuides(false, false); showGuidesAt([], []); };
 }
 
 /* ================= ouverture / fermeture ================= */
@@ -663,7 +675,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   $("#safeb").onclick = () => { safe = !safe; localStorage.setItem("vsafe", safe ? "1" : "0"); applySafe(); }; applySafe();
   listen<{ paths: string[] }>("tauri://drag-drop", e => { if (alive) importPaths(e.payload.paths ?? []); }).then(u => { if (alive) unl2 = u; else u(); });
   $("#eexp").onclick = exportNow; $("#ecan").onclick = () => invoke("cancel_export");
-  $("#tabs").onclick = e => { const t = (e.target as HTMLElement).dataset.t; if (t) { tab = t; if (t === "kb" && kb.on && g.inputs?.length) { kbSel = true; selItem = null; } else if (t !== "kb") kbSel = false; renderPanel(); dirty = true; } };
+  $("#tabs").onclick = e => { const t = (e.target as HTMLElement).dataset.t; if (t) { tab = t; if (t === "kb" && kb.on) { kbSel = true; selItem = null; } else if (t !== "kb") kbSel = false; renderPanel(); dirty = true; } };
   bindOverview(); bindMaster(); bindCanvas(); bindGizmo();
   keyFn = onKey; document.addEventListener("keydown", keyFn);
   listen<number>("export-progress", e => {
@@ -913,7 +925,7 @@ function bindCanvas() {
     stks.forEach((t, i) => { if (cursor >= t.s && cursor < t.e) { const d = Math.hypot(nx - t.x, ny - t.y); if (d < bd) { bd = d; best = { k: "stk", i }; } } });
     if (!best) { const oi = hitOvl(nx, ny); if (oi >= 0) best = { k: "ovl", i: oi }; }
     cvEl.setPointerCapture(e.pointerId);
-    if (!best && kb.on && g.inputs?.length) {   // clic sur l'overlay d'actions : on le selectionne pour le deplacer / redimensionner
+    if (!best && kb.on) {   // clic sur l'overlay d'actions : on le selectionne pour le deplacer / redimensionner
       const G = kbGeom();
       if (Math.abs(nx - kb.x) <= G.bw / OW / 2 && Math.abs(ny - kb.y) <= G.bh / OH / 2) { kbSel = true; selItem = null; dragO = true; dragKb = true; drawMaster(); dirty = true; return; }
     }
@@ -1093,7 +1105,7 @@ function bindMaster() {
   let ad: { mode: "mv" | "l" | "r" | "lasso"; x0: number; t0: number; base: Set<string>; st: Map<string, { ds: number; len: number; T: number }>; moved: boolean; id: string } | null = null;
   const rect = () => $("#mtr").getBoundingClientRect();
   const tAt = (x: number) => { const r = rect(); return clamp((x - r.left) / r.width, 0, 1) * Math.max(total, 1); };
-  el.addEventListener("click", e => { if ((e.target as HTMLElement).closest("[data-lab=act]")) { tab = "kb"; if (kb.on && g.inputs?.length) { kbSel = true; selItem = null; } renderPanel(); dirty = true; } });
+  el.addEventListener("click", e => { if ((e.target as HTMLElement).closest("[data-lab=act]")) { tab = "kb"; if (kb.on) { kbSel = true; selItem = null; } renderPanel(); dirty = true; } });
   el.onpointerdown = e => {
     const tg = e.target as HTMLElement, b = tg.closest<HTMLElement>(".blk");
     if (!tg.closest("#mtr")) return;
@@ -1373,6 +1385,30 @@ function panelLayout(pn: HTMLElement) {
   pl.querySelectorAll<HTMLElement>(".x").forEach(b => (b.onclick = () => { localStorage.setItem("vpresets", JSON.stringify(ps.filter((_, i) => i !== +b.dataset.d!))); renderPanel(); }));
   $("#psave").onclick = () => { const n = $<HTMLInputElement>("#pname").value.trim(); if (!n) return ctx.toast("Donne un nom à ton preset."); savePreset(n); renderPanel(); };
 }
+const TRASH_ICON = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
+/** Retire de la timeline tout ce qui utilise ce fichier (incrustations et pistes audio externes). */
+function purgeMedia(path: string): number {
+  let n = 0;
+  for (let i = ovls.length - 1; i >= 0; i--) if (ovls[i].path === path) { ovls[i].el.pause(); ovls.splice(i, 1); n++; }
+  for (let i = auds.length - 1; i >= 0; i--) if (auds[i].path === path) { auds[i].el.pause(); auds.splice(i, 1); n++; }
+  selItem = null; return n;
+}
+/** Supprime un media importe : confirmation, retrait de la timeline, et (au choix) effacement du fichier sur le disque. */
+async function askRemoveMedia(i: number) {
+  const l = lib[i]; if (!l) return;
+  const used = ovls.filter(o => o.path === l.path).length + auds.filter(a => a.path === l.path).length;
+  const r = await confirmDialog({
+    title: "Supprimer ce média ?", body: `<b>${esc(l.name)}</b> · ${l.kind === "video" ? "Vidéo" : "Audio"} · ${fmt(l.dur)}`,
+    note: used ? `Il est utilisé ${used} fois dans le montage : ces éléments seront retirés de la timeline. Sans la case ci-dessous, le fichier d'origine reste sur ton disque.` : "Sans la case ci-dessous, il est seulement retiré de la médiathèque : le fichier d'origine reste sur ton disque.",
+    confirm: "Supprimer", check: { label: "Supprimer aussi le fichier du disque (définitif)" },
+  });
+  if (!r.ok) return;
+  if (r.checked) { try { await invoke("delete_media", { path: l.path }); } catch (e) { ctx.toast("Fichier non supprimé : " + String(e)); } }
+  const k = lib.indexOf(l); if (k >= 0) lib.splice(k, 1);
+  saveLib(); purgeMedia(l.path);
+  drawMaster(); update(); renderPanel(); dirty = true;
+  ctx.toast(r.checked ? "Média supprimé du disque" : "Média retiré de la médiathèque");
+}
 function panelMedia(pn: HTMLElement) {
   pn.innerHTML = `<div class="grp"><button class="btn" id="imp">Importer des fichiers…</button>
     <p class="hint">Ou glisse-dépose des vidéos (MP4, MOV, WebM) et des sons (MP3, WAV) dans la fenêtre.</p></div>
@@ -1381,10 +1417,10 @@ function panelMedia(pn: HTMLElement) {
   $("#imp").onclick = importDialog;
   const ll = $("#liblist");
   ll.innerHTML = lib.length ? lib.map((l, i) => `<div class="lib"><b title="${esc(l.path)}">${esc(l.name)}</b><small>${l.kind === "video" ? "Vidéo" : "Audio"} · ${fmt(l.dur)}</small>
-    <button class="btn s" data-a="${i}">${l.kind === "video" ? "+ Incrustation" : "+ Piste audio"}</button><button class="x" data-r="${i}" aria-label="Retirer">×</button></div>`).join("")
+    <button class="btn s" data-a="${i}">${l.kind === "video" ? "+ Incrustation" : "+ Piste audio"}</button><button class="x" data-r="${i}" aria-label="Supprimer de la médiathèque" title="Supprimer de la médiathèque">${TRASH_ICON}</button></div>`).join("")
     : `<p class="hint">Aucun média importé.</p>`;
   ll.querySelectorAll<HTMLElement>("[data-a]").forEach(b => (b.onclick = () => { const l = lib[+b.dataset.a!]; if (l.kind === "video") addOverlayFrom(l); else addAudioFrom(l); renderPanel(); }));
-  ll.querySelectorAll<HTMLElement>("[data-r]").forEach(b => (b.onclick = () => { lib.splice(+b.dataset.r!, 1); saveLib(); renderPanel(); }));
+  ll.querySelectorAll<HTMLElement>("[data-r]").forEach(b => (b.onclick = () => void askRemoveMedia(+b.dataset.r!)));
   const ol = $("#ovlist");
   ol.innerHTML = ovls.map((o, i) => `<div class="au${selItem && selItem.k === "ovl" && selItem.i === i ? " on" : ""}" data-i="${i}"><b title="${esc(o.path)}">${esc(o.name)}</b><button class="x" aria-label="Supprimer">×</button>
     <label>Départ <input type="number" class="n" step="0.1" min="0" value="${o.at.toFixed(1)}" data-f="at"> s · durée <input type="number" class="n" step="0.1" min="0.3" value="${o.len.toFixed(1)}" data-f="len"> s</label>
@@ -1429,7 +1465,7 @@ function panelKb(pn: HTMLElement) {
       <div class="lgrid"><label>Début (s)<input id="as" type="number" step="0.05" min="0" value="${f2(one.T)}"></label><label>Fin (s)<input id="ae" type="number" step="0.05" min="0" value="${f2(one.T + one.len)}"></label></div>`
     : `<div class="lbl">${sA.length} actions sélectionnées</div><div class="edrow"><span class="mu">Décaler</span>${[[-1, "−1 s"], [-0.1, "−0,1"], [0.1, "+0,1"], [1, "+1 s"]].map(([d, l]) => `<button class="btn s" data-nd="${d}">${l}</button>`).join("")}</div>`;
   pn.innerHTML = `<div class="grp"><label class="chk"><input type="checkbox" id="kbon"${kb.on ? " checked" : ""}> Afficher l'overlay des actions sur la vidéo</label>
-    <p class="hint">${n ? `${n} touches enregistrées. Riot ne fournit ni les sorts réellement lancés ni les auto-attaques : sorts, attaque-déplacement et objets activables viennent des touches pressées ; les objets clutch sont estimés d'après ta vie.` : "Aucune touche enregistrée pour cette partie (elles sont enregistrées sur les nouvelles parties)."}</p></div>
+    <p class="hint">${n ? `${n} touches enregistrées. Riot ne fournit ni les sorts réellement lancés ni les auto-attaques : sorts, attaque-déplacement et objets activables viennent des touches pressées ; les objets clutch sont estimés d'après ta vie.` : "Aucune touche enregistrée pour cette partie (les nouvelles parties les enregistrent). L'aperçu grisé sert à placer et dimensionner l'overlay : sa position et sa taille sont mémorisées pour tes prochaines parties."}</p></div>
     <div class="grp"><div class="lbl">Afficher dans la frise et l'overlay</div>
     ${KCATS.map(([c, l, d]) => `<label class="chk kc" title="${esc(d)}"><input type="checkbox" data-cat="${c}"${kb.cats[c] ? " checked" : ""}><span class="kdot c-${c}"></span><span>${l} <b class="mu">${cnt(c)}</b></span></label>`).join("")}
     ${row("Inclure les clics droits (RC)", `<input type="checkbox" id="kbrc"${kb.rc ? " checked" : ""}>`)}</div>
@@ -1439,6 +1475,8 @@ function panelKb(pn: HTMLElement) {
     ${row("Orientation", `<div class="seg" id="kbo"><button data-o="h" class="${kb.orient === "h" ? "on" : ""}">Horizontal</button><button data-o="v" class="${kb.orient === "v" ? "on" : ""}">Vertical</button></div>`)}
     ${row(`Échelle : <b>${kb.scale} %</b>`, `<input type="range" data-k="scale" min="40" max="250" value="${kb.scale}">`)}
     ${row(`Espacement : <b>${kb.gap} px</b>`, `<input type="range" data-k="gap" min="0" max="60" value="${kb.gap}">`)}
+    ${row(`Position horizontale : <b>${Math.round(kb.x * 100)} %</b>`, `<input type="range" data-k="x" min="3" max="97" value="${Math.round(kb.x * 100)}">`)}
+    ${row(`Position verticale : <b>${Math.round(kb.y * 100)} %</b>`, `<input type="range" data-k="y" min="3" max="97" value="${Math.round(kb.y * 100)}">`)}
     ${row(`Opacité : <b>${Math.round(kb.opacity * 100)} %</b>`, `<input type="range" data-k="opacity" min="20" max="100" value="${Math.round(kb.opacity * 100)}">`)}
     ${row(`Durée d'affichage : <b>${kb.dur.toFixed(1)} s</b>`, `<input type="range" data-k="dur" min="5" max="60" value="${Math.round(kb.dur * 10)}">`)}
     ${row(`Actions visibles : <b>${kb.hist}</b>`, `<input type="range" data-k="hist" min="1" max="8" value="${kb.hist}">`)}
@@ -1463,10 +1501,10 @@ function panelKb(pn: HTMLElement) {
   pn.querySelectorAll<HTMLElement>("[data-nd]").forEach(b => (b.onclick = () => { const d = Number(b.dataset.nd); for (const a of sA) { const ed = (actEd[a.id] ??= {}); ed.ds = Math.max(-a.T + (ed.ds ?? 0), (ed.ds ?? 0) + d); } actsTouched(); }));
   pn.querySelectorAll<HTMLElement>("#kbo button").forEach(b => (b.onclick = () => { kb.orient = b.dataset.o as "h" | "v"; touch(); renderPanel(); }));
   pn.querySelectorAll<HTMLInputElement>("input[data-k]").forEach(i => (i.oninput = () => {
-    const k = i.dataset.k as "scale" | "gap" | "opacity" | "dur" | "hist", v2 = Number(i.value);
-    if (k === "opacity") kb.opacity = v2 / 100; else if (k === "dur") kb.dur = v2 / 10; else kb[k] = v2;
+    const k = i.dataset.k as "scale" | "gap" | "opacity" | "dur" | "hist" | "x" | "y", v2 = Number(i.value);
+    if (k === "opacity") kb.opacity = v2 / 100; else if (k === "dur") kb.dur = v2 / 10; else if (k === "x" || k === "y") kb[k] = v2 / 100; else kb[k] = v2;
     const lab = i.previousElementSibling?.querySelector("b");
-    if (lab) lab.textContent = k === "scale" || k === "opacity" ? `${v2} %` : k === "gap" ? `${v2} px` : k === "dur" ? `${(v2 / 10).toFixed(1)} s` : `${v2}`;
+    if (lab) lab.textContent = k === "scale" || k === "opacity" || k === "x" || k === "y" ? `${v2} %` : k === "gap" ? `${v2} px` : k === "dur" ? `${(v2 / 10).toFixed(1)} s` : `${v2}`;
     touch();
   }));
   $("#kbc").onclick = () => { kb.x = 0.5; touch(); };
