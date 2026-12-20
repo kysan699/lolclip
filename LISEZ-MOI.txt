@@ -38,3 +38,14 @@ Une confirmation s'affiche toujours (Échap = annuler). La suppression met à jo
 Médiathèque de l'éditeur (onglet Médias) : poubelle -> retire le média de la médiathèque ET de la timeline ;
 case « Supprimer aussi le fichier du disque » pour l'effacer vraiment (décochée par défaut : tes fichiers d'origine restent intacts).
 Overlay d'actions : visible et déplaçable même sans touches enregistrées (aperçu grisé, jamais exporté).
+
+=== Overlay d'actions : nouveau design ===
+Icônes carrées arrondies, bordure lumineuse (cyan = sorts, or = sorts d'invocateur D/F, rouge = auto-attaques AA,
+vert = objets activables, rose = objets clutch), badge sombre de la touche, chevrons blancs entre les actions.
+Par défaut : 5 dernières actions, affichées 4 s. Déplace-le sur le moniteur, redimensionne-le (poignées ou curseur) :
+position, taille et rendu sont identiques à l'export.
+
+=== Renommer ===
+Replays, Clips et accueil de l'Édition : crayon au survol, double-clic sur le titre, clic droit > Renommer, ou F2.
+Entrée = valider, Échap = annuler (la perte du focus valide). Un clip est vraiment renommé (fichier .mp4) ;
+une partie garde son fichier game_<n>.mp4 et reçoit un titre (métadonnée) : un titre vide rétablit le nom du champion.

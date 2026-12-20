@@ -7,6 +7,7 @@ import { label, LEv, LGame } from "./labels";
 import { confirmDialog } from "./dialog";
 
 export interface EdGame extends LGame {
+  title?: string | null;
   id: string; video: string; duration: number; champion: string; events: (LEv & { video_time: number })[];
   hp_log?: { t: number; hp: number }[];
   inputs?: { t: number; k: string }[]; loadout?: { champion_id: string; spell_d: string; spell_f: string; item_log: { t: number; items: { slot: number; id: number }[] }[] };
@@ -19,7 +20,7 @@ interface Aud { path: string; name: string; at: number; src_in: number; len: num
 interface Ovl { path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
 interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
 /** Overlay d'actions (sorts, objets, touches) : reglages memorises. */
-interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean; cats: Record<ActCat, boolean> }
+interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean; cats: Record<ActCat, boolean>; v?: number }
 /** Categories de la frise d'actions (filtres). */
 type ActCat = "spell" | "aa" | "item" | "clutch" | "event";
 /** Une action de la partie (temps = temps VIDEO source). */
@@ -29,7 +30,7 @@ interface ActEdit { ds?: number; len?: number; del?: boolean }
 /** Action placee sur la timeline de sortie (apres coupes, vitesse et retouches). */
 interface KAct extends Act { T: number; len: number }
 /** Une apparition d'icone : glisse de (x0,y0) vers (x1,y1) (centre de la carte, pixels de SORTIE). */
-interface KInst { key: string; icon: string; glyph: string; ts: number; te: number; slide: number; fi: number; fo: number; x0: number; y0: number; x1: number; y1: number; S: number; cardH: number }
+interface KInst { col: string; chev: number; cs: number; key: string; icon: string; glyph: string; ts: number; te: number; slide: number; fi: number; fo: number; x0: number; y0: number; x1: number; y1: number; S: number; cardH: number }
 interface Preset { name: string; layout: Layout; A: Box; B: Box; pipTop: boolean; pipRatio: number; asp?: string; rects?: Record<"gameplay" | "background", { x: number; y: number; w: number; h: number }>; bgCrop?: Box; blurSigma?: number }
 interface Txt { t: string; x: number; y: number; s: number; e: number; size: number; color: string }
 interface Stk { emoji: string; x: number; y: number; size: number; s: number; e: number }
@@ -74,7 +75,7 @@ let rects: Record<LayerKey, Rect> = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, 
 let bgCrop: Box = { x: 0, y: 0, w: 1, h: 1 };                     // zone de la vidéo source montrée dans le fond (le gameplay utilise boxes.A)
 let blurSigma = 5, cropMode = false, selectedLayer: LayerKey | null = "gameplay";
 let layerLock: Record<LayerKey, boolean> = { gameplay: true, background: true };
-const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 14, opacity: 1, dur: 2.2, hist: 4, rc: false, cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
+const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 30, opacity: 1, dur: 4, hist: 5, rc: false, v: 2, cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
 let kb: Kb = { ...DEFKB, cats: { ...DEFKB.cats } }, actsCache: Act[] | null = null, actEd: Record<string, ActEdit> = {}, actSel = new Set<string>(), itemNames: Record<number, string> = {}, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [];
 const imgs = new Map<string, HTMLImageElement>();
 let tipEl: HTMLElement | null = null, fsFn: (() => void) | null = null;
@@ -166,7 +167,8 @@ function kbIcon(key: string, t: number): { url: string; glyph: string; skip?: bo
     if (!it || !it.id) return { url: "", glyph: key, skip: true };   // emplacement vide : la touche ne fait rien
     return { url: itemUrl(it.id), glyph: key, item: it.id };
   }
-  return { url: "", glyph: key === "A" ? "⚔" : "◉" };
+  if (key === "A" || key === "RC") { const cid = lo?.champion_id || champKey(g.champion); return { url: ddv && cid ? `${base}/img/champion/${cid}.png` : "", glyph: key === "A" ? "AA" : "RC" }; }
+  return { url: "", glyph: key };
 }
 /** Declenchements d'objets « clutch » ESTIMES a partir de la vie du joueur (Riot n'expose pas ces procs) :
  *  bouclier = vie qui passe sous 35 % (objet possede et recharge) ; Ange gardien = vie ~0 sans mort enregistree, puis retour a la vie. */
@@ -220,12 +222,24 @@ function deleteActs() {
   for (const id of actSel) (actEd[id] ??= {}).del = true;
   actSel = new Set(); actsTouched(); ctx.toast(`${n} action${n > 1 ? "s" : ""} supprimée${n > 1 ? "s" : ""} (restaurables dans l'onglet Actions)`);
 }
-function kbGeom() {
-  const S = (110 * kb.scale) / 100, chipH = S * 0.34, cardH = S + chipH + 6, N = kb.hist, horiz = kb.orient === "h";
-  const pitch = horiz ? S + kb.gap : cardH + kb.gap;
-  return { S, chipH, cardH, N, horiz, pitch, bw: horiz ? N * S + (N - 1) * kb.gap : S, bh: horiz ? cardH : N * cardH + (N - 1) * kb.gap };
+/** Couleurs des bordures : sorts classiques cyan, sorts d'invocateur dore, auto-attaques rouge corail, objets vert, clutch rose. */
+const KC = { spell: "#4fd8ff", summ: "#ffc83d", aa: "#ff6b6b", item: "#6df0a9", clutch: "#f472b6" };
+const actCol = (a: Act) => (a.cat === "spell" ? (a.key === "D" || a.key === "F" ? KC.summ : KC.spell) : a.cat === "aa" ? KC.aa : a.cat === "item" ? KC.item : a.cat === "clutch" ? KC.clutch : KC.spell);
+const kbBd = (S: number) => Math.max(2, S * 0.05), kbRad = (S: number) => S * 0.2;
+/** Largeur du badge de touche (estimee, identique a l'apercu et a l'export). */
+const badgeW = (key: string, S: number) => Math.min(S * 0.95, Math.max(S * 0.42, key.length * S * 0.13 + S * 0.24));
+/** Chevron « > » (ou « v » en vertical) : points relatifs a son centre. */
+function chevPts(cs: number, horiz: boolean): [number, number][] {
+  const cw = cs * 0.6, ch = cs, t = cs * 0.3, p: [number, number][] = [[0, 0], [t, 0], [cw, ch / 2], [t, ch], [0, ch], [cw - t, ch / 2]];
+  const w = horiz ? cw : ch, h = horiz ? ch : cw;
+  return p.map(([x, y]) => (horiz ? [x - w / 2, y - h / 2] : [y - w / 2, x - h / 2]) as [number, number]);
 }
-/** Historique : la nouvelle action arrive en bout de bande, les precedentes reculent d'un cran ; chacune disparait apres `dur` s. */
+function kbGeom() {
+  const S = (110 * kb.scale) / 100, chipH = S * 0.3, cardH = S + chipH / 2 + 3, N = kb.hist, horiz = kb.orient === "h";
+  const pitch = horiz ? S + kb.gap : cardH + kb.gap, cs = clamp(kb.gap * 0.75, S * 0.16, S * 0.3);
+  return { S, chipH, cardH, N, horiz, pitch, cs, bw: horiz ? N * S + (N - 1) * kb.gap : S, bh: horiz ? cardH : N * cardH + (N - 1) * kb.gap };
+}
+/** Historique : la nouvelle action arrive en bout de bande, les precedentes reculent d'un cran ; chacune disparait apres `len` s. */
 function kbInst(): KInst[] {
   if (kbCache) return kbCache;
   const A = kbActions(true), G = kbGeom(), res: KInst[] = [];
@@ -239,7 +253,7 @@ function kbInst(): KInst[] {
       const b = Math.min(i + j + 1 < A.length ? A[i + j + 1].T : Infinity, end);
       if (b - a < 0.02) continue;
       const [x1, y1] = slot(j), [x0, y0] = j === 0 ? enter() : slot(j - 1);
-      res.push({ key: A[i].label, icon: A[i].icon, glyph: A[i].glyph, ts: a, te: b, slide: 0.12, fi: j === 0 ? 0.1 : 0, fo: b === end ? Math.min(0.25, b - a) : 0, x0, y0, x1, y1, S: G.S, cardH: G.cardH });
+      res.push({ col: actCol(A[i]), chev: j === 0 ? 0 : j === 1 ? 1 : 2, cs: G.cs, key: A[i].label, icon: A[i].icon, glyph: A[i].glyph, ts: a, te: b, slide: 0.15, fi: j === 0 ? 0.15 : 0, fo: b === end ? Math.min(0.3, b - a) : 0, x0, y0, x1, y1, S: G.S, cardH: G.cardH });
       if (res.length >= 600) return (kbCache = res);
     }
   }
@@ -248,15 +262,24 @@ function kbInst(): KInst[] {
 function rrPath(c: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
   c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
 }
-function paintCard(c: CanvasRenderingContext2D, cx: number, cy: number, k: KInst, a: number, f: number) {
-  const S = k.S * f, ch = k.cardH * f, x = cx - S / 2, y = cy - ch / 2, r = S * 0.16, chipH = S * 0.34;
+/** Carte d'action : icone carree arrondie, bordure lumineuse coloree, badge sombre de la touche a cheval sur le bas, chevron vers l'action suivante. */
+function paintCard(c: CanvasRenderingContext2D, cx: number, cy: number, k: KInst, a: number, f: number, ca = 1) {
+  const S = k.S * f, bd = kbBd(S), x = cx - S / 2, y = cy - (k.cardH * f) / 2, r = kbRad(S), chipH = S * 0.3, ix = x + bd, iy = y + bd, is = S - 2 * bd;
   c.save(); c.globalAlpha = a;
-  rrPath(c, x, y, S, ch, r); c.fillStyle = "rgba(8,12,22,.78)"; c.fill(); c.lineWidth = 2 * f; c.strokeStyle = "rgba(255,255,255,.4)"; c.stroke();
+  c.shadowColor = k.col; c.shadowBlur = S * 0.22; rrPath(c, x, y, S, S, r); c.fillStyle = k.col; c.fill(); c.shadowBlur = 0;   // halo + bordure
+  c.save(); rrPath(c, ix, iy, is, is, r - bd); c.clip(); c.fillStyle = "#0b1020"; c.fillRect(ix, iy, is, is);
   const img = k.icon ? getImg(k.icon) : null;
-  if (img && img.complete && img.naturalWidth) { c.save(); rrPath(c, x + 3 * f, y + 3 * f, S - 6 * f, S - 6 * f, r * 0.8); c.clip(); c.drawImage(img, x + 3 * f, y + 3 * f, S - 6 * f, S - 6 * f); c.restore(); }
-  else { c.fillStyle = "#fff"; c.font = `bold ${S * 0.5}px "Segoe UI Symbol","Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.glyph, cx, y + S / 2 + 1); }
-  rrPath(c, x + S * 0.14, y + S + 3 * f, S * 0.72, chipH, chipH * 0.4); c.fillStyle = "rgba(255,255,255,.92)"; c.fill();
-  c.fillStyle = "#0b1020"; c.font = `bold ${chipH * 0.7}px "Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.key, cx, y + S + 3 * f + chipH / 2 + 1);
+  if (img && img.complete && img.naturalWidth) c.drawImage(img, ix, iy, is, is);
+  else { c.fillStyle = "#fff"; c.font = `bold ${S * (k.glyph.length > 1 ? 0.34 : 0.5)}px "Segoe UI Symbol","Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.glyph, cx, y + S / 2 + 1); }
+  c.restore();
+  const bw2 = badgeW(k.key, S), by = y + S;   // badge centre sur le bord bas de l'icone
+  rrPath(c, cx - bw2 / 2, by - chipH / 2, bw2, chipH, chipH * 0.35); c.fillStyle = "rgba(10,14,24,.94)"; c.fill(); c.lineWidth = Math.max(1, f); c.strokeStyle = "rgba(255,255,255,.28)"; c.stroke();
+  c.fillStyle = "#fff"; c.font = `bold ${chipH * 0.72}px "Segoe UI"`; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(k.key, cx, by + 1);
+  if (k.chev) {   // chevron blanc entre cette action et la suivante (la plus recente)
+    const horiz = kb.orient === "h", off = (horiz ? S + kb.gap * f : k.cardH * f + kb.gap * f) / 2, px = horiz ? cx + off : cx, py = horiz ? y + S / 2 : cy + off;
+    c.globalAlpha = a * ca; c.beginPath(); chevPts(k.cs * f, horiz).forEach(([dx, dy], i) => (i ? c.lineTo(px + dx, py + dy) : c.moveTo(px + dx, py + dy))); c.closePath();
+    c.fillStyle = "#fff"; c.strokeStyle = "rgba(8,12,22,.65)"; c.lineWidth = 1.5 * f; c.lineJoin = "round"; c.stroke(); c.fill();
+  }
   c.restore();
 }
 /** Aperçu de placement (jamais exporte) : sans touches enregistrees, on montre l'overlay avec des actions d'exemple pour pouvoir le placer et le dimensionner. */
@@ -264,7 +287,7 @@ function drawKbDemo() {
   const G = kbGeom(), f = W / OW, keys = ["Q", "W", "E", "R", "D", "F", "A", "1"];
   for (let j = 0; j < G.N; j++) {
     const x = G.horiz ? kb.x * OW + ((G.N - 1) / 2 - j) * G.pitch : kb.x * OW, y = G.horiz ? kb.y * OH : kb.y * OH + ((G.N - 1) / 2 - j) * G.pitch, key = keys[(G.N - 1 - j) % keys.length];
-    paintCard(cv, x * f, y * f, { key, icon: "", glyph: key, ts: 0, te: 0, slide: 0, fi: 0, fo: 0, x0: x, y0: y, x1: x, y1: y, S: G.S, cardH: G.cardH }, kb.opacity * 0.5, f);
+    paintCard(cv, x * f, y * f, { col: key === "D" || key === "F" ? KC.summ : key === "A" ? KC.aa : KC.spell, chev: j > 0 ? 2 : 0, cs: G.cs, key, icon: "", glyph: key, ts: 0, te: 0, slide: 0, fi: 0, fo: 0, x0: x, y0: y, x1: x, y1: y, S: G.S, cardH: G.cardH }, kb.opacity * 0.55, f);
   }
   cv.save(); cv.font = `${Math.max(10, 11 * f * 2)}px "Segoe UI"`; cv.textAlign = "center"; cv.textBaseline = "top"; cv.fillStyle = "rgba(255,255,255,.75)"; cv.shadowColor = "#000"; cv.shadowBlur = 4;
   cv.fillText("Aperçu — aucune touche enregistrée pour cette partie", kb.x * W, Math.min(H - 16, (kb.y * OH + G.bh / 2) * f + 6)); cv.restore();
@@ -277,27 +300,39 @@ function drawKb() {
     if (t < k.ts || t >= k.te) continue;
     const e = clamp((t - k.ts) / k.slide, 0, 1);
     let a = kb.opacity; if (k.fi > 0) a *= clamp((t - k.ts) / k.fi, 0, 1); if (k.fo > 0) a *= clamp((k.te - t) / k.fo, 0, 1);
-    if (a > 0.01) paintCard(cv, (k.x0 + (k.x1 - k.x0) * e) * f, (k.y0 + (k.y1 - k.y0) * e) * f, k, a, f);
+    if (a > 0.01) paintCard(cv, (k.x0 + (k.x1 - k.x0) * e) * f, (k.y0 + (k.y1 - k.y0) * e) * f, k, a, f, k.chev === 1 ? e : 1);
   }
 }
 /** Meme overlay pour l'export : fonds arrondis, touches et glissements en ASS (les icones sont incrustees par FFmpeg). */
-function kbAss(): string[] {
-  if (!kb.on || !g.inputs?.length) return [];
-  const out: string[] = [], R = Math.round, ms = (x: number) => R(x * 1000);
+function kbAssParts(): { under: string[]; over: string[] } {
+  const under: string[] = [], over: string[] = []; if (!kb.on || !g.inputs?.length) return { under, over };
+  const R = Math.round, ms = (x: number) => R(x * 1000);
   const hexA = (op: number) => R((1 - clamp(op, 0, 1)) * 255).toString(16).padStart(2, "0").toUpperCase();
+  const bgr = (h: string) => h.slice(5, 7) + h.slice(3, 5) + h.slice(1, 3);   // #RRGGBB -> BBGGRR
   const path = (w: number, h: number, r: number) => { const a = R(w), b = R(h), q = R(r); return `m ${q} 0 l ${a - q} 0 b ${a} 0 ${a} 0 ${a} ${q} l ${a} ${b - q} b ${a} ${b} ${a} ${b} ${a - q} ${b} l ${q} ${b} b 0 ${b} 0 ${b} 0 ${b - q} l 0 ${q} b 0 0 0 0 ${q} 0`; };
   for (const k of kbInst()) {
     if (k.ts >= total) continue;
-    const S = k.S, cH = k.cardH, chipH = S * 0.34, line = (txt: string) => out.push(`Dialogue: 1,${ts(k.ts)},${ts(Math.min(k.te, total))},Default,,0,0,0,,${txt}`);
-    const mv = (dx: number, dy: number) => `\\move(${R(k.x0 + dx)},${R(k.y0 + dy)},${R(k.x1 + dx)},${R(k.y1 + dy)},0,${ms(k.slide)})`, fad = `\\fad(${ms(k.fi)},${ms(k.fo)})`;
-    line(`{\\an7${mv(-S / 2, -cH / 2)}${fad}\\p1\\bord2\\shad0\\1c&H160C08&\\1a&H${hexA(0.78 * kb.opacity)}&\\3c&HFFFFFF&\\3a&H${hexA(0.4 * kb.opacity)}&}${path(S, cH, S * 0.16)}{\\p0}`);
-    const chipTop = -cH / 2 + S + 3;
-    line(`{\\an7${mv(-S / 2 + S * 0.14, chipTop)}${fad}\\p1\\bord0\\shad0\\1c&HFFFFFF&\\1a&H${hexA(0.92 * kb.opacity)}&}${path(S * 0.72, chipH, chipH * 0.4)}{\\p0}`);
-    line(`{\\an5${mv(0, chipTop + chipH / 2)}${fad}\\fnSegoe UI\\b1\\fs${R(chipH * 0.78)}\\bord0\\shad0\\1c&H20100B&\\alpha&H${hexA(kb.opacity)}&}${k.key}`);
-    if (!k.icon) line(`{\\an5${mv(0, -cH / 2 + S / 2)}${fad}\\fnSegoe UI Symbol\\b1\\fs${R(S * 0.55)}\\bord0\\shad0\\1c&HFFFFFF&\\alpha&H${hexA(kb.opacity)}&}${k.glyph}`);
+    const S = k.S, cH = k.cardH, chipH = S * 0.3, bd = kbBd(S), r = kbRad(S), op = kb.opacity, horiz = kb.orient === "h", col = bgr(k.col);
+    const put = (arr: string[], txt: string) => arr.push(`Dialogue: 1,${ts(k.ts)},${ts(Math.min(k.te, total))},Default,,0,0,0,,${txt}`);
+    const mv = (dx: number, dy: number) => `\\move(${R(k.x0 + dx)},${R(k.y0 + dy)},${R(k.x1 + dx)},${R(k.y1 + dy)},0,${ms(k.slide)})`, fad = `\\fad(${ms(k.fi)},${ms(k.fo)})`, top = -cH / 2;
+    const gl = S * 0.1;   // halo : forme plus large, floutee
+    put(under, `{\\an7${mv(-S / 2 - gl, top - gl)}${fad}\\p1\\bord0\\shad0\\blur${R(S * 0.1)}\\1c&H${col}&\\1a&H${hexA(0.55 * op)}&}${path(S + 2 * gl, S + 2 * gl, r + gl)}{\\p0}`);
+    put(under, `{\\an7${mv(-S / 2, top)}${fad}\\p1\\bord0\\shad0\\1c&H${col}&\\1a&H${hexA(op)}&}${path(S, S, r)}{\\p0}`);
+    put(under, `{\\an7${mv(-S / 2 + bd, top + bd)}${fad}\\p1\\bord0\\shad0\\1c&H20100B&\\1a&H${hexA(op)}&}${path(S - 2 * bd, S - 2 * bd, r - bd)}{\\p0}`);
+    if (!k.icon) put(under, `{\\an5${mv(0, top + S / 2)}${fad}\\fnSegoe UI Symbol\\b1\\fs${R(S * (k.glyph.length > 1 ? 0.34 : 0.5))}\\bord0\\shad0\\1c&HFFFFFF&\\alpha&H${hexA(op)}&}${k.glyph}`);
+    const bw2 = badgeW(k.key, S), by = top + S;   // badge : a cheval sur le bord bas de l'icone, au-dessus des icones incrustees
+    put(over, `{\\an7${mv(-bw2 / 2, by - chipH / 2)}${fad}\\p1\\bord1\\shad0\\1c&H180E0A&\\1a&H${hexA(0.94 * op)}&\\3c&HFFFFFF&\\3a&H${hexA(0.28 * op)}&}${path(bw2, chipH, chipH * 0.35)}{\\p0}`);
+    put(over, `{\\an5${mv(0, by)}${fad}\\fnSegoe UI\\b1\\fs${R(chipH * 0.72)}\\bord0\\shad0\\1c&HFFFFFF&\\alpha&H${hexA(op)}&}${k.key}`);
+    if (k.chev) {   // chevron vers l'action suivante ; celui du 2e cran apparait pendant le glissement
+      const off = (horiz ? S + kb.gap : cH + kb.gap) / 2, pts = chevPts(k.cs, horiz), mx = Math.min(...pts.map(p => p[0])), my = Math.min(...pts.map(p => p[1]));
+      const d = "m " + pts.map(p => `${R((p[0] - mx) * 10) / 10} ${R((p[1] - my) * 10) / 10}`).join(" l ");
+      const cx0 = horiz ? off : 0, cy0 = horiz ? top + S / 2 : cH / 2 + kb.gap / 2;
+      put(over, `{\\an7${mv(cx0 + mx, cy0 + my)}\\fad(${k.chev === 1 ? ms(k.slide) : 0},${ms(k.fo)})\\p1\\bord1.5\\shad0\\1c&HFFFFFF&\\1a&H${hexA(op)}&\\3c&H201008&\\3a&H${hexA(0.65 * op)}&}${d}{\\p0}`);
+    }
   }
-  return out;
+  return { under, over };
 }
+const kbAss = () => kbAssParts().under;
 
 /* ================= format de sortie, moniteur, panneaux ================= */
 function setAspect(a: string, init = false) {
@@ -576,7 +611,8 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true; loadActEd(); kbSel = false;
   try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
-  try { const sv = JSON.parse(localStorage.getItem("vkb") ?? "{}"); kb = { ...DEFKB, ...sv, cats: { ...DEFKB.cats, ...(sv.cats ?? {}) } }; } catch { kb = { ...DEFKB, cats: { ...DEFKB.cats } }; }
+  try { const sv = JSON.parse(localStorage.getItem("vkb") ?? "{}"); if ((sv.v ?? 1) < 2) { delete sv.gap; delete sv.dur; delete sv.hist; }   /* nouveau design : espacement, duree et nombre d'actions par defaut */
+    kb = { ...DEFKB, ...sv, cats: { ...DEFKB.cats, ...(sv.cats ?? {}) }, v: 2 }; } catch { kb = { ...DEFKB, cats: { ...DEFKB.cats } }; }
   kbSel = false; dragKb = false; kbCache = null; champSp = [];
   setAspect(localStorage.getItem("vasp") ?? "9:16", true); mz = localStorage.getItem("vmz") ?? "fit";
   const s0 = Math.max(0, g.duration ? Math.min(at, g.duration - 3) : at);
@@ -590,7 +626,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   host.innerHTML = `
   <div class="ed" id="ed">
     <header class="edbar">
-      <button class="back" id="eback" title="Retour : ferme l'éditeur">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.champion)}</small><span class="sp"></span>
+      <button class="back" id="eback" title="Retour : ferme l'éditeur">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.title || g.champion)}</small><span class="sp"></span>
       <div class="prog" id="eprog" hidden><div id="ebar"></div><span id="epct">0 %</span><button class="btn s" id="ecan">Annuler</button></div>
       <button class="btn pri" id="eexp" title="Exporter le Short en MP4 (60 fps)">Exporter</button>
     </header>
@@ -1474,7 +1510,7 @@ function panelKb(pn: HTMLElement) {
     <p class="hint">Glisse un bloc pour le déplacer, ses bords pour régler début et fin. Suppr efface la sélection.</p></div>
     ${row("Orientation", `<div class="seg" id="kbo"><button data-o="h" class="${kb.orient === "h" ? "on" : ""}">Horizontal</button><button data-o="v" class="${kb.orient === "v" ? "on" : ""}">Vertical</button></div>`)}
     ${row(`Échelle : <b>${kb.scale} %</b>`, `<input type="range" data-k="scale" min="40" max="250" value="${kb.scale}">`)}
-    ${row(`Espacement : <b>${kb.gap} px</b>`, `<input type="range" data-k="gap" min="0" max="60" value="${kb.gap}">`)}
+    ${row(`Espacement : <b>${kb.gap} px</b>`, `<input type="range" data-k="gap" min="10" max="80" value="${kb.gap}">`)}
     ${row(`Position horizontale : <b>${Math.round(kb.x * 100)} %</b>`, `<input type="range" data-k="x" min="3" max="97" value="${Math.round(kb.x * 100)}">`)}
     ${row(`Position verticale : <b>${Math.round(kb.y * 100)} %</b>`, `<input type="range" data-k="y" min="3" max="97" value="${Math.round(kb.y * 100)}">`)}
     ${row(`Opacité : <b>${Math.round(kb.opacity * 100)} %</b>`, `<input type="range" data-k="opacity" min="20" max="100" value="${Math.round(kb.opacity * 100)}">`)}
@@ -1625,10 +1661,15 @@ function buildAss(): string | null {
     else w.forEach((_, i) => ev(at(i), i === w.length - 1 ? c.e : at(i + 1), w.map((x, j) => j === i ? `{\\c&H${bgr(style.hl)}&}${x}{\\c&H${bgr(style.color)}&}` : x).join(" ")));
   }
   for (const t of tl) ev(t.s, t.e, t.t.replace(/[{}\\]/g, ""), `{\\an5\\pos(${Math.round(t.x * OW)},${Math.round(t.y * OH)})\\fs${t.size}\\c&H${bgr(t.color)}&\\fad(150,150)}`);
+  return assDoc([...out, ...kbl]);
+}
+/** Dessus de l'overlay d'actions (badges de touches, chevrons) : 2e passe ASS, appliquee apres les icones. */
+function buildAssTop(): string | null { const o = kbAssParts().over; return o.length ? assDoc(o) : null; }
+function assDoc(lines: string[]): string {
   return `[Script Info]\nScriptType: v4.00+\nPlayResX: ${OW}\nPlayResY: ${OH}\nWrapStyle: 0\n\n[V4+ Styles]\n` +
     `Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n` +
     `Style: Default,${style.font},${style.size},&H00${bgr(style.color)},&H00${bgr(style.color)},&H00${bgr(style.outline)},&H99000000,-1,0,0,0,100,100,0,0,1,${style.outlineW},${style.shadow},5,80,80,0,1\n\n` +
-    `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${[...out, ...kbl].join("\n")}\n`;
+    `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${lines.join("\n")}\n`;
 }
 
 /* ================= export ================= */
@@ -1648,10 +1689,10 @@ async function exportNow() {
     const stickers = await Promise.all(stks.map(async s => ({ png: await emojiPng(s.emoji), x: s.x, y: s.y, w: s.size, start: s.s, end: s.e })));
     const ki = kb.on ? kbInst().filter(k => k.icon && k.ts < total) : [];
     const kbIcons = [...new Set(ki.map(k => k.icon))].map(u => ({ id: u, url: u }));
-    const kbOut = ki.map(k => ({ icon: k.icon, x0: k.x0, y0: k.y0 - k.cardH / 2 + k.S / 2, x1: k.x1, y1: k.y1 - k.cardH / 2 + k.S / 2, ts: k.ts, te: Math.min(k.te, total), slide: k.slide, fi: k.fi, fo: k.fo, size: k.S - 6, opacity: kb.opacity }));
+    const kbOut = ki.map(k => ({ icon: k.icon, x0: k.x0, y0: k.y0 - k.cardH / 2 + k.S / 2, x1: k.x1, y1: k.y1 - k.cardH / 2 + k.S / 2, ts: k.ts, te: Math.min(k.te, total), slide: k.slide, fi: k.fi, fo: k.fo, size: Math.round(k.S - 2 * kbBd(k.S)), r: kbRad(k.S) - kbBd(k.S), opacity: kb.opacity }));
     const spec = {
       kb_icons: kbIcons, kb: kbOut,
-      video: g.video, out_w: OW, out_h: OH, fg_rect: rects.gameplay, bg_rect: rects.background, bg_crop: bgCrop, blur_sigma: blurSigma, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(),
+      video: g.video, out_w: OW, out_h: OH, fg_rect: rects.gameplay, bg_rect: rects.background, bg_crop: bgCrop, blur_sigma: blurSigma, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(), ass_top: buildAssTop(),
       segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd })),
       main_vol: mainVol, stickers,
       audios: auds.map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),

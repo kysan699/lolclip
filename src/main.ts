@@ -1,4 +1,4 @@
-import { confirmDialog, contextMenu } from "./dialog";
+import { confirmDialog, contextMenu, inlineRename } from "./dialog";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openEditor, closeEditor, isEditorOpen, EdGame } from "./editor";
@@ -7,7 +7,7 @@ import "./style.css";
 
 type Kind = "kill" | "death" | "assist" | "dragon" | "baron" | "herald" | "turret" | "inhibitor" | "multikill";
 interface Ev { kind: Kind; game_time: number; video_time: number; mine: boolean; detail?: string | null; killer?: string | null; victim?: string | null }
-interface Game { id: string; video: string; started_at: number; duration: number; champion: string;
+interface Game { title?: string | null; id: string; video: string; started_at: number; duration: number; champion: string;
   kills: number; deaths: number; assists: number; result?: string | null; events: Ev[];
   players?: { name: string; champion: string; team: string }[]; my_team?: string | null }
 interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean }
@@ -100,11 +100,11 @@ function renderGames() {
     <div class="rows">${games.map(g => `
       <div class="row ${rc(g)}" role="button" tabindex="0" data-id="${esc(g.id)}">
         <span class="bar"></span>${avatar(g)}
-        <span class="name"><b>${esc(g.champion)}</b><small>${when(g.started_at)}</small></span>
+        <span class="name"><b title="Double-clic pour renommer">${esc(gname(g))}</b><small>${when(g.started_at)}${g.title ? " · " + esc(g.champion) : ""}</small></span>
         <span class="res ${rc(g)}">${rt(g)}</span>
         <span class="n right">${fmt(g.duration)}</span>
         <span class="kda right">${g.kills} / ${g.deaths} / ${g.assists}<small>${g.events.filter(e => e.kind === "kill").length} kills</small></span>
-        <button class="del" title="Supprimer la partie" aria-label="Supprimer la partie">${TRASH}</button>
+        ${ACTS("la partie")}
       </div>`).join("")}</div>`;
   fixImgs(pg);
   pg.querySelectorAll<HTMLElement>(".row").forEach(r => {
@@ -113,11 +113,51 @@ function renderGames() {
     r.onkeydown = e => { if (e.key === "Enter" && e.target === r) openGame(g); };
     r.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDelete(g); };
     r.addEventListener("keydown", e => { if (e.key === "Delete" && e.target === r) askDelete(g); });
-    r.oncontextmenu = e => contextMenu(e, [{ label: "Ouvrir", run: () => openGame(g) }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
+    wireRename(r, () => renameGameUi(r, g));
+    r.oncontextmenu = e => contextMenu(e, [{ label: "Ouvrir", run: () => openGame(g) }, { label: "Renommer", run: () => renameGameUi(r, g) }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
   });
 }
 
+const PENCIL = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17z M14.5 7.5l3 3"/></svg>';
+/** Crayon (renommer) + poubelle (supprimer), visibles au survol. */
+const ACTS = (what: string) => `<span class="racts"><button class="edt" title="Renommer ${what} (F2)" aria-label="Renommer ${what}">${PENCIL}</button><button class="del" title="Supprimer ${what}" aria-label="Supprimer ${what}">${TRASH}</button></span>`;
+const gname = (g: { title?: string | null; champion: string }) => g.title || g.champion;
+const stem = (n: string) => n.replace(/\.mp4$/i, "");
+const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const TRASH = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
+
+/* ---- Renommage (crayon, double-clic sur le titre, clic droit, F2) ---- */
+/** Les retouches d'editeur d'un clip sont rangees sous son nom de fichier : on les suit quand il change. */
+function moveEdits(from: string, to: string) {
+  for (const p of ["vcomp:", "vacts:"]) { const v = localStorage.getItem(p + from); if (v !== null) { localStorage.setItem(p + to, v); localStorage.removeItem(p + from); } }
+}
+/** Une partie garde son fichier `game_<n>.mp4` ; seul son titre (metadonnee) change. Nom vide = nom du champion. */
+function renameGameUi(row: HTMLElement, g: Game) {
+  const host = row.querySelector<HTMLElement>(".name b"); if (!host) return;
+  inlineRename(host, gname(g), async v => {
+    try { await invoke("rename_game", { id: g.id, title: v }); g.title = v || null; toast(v ? "Partie renommée" : "Nom d'origine rétabli"); setTimeout(repaint, 0); return gname(g); }
+    catch (e) { toast("Renommage impossible : " + String(e)); throw e; }
+  }, { max: 80 });
+}
+/** Un clip est renomme pour de bon (fichier .mp4). */
+function renameClipUi(row: HTMLElement, c: ClipInfo) {
+  const host = row.querySelector<HTMLElement>(".name b"); if (!host) return;
+  inlineRename(host, stem(c.name), async v => {
+    try {
+      const np = await invoke<string>("rename_clip", { path: c.path, newName: v }), nn = fileName(np);
+      moveEdits(c.name, nn); c.path = np; c.name = nn; toast("Clip renommé"); setTimeout(repaint, 0); return stem(nn);
+    } catch (e) { toast("Renommage impossible : " + String(e)); throw e; }
+  });
+}
+/** Branche le crayon, le double-clic sur le titre et la touche F2 d'une ligne. */
+function wireRename(row: HTMLElement, start: () => void) {
+  const ttl = row.querySelector<HTMLElement>(".name b")!; let t = 0;
+  row.querySelector<HTMLElement>(".edt")!.onclick = e => { e.stopPropagation(); start(); };
+  // un clic sur le titre ouvre la ligne apres un court delai : un double-clic l'annule et lance le renommage
+  ttl.onclick = e => { e.stopPropagation(); clearTimeout(t); t = window.setTimeout(() => row.onclick?.call(row, new PointerEvent("click")), 260); };
+  ttl.ondblclick = e => { e.stopPropagation(); clearTimeout(t); start(); };
+  row.addEventListener("keydown", e => { if (e.key === "F2" && e.target === row) { e.preventDefault(); start(); } });
+}
 
 /* ---- Suppression (confirmation, puis fichier efface ; l'interface se met a jour aussitot) ---- */
 /** Oublie les retouches d'editeur d'une video supprimee (composition, actions). */
@@ -128,7 +168,7 @@ function repaint() {
 }
 async function askDelete(g: Game) {
   const r = await confirmDialog({
-    title: "Supprimer cette partie ?", body: `<b>${esc(g.champion)}</b> · ${when(g.started_at)} · ${g.kills} / ${g.deaths} / ${g.assists}`,
+    title: "Supprimer cette partie ?", body: `<b>${esc(gname(g))}</b> · ${when(g.started_at)} · ${g.kills} / ${g.deaths} / ${g.assists}`,
     note: "La vidéo et ses moments forts seront effacés définitivement du disque. Les clips déjà créés sont conservés.",
   });
   if (!r.ok) return;
@@ -137,7 +177,7 @@ async function askDelete(g: Game) {
 }
 async function askDeleteClip(c: ClipInfo) {
   const r = await confirmDialog({
-    title: c.short ? "Supprimer ce short ?" : "Supprimer ce clip ?", body: `<b>${esc(c.name)}</b> · ${when(c.created)} · ${mo(c.size)}`,
+    title: c.short ? "Supprimer ce short ?" : "Supprimer ce clip ?", body: `<b>${esc(stem(c.name))}</b> · ${when(c.created)} · ${mo(c.size)}`,
     note: "Le fichier sera effacé définitivement du disque. La partie d'origine n'est pas touchée.",
   });
   if (!r.ok) return;
@@ -179,7 +219,7 @@ function openGame(g: Game) {
       <span class="sp"></span><button class="btn s" id="go${w}">Aller au point</button><button class="btn s" id="set${w}">Définir ici (${w === "in" ? "I" : "O"})</button></div>`;
   pg.innerHTML = `
     <button class="back" id="back">← Retour aux parties</button>
-    <div class="head">${avatar(g, "sm")}<h1>${esc(g.champion)}</h1>
+    <div class="head">${avatar(g, "sm")}<h1 title="Double-clic pour renommer">${esc(gname(g))}</h1>
       <span class="kda">${g.kills} / ${g.deaths} / ${g.assists}</span><span class="res ${rc(g)}">${rt(g)}</span></div>
     <div class="detail">
       <section>
@@ -218,6 +258,13 @@ function openGame(g: Game) {
       <aside class="evs" id="evs"></aside>
     </div>`;
   fixImgs(pg);
+  {
+    const h1 = pg.querySelector<HTMLElement>(".head h1");
+    if (h1) h1.ondblclick = () => inlineRename(h1, gname(g), async v => {
+      try { await invoke("rename_game", { id: g.id, title: v }); g.title = v || null; toast(v ? "Partie renommée" : "Nom d'origine rétabli"); return gname(g); }
+      catch (e) { toast("Renommage impossible : " + String(e)); throw e; }
+    }, { max: 80 });
+  }
   $("#back").onclick = () => go("games");
 
   v = $<HTMLVideoElement>("#v");
@@ -408,11 +455,11 @@ function renderClips() {
   const pg = $("#page");
   pg.innerHTML = `<h1>Tes clips</h1><p class="sub">Les clips créés depuis tes parties.</p>` + (clips.length
     ? `<div class="rows">${clips.map((c, i) => `
-        <div class="row clip" role="button" tabindex="0" data-i="${i}" style="grid-template-columns:4px 1fr 110px 90px 36px">
+        <div class="row clip" role="button" tabindex="0" data-i="${i}" style="grid-template-columns:4px 1fr 110px 90px 70px">
           <span class="bar" style="background:var(--ac)"></span>
-          <span class="name"><b>${esc(c.name)}</b><small>${when(c.created)}${c.short ? " · Short 9:16" : ""}</small></span>
+          <span class="name"><b title="Double-clic pour renommer">${esc(stem(c.name))}</b><small>${when(c.created)}${c.short ? " · Short 9:16" : ""}</small></span>
           <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Lire</span>
-          <button class="del" title="Supprimer le clip" aria-label="Supprimer le clip">${TRASH}</button>
+          ${ACTS("le clip")}
         </div>`).join("")}</div>`
     : `<div class="empty"><b>Pas encore de clip</b>Ouvre une partie, puis clique sur « Clip » à côté d'un moment fort.</div>`);
   pg.querySelectorAll<HTMLElement>(".row.clip").forEach(r => {
@@ -420,7 +467,8 @@ function renderClips() {
     r.onclick = () => playClip(c);
     r.onkeydown = e => { if (e.target !== r) return; if (e.key === "Enter") playClip(c); else if (e.key === "Delete") askDeleteClip(c); };
     r.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDeleteClip(c); };
-    r.oncontextmenu = e => contextMenu(e, [{ label: "Lire", run: () => playClip(c) }, { label: "Afficher le fichier", run: () => void invoke("reveal", { path: c.path }) }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
+    wireRename(r, () => renameClipUi(r, c));
+    r.oncontextmenu = e => contextMenu(e, [{ label: "Lire", run: () => playClip(c) }, { label: "Renommer", run: () => renameClipUi(r, c) }, { label: "Afficher le fichier", run: () => void invoke("reveal", { path: c.path }) }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
   });
 }
 function playClip(c: ClipInfo) {
@@ -446,28 +494,29 @@ async function renderEditorHome() {
     <p class="sub">Choisis une vidéo : elle s'ouvre dans l'éditeur 9:16 (recadrage, sous-titres, export TikTok / Shorts / Reels).</p>
     <h3 class="sec">Clips (${src.length})</h3>
     ${src.length ? `<div class="rows">${src.map((c, i) => `
-      <div class="row" role="button" tabindex="0" data-c="${i}" style="grid-template-columns:4px 1fr 100px 90px 36px">
+      <div class="row" role="button" tabindex="0" data-c="${i}" style="grid-template-columns:4px 1fr 100px 90px 70px">
         <span class="bar" style="background:var(--ac)"></span>
-        <span class="name"><b>${esc(c.name)}</b><small>${when(c.created)}</small></span>
+        <span class="name"><b title="Double-clic pour renommer">${esc(stem(c.name))}</b><small>${when(c.created)}</small></span>
         <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Éditer</span>
-        <button class="del" title="Supprimer le clip" aria-label="Supprimer le clip">${TRASH}</button>
+        ${ACTS("le clip")}
       </div>`).join("")}</div>` : `<p class="hint">Aucun clip. Crée-en depuis une partie : il apparaîtra ici automatiquement.</p>`}
     <h3 class="sec">Parties enregistrées (${games.length})</h3>
     ${games.length ? `<div class="rows">${games.map((g, i) => `
-      <div class="row ${rc(g)}" role="button" tabindex="0" data-g="${i}" style="grid-template-columns:4px 48px 1fr 100px 90px 36px">
+      <div class="row ${rc(g)}" role="button" tabindex="0" data-g="${i}" style="grid-template-columns:4px 48px 1fr 100px 90px 70px">
         <span class="bar"></span>${avatar(g)}
-        <span class="name"><b>${esc(g.champion)}</b><small>${when(g.started_at)}</small></span>
+        <span class="name"><b title="Double-clic pour renommer">${esc(gname(g))}</b><small>${when(g.started_at)}${g.title ? " · " + esc(g.champion) : ""}</small></span>
         <span class="right">${fmt(g.duration)}</span><span class="right" style="color:var(--ac2)">Éditer</span>
-        <button class="del" title="Supprimer la partie" aria-label="Supprimer la partie">${TRASH}</button>
+        ${ACTS("la partie")}
       </div>`).join("")}</div>` : `<p class="hint">Aucune partie enregistrée pour l'instant.</p>`}`;
   fixImgs(pg);
   pg.querySelectorAll<HTMLElement>("[data-c]").forEach(b => {
     const c = src[+b.dataset.c!];
-    const edit = () => openEditor({ id: c.name, video: c.path, duration: 0, champion: c.name, events: [] } as EdGame, ctx, 0);
+    const edit = () => openEditor({ id: c.name, video: c.path, duration: 0, champion: stem(c.name), events: [] } as EdGame, ctx, 0);
     b.onclick = edit;
     b.onkeydown = e => { if (e.target !== b) return; if (e.key === "Enter") edit(); else if (e.key === "Delete") askDeleteClip(c); };
     b.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDeleteClip(c); };
-    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
+    wireRename(b, () => renameClipUi(b, c));
+    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "Renommer", run: () => renameClipUi(b, c) }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
   });
   pg.querySelectorAll<HTMLElement>("[data-g]").forEach(b => {
     const g = games[+b.dataset.g!], k = g.events.find(e => e.mine && e.kind === "kill");
@@ -475,7 +524,8 @@ async function renderEditorHome() {
     b.onclick = edit;
     b.onkeydown = e => { if (e.target !== b) return; if (e.key === "Enter") edit(); else if (e.key === "Delete") askDelete(g); };
     b.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDelete(g); };
-    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
+    wireRename(b, () => renameGameUi(b, g));
+    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "Renommer", run: () => renameGameUi(b, g) }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
   });
 }
 

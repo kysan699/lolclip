@@ -55,3 +55,31 @@ export function contextMenu(e: MouseEvent, items: MenuItem[]) {
   m.querySelectorAll<HTMLElement>("button").forEach(b => (b.onclick = () => { const it = items[+b.dataset.i!]; close(); it.run(); }));
   m.querySelector<HTMLElement>("button")?.focus();
 }
+
+/**
+ * Renommage « sur place » : le titre `host` devient un champ de saisie.
+ * Entree = valider, Echap = annuler, perte du focus = valider (comme l'Explorateur Windows).
+ * `commit` effectue le renommage et renvoie le texte a afficher ; s'il echoue (il doit alors prevenir l'utilisateur), l'ancien titre est restaure.
+ */
+export function inlineRename(host: HTMLElement, current: string, commit: (v: string) => Promise<string | void>, opts: { max?: number } = {}) {
+  if (host.querySelector("input")) return;
+  const old = host.innerHTML, inp = document.createElement("input");
+  inp.className = "rn"; inp.type = "text"; inp.value = current; inp.maxLength = opts.max ?? 100; inp.spellcheck = false; inp.setAttribute("aria-label", "Nouveau nom");
+  host.textContent = ""; host.appendChild(inp);
+  let done = false;
+  const restore = () => { host.innerHTML = old; };
+  const finish = async (ok: boolean) => {
+    if (done) return; done = true;
+    const v = inp.value.trim();
+    if (!ok || v === current.trim()) { restore(); return; }
+    inp.disabled = true;
+    try { const shown = await commit(v); host.textContent = typeof shown === "string" ? shown : v; } catch { restore(); }
+  };
+  for (const ev of ["click", "dblclick", "pointerdown", "mousedown"]) inp.addEventListener(ev, e => e.stopPropagation());   // ne pas ouvrir la ligne
+  inp.addEventListener("keydown", e => {
+    e.stopPropagation();
+    if (e.key === "Enter") { e.preventDefault(); void finish(true); } else if (e.key === "Escape") { e.preventDefault(); void finish(false); }
+  });
+  inp.addEventListener("blur", () => void finish(true));
+  inp.focus(); inp.select();
+}

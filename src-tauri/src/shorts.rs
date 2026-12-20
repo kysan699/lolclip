@@ -70,6 +70,8 @@ pub struct KbIcon { pub id: String, pub url: String }
 pub struct KbInst {
     pub icon: String, pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64,
     pub ts: f64, pub te: f64, pub slide: f64, pub fi: f64, pub fo: f64, pub size: f64, pub opacity: f64,
+    /// Rayon des coins de l'icone (px de sortie) : 0 = coins carres.
+    #[serde(default)] pub r: f64,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +89,7 @@ pub struct ShortSpec {
     pub pip_top: bool,
     pub pip_ratio: f64,
     pub ass: Option<String>,   // sous-titres + textes (ASS), temps = temps de la timeline de sortie
+    #[serde(default)] pub ass_top: Option<String>,   // dessus de l'overlay d'actions (badges, chevrons) : applique apres les icones
     pub segs: Vec<SegSpec>,
     pub main_vol: f64,
     pub audios: Vec<AudioSpec>,
@@ -305,11 +308,16 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
         if insts.is_empty() { continue; }
         let idx = n + m + oc + sc + pos;
         let size = insts[0].size.clamp(16.0, 600.0).round();
+        // coins arrondis : masque alpha anti-crenele applique une seule fois a l'icone (avant la duplication par apparition)
+        let rad = insts[0].r.clamp(0.0, size / 2.0);
+        let round = if rad > 0.5 {
+            format!(",format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*clip({rad:.2}-hypot(max(abs(X-W/2+0.5)-({half:.2}-{rad:.2}),0),max(abs(Y-H/2+0.5)-({half:.2}-{rad:.2}),0))+0.5,0,1)',format=rgba", half = size / 2.0)
+        } else { String::new() };
         if insts.len() == 1 {
-            parts.push(format!("[{idx}:v]scale={size:.0}:{size:.0},format=rgba[kb{pos}_0]"));
+            parts.push(format!("[{idx}:v]scale={size:.0}:{size:.0}:flags=lanczos,format=rgba{round}[kb{pos}_0]"));
         } else {
             let outs: String = (0..insts.len()).map(|j| format!("[kb{pos}_{j}]")).collect();
-            parts.push(format!("[{idx}:v]scale={size:.0}:{size:.0},format=rgba,split={}{outs}", insts.len()));
+            parts.push(format!("[{idx}:v]scale={size:.0}:{size:.0}:flags=lanczos,format=rgba{round},split={}{outs}", insts.len()));
         }
         for (j, k) in insts.iter().enumerate() {
             let mut chain: Vec<String> = Vec::new();
@@ -323,6 +331,12 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
                 "[{vl}][kbx{pos}_{j}]overlay=x='{x0:.1}+({x1:.1}-{x0:.1})*min(1,max(0,(t-{ts:.3})/{sl:.3}))-w/2':y='{y0:.1}+({y1:.1}-{y0:.1})*min(1,max(0,(t-{ts:.3})/{sl:.3}))-h/2':enable='between(t,{ts:.3},{te:.3})'[kbo{pos}_{j}]"));
             vl = format!("kbo{pos}_{j}");
         }
+    }
+    // --- dessus de l'overlay d'actions : badges de touches et chevrons, par-dessus les icones ---
+    if let Some(a) = spec.ass_top.as_ref().filter(|a| !a.trim().is_empty()) {
+        std::fs::write(tmp.join("kbtop.ass"), a).map_err(|e| e.to_string())?;
+        parts.push(format!("[{vl}]ass=kbtop.ass[vkt]"));
+        vl = "vkt".into();
     }
     // --- stickers ---
     for (k, st) in spec.stickers.iter().enumerate() {
@@ -392,7 +406,8 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
         cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{total:.3}"), "-i"]).arg(format!("stk{k}.png"));
     }
     for (_, p) in &kb_in {
-        cmd.args(["-loop", "1", "-framerate", "60", "-t", &format!("{total:.3}"), "-i"]).arg(p);
+        // 20 i/s suffisent pour les icones (le glissement est calcule par image de sortie) et divisent par 3 le cout du masque arrondi
+        cmd.args(["-loop", "1", "-framerate", "20", "-t", &format!("{total:.3}"), "-i"]).arg(p);
     }
     cmd.arg("-filter_complex").arg(parts.join(";"))
         .args(["-map", "[v]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])

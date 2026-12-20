@@ -116,6 +116,7 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
     let duration = rec.stop().await?;
     recorder::finalize(&video).await;
     let meta = GameMeta {
+        title: None,
         id: id.clone(), video: video.to_string_lossy().into_owned(), started_at, duration,
         champion: snap.champion, kills: snap.kills, deaths: snap.deaths, assists: snap.assists,
         result, events, players, my_team, inputs, loadout, hp_log,

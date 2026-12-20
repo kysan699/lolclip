@@ -26,7 +26,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::open_window(app)))
         .invoke_handler(tauri::generate_handler![
             library::list_games, library::list_clips, library::get_auto, library::set_auto,
-            library::delete_game, library::delete_clip, library::delete_media, shorts::render_vertical, shorts::cancel_export, shorts::detect_peaks, library::get_settings, library::set_settings, library::get_status,
+            library::delete_game, library::delete_clip, library::rename_game, library::rename_clip, library::delete_media, shorts::render_vertical, shorts::cancel_export, shorts::detect_peaks, library::get_settings, library::set_settings, library::get_status,
             clip::export_clip, clip::reveal
         ])
         .setup(|app| {

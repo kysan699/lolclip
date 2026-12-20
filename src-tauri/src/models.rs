@@ -23,6 +23,9 @@ pub struct PlayerInfo { pub name: String, pub champion: String, pub team: String
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct GameMeta {
     pub id: String,
+    /// Nom donne par l'utilisateur (le fichier garde son identifiant `game_<n>` : rien ne devient orphelin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub video: String,
     pub started_at: u64,
     pub duration: f64,
