@@ -84,3 +84,8 @@ TRANSITIONS (étape 3)
   changer la durée (±0,1 s) ou supprimer la transition.
 - Glisse la poignée droite du badge pour régler la durée. Elle est bornée à la moitié de la plus courte des deux séquences voisines (max 1,5 s).
 - Badge gris = transition inactive (séquences trop courtes ou désactivées). L'aperçu est approché ; l'export utilise le vrai rendu.
+
+ZOOM DYNAMIQUE ET SPOTLIGHT (étape 4)
+- Clic droit sur une séquence : Ajouter / Supprimer un zoom dynamique, Ajouter / Supprimer un spotlight (annulable avec Ctrl+Z).
+- Réglages précis dans l'onglet Séquences : zoom début/fin, point focal, easing ; position, rayon, assombrissement et bords du spotlight.
+- Badges ⌕ (zoom) et ◉ (spotlight) sur le clip. La vue reste toujours dans l'image, même zoom 4× avec le point focal au bord.

@@ -46,7 +46,37 @@ fn full_crop() -> Box4 { Box4 { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }
 #[derive(Deserialize)]
 pub struct SegSpec { pub start: f64, pub end: f64, pub speed: f64, pub zoom: f64, pub anim: bool, pub tr: String, pub trd: f64,
     /// Sequence desactivee : image noire et silence, la duree est conservee.
-    #[serde(default)] pub off: bool }
+    #[serde(default)] pub off: bool,
+    /// Zoom dynamique (Ken Burns) et spotlight : optionnels, toujours reassaini par `Zf::clamped` / `Sp::clamped`.
+    #[serde(default)] pub zf: Option<Zf>,
+    #[serde(default)] pub sp: Option<Sp> }
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Zf { pub z0: f64, pub z1: f64, pub fx: f64, pub fy: f64, #[serde(default)] pub ease: String }
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Sp { pub x: f64, pub y: f64, pub r: f64, pub dim: f64, pub feather: f64 }
+
+fn fin01(v: f64, d: f64) -> f64 { if v.is_finite() { v.clamp(0.0, 1.0) } else { d } }
+impl Zf {
+    /// Zoom >= 1 (max 4), point focal dans 0..=1, easing "lin" ou "io" (defaut).
+    pub fn clamped(&self) -> Zf {
+        let z = |v: f64, d: f64| if v.is_finite() { v.clamp(1.0, 4.0) } else { d };
+        Zf { z0: z(self.z0, 1.0), z1: z(self.z1, 1.0), fx: fin01(self.fx, 0.5), fy: fin01(self.fy, 0.5), ease: if self.ease == "lin" { "lin".into() } else { "io".into() } }
+    }
+    /// Fenetre source normalisee (x, y, w) a l'avancement u (0..1) : toujours incluse dans l'image. Miroir de `zoomRect` (focus.ts).
+    pub fn rect(&self, u: f64) -> (f64, f64, f64) {
+        let c = self.clamped(); let u = fin01(u, 0.0);
+        let e = if c.ease == "lin" { u } else { u * u * (3.0 - 2.0 * u) };
+        let w = 1.0 / (c.z0 + (c.z1 - c.z0) * e).max(1.0);
+        ((c.fx - w / 2.0).clamp(0.0, 1.0 - w), (c.fy - w / 2.0).clamp(0.0, 1.0 - w), w)
+    }
+}
+impl Sp {
+    pub fn clamped(&self) -> Sp {
+        Sp { x: fin01(self.x, 0.5), y: fin01(self.y, 0.5), r: if self.r.is_finite() { self.r.clamp(0.02, 1.0) } else { 0.25 },
+             dim: if self.dim.is_finite() { self.dim.clamp(0.0, 0.95) } else { 0.6 }, feather: fin01(self.feather, 0.4) }
+    }
+}
 
 #[derive(Deserialize)]
 pub struct AudioSpec {
@@ -152,7 +182,14 @@ fn composite(s: &ShortSpec, i: usize) -> Result<String, String> {
 /// Video d'une sequence : mise en page, vitesse, zoom (fixe ou anime), 60 fps -> [sv{i}].
 fn seg_video(s: &ShortSpec, i: usize, g: &SegSpec, len: f64) -> Result<String, String> {
     let mut f = format!("{};[c{i}]setpts=(PTS-STARTPTS)/{:.4},fps=60", composite(s, i)?, g.speed);
-    if g.zoom > 1.001 {
+    if let Some(z) = &g.zf {
+        // zoom dynamique : z(u) et fenetre bornee dans l'image ; u = avancement sur la sequence (60 i/s)
+        let z = z.clamped();
+        let u = format!("min(1,on/{:.1})", (len * 60.0).max(1.0));
+        let e = if z.ease == "lin" { u.clone() } else { format!("({u})*({u})*(3-2*({u}))") };
+        f += &format!(",zoompan=z='max(1,{:.4}+({:.4})*({e}))':x='clip({:.4}*iw-iw/zoom/2,0,iw-iw/zoom)':y='clip({:.4}*ih-ih/zoom/2,0,ih-ih/zoom)':d=1:s={}x{}:fps=60",
+                      z.z0, z.z1 - z.z0, z.fx, z.fy, s.out_w, s.out_h);
+    } else if g.zoom > 1.001 {
         if g.anim {
             // zoom progressif de x1 vers x{zoom} sur toute la sequence (centre du cadre)
             f += &format!(",zoompan=z='1+({:.4}-1)*min(1,on/{:.1})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={}x{}:fps=60",
@@ -161,6 +198,12 @@ fn seg_video(s: &ShortSpec, i: usize, g: &SegSpec, len: f64) -> Result<String, S
             // punch-in fixe
             f += &format!(",crop=w=trunc({ow}/{z:.4}/2)*2:h=trunc({oh}/{z:.4}/2)*2,scale={ow}:{oh}:flags=lanczos", z = g.zoom, ow = s.out_w, oh = s.out_h);
         }
+    }
+    if let (Some(sp), false) = (&g.sp, g.off) {
+        // spotlight : assombrissement progressif hors du disque (luma x m, chroma vers 128), memes rayons que l'apercu
+        let sp = sp.clamped(); let (rin, rout) = (sp.r * (1.0 - sp.feather), sp.r);
+        let m = format!("(1-{:.3}*clip((hypot(X/W-{:.4},(Y-{:.4}*H)/W)-{:.4})/max({:.4},0.001),0,1))", sp.dim, sp.x, sp.y, rin, rout - rin);
+        f += &format!(",format=yuv420p,geq=lum='lum(X,Y)*{m}':cb='128+(cb(X,Y)-128)*{m}':cr='128+(cr(X,Y)-128)*{m}'");
     }
     if g.off { f += ",drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill"; }
     f += &format!(",format=yuv420p,setsar=1[sv{i}]");
@@ -334,6 +377,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     let segs: Vec<SegSpec> = spec.segs.iter().map(|g| SegSpec {
         start: g.start.max(0.0), end: g.end, speed: g.speed.clamp(0.25, 4.0), zoom: g.zoom.clamp(1.0, 2.5),
         anim: g.anim, tr: g.tr.clone(), trd: g.trd.clamp(0.0, 1.5), off: g.off,
+        zf: g.zf.as_ref().map(Zf::clamped), sp: g.sp.as_ref().map(Sp::clamped),
     }).collect();
     if segs.iter().any(|g| !(g.end - g.start >= 0.2 && g.end - g.start <= 180.0)) { return Err("Sequence invalide".into()); }
     for a in &spec.audios {
@@ -621,6 +665,22 @@ mod tests_trans {
         assert_eq!(clamp_trd(f64::NAN, 5.0, 5.0), 0.0);
         assert_eq!(clamp_trd(-1.0, 5.0, 5.0), 0.0);
         assert_eq!(clamp_trd(0.5, 0.0, 5.0), 0.0);
+    }
+    #[test]
+    fn zoom_dynamique_borne() {
+        let z = Zf { z0: 1.0, z1: 2.0, fx: 1.0, fy: 0.0, ease: "lin".into() };
+        let (x, y, w) = z.rect(1.0);
+        assert!((w - 0.5).abs() < 1e-9 && (x - 0.5).abs() < 1e-9 && y == 0.0);          // focal au bord : la vue reste dans l'image
+        assert!(x + w <= 1.0 + 1e-9);
+        let bad = Zf { z0: f64::NAN, z1: 0.2, fx: 9.0, fy: -3.0, ease: "?".into() }.clamped();
+        assert_eq!((bad.z0, bad.z1, bad.fx, bad.fy, bad.ease.as_str()), (1.0, 1.0, 1.0, 0.0, "io"));
+        let io = Zf { z0: 1.0, z1: 2.0, fx: 0.5, fy: 0.5, ease: "io".into() };
+        assert!(io.rect(0.25).2 > 1.0 / 1.25);                                          // ease-in-out : demarrage plus lent que lineaire
+    }
+    #[test]
+    fn spotlight_borne() {
+        let s = Sp { x: 2.0, y: -1.0, r: 0.0, dim: 5.0, feather: f64::NAN }.clamped();
+        assert_eq!((s.x, s.y, s.r, s.dim, s.feather), (1.0, 0.0, 0.02, 0.95, 0.4));
     }
     #[test]
     fn slides_connus() {

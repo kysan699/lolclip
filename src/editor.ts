@@ -5,6 +5,7 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { label, LEv, LGame } from "./labels";
 import { confirmDialog, contextMenu } from "./dialog";
+import { Zf, Sp, clampZf, clampSp, zoomRect, spotRadii } from "./focus";
 import { clampTrd, canTransition, trState, TR_ESSENTIAL, TR_MAX } from "./transition";
 
 export interface EdGame extends LGame {
@@ -15,7 +16,7 @@ export interface EdGame extends LGame {
 }
 export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
 interface Box { x: number; y: number; w: number; h: number }
-interface Seg { off?: boolean; s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
+interface Seg { zf?: Zf; sp?: Sp; off?: boolean; s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
 interface Cap { off?: boolean; s: number; e: number; t: string }
 interface Aud { off?: boolean; path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
 interface Ovl { off?: boolean; path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
@@ -677,6 +678,16 @@ function trItems(i: number): { label: string; hint?: string; danger?: boolean; d
     { label: "Supprimer la transition", danger: true, disabled: lk || !has, run: () => setTrans(i, "cut") },
   ];
 }
+/** Zoom dynamique / spotlight : ajout, bascule ou suppression sur la sequence i (annulable via l'historique). */
+function setFocus(i: number, k: "zf" | "sp", on: boolean) {
+  const g = segs[i]; if (!g) return;
+  if (!on) delete g[k]; else if (k === "zf") g.zf = { z0: 1, z1: 1.6, fx: 0.5, fy: 0.5, ease: "io" }; else g.sp = { x: 0.5, y: 0.5, r: 0.3, dim: 0.6, feather: 0.4 };
+  update(); renderPanel(); drawMaster(); dirty = true;
+}
+const focusItems = (i: number) => { const g = segs[i], lk = isLocked("seg"); return [
+  { label: g.zf ? "Supprimer le zoom dynamique" : "Ajouter un zoom dynamique (1× → 1,6×)", danger: !!g.zf, disabled: lk, run: () => setFocus(i, "zf", !g.zf) },
+  { label: g.sp ? "Supprimer le spotlight" : "Ajouter un spotlight", danger: !!g.sp, disabled: lk, run: () => setFocus(i, "sp", !g.sp) },
+]; };
 function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
   const tg = e.target as HTMLElement, b = tg.closest<HTMLElement>(".blk"), row = tg.closest<HTMLElement>("[data-trk]")?.dataset.trk as TrkId | undefined, T = tAt(e.clientX);
   const tb = tg.closest<HTMLElement>(".trb");
@@ -702,6 +713,7 @@ function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
     return contextMenu(e, [
       { label: "Couper à la tête de lecture", hint: "Ctrl+K", disabled: locked || !inside, run: () => cutTargets(false) },
       { label: n > 1 ? `Dupliquer (${n})` : "Dupliquer", hint: "Ctrl+D", disabled: locked, run: () => dupTargets(t) },
+      ...(segOnly && n === 1 ? [{ sep: true, label: "" }, ...focusItems(t[0].i)] : []),
       ...(segOnly && n === 1 && t[0].i > 0 ? [{ sep: true, label: "" }, ...trItems(t[0].i).map(x => x.sep ? x : { ...x, label: x.label === "Supprimer la transition" ? x.label : "Transition : " + x.label })] : []),
       { label: allOff ? "Activer" : "Désactiver", hint: "Maj+E", disabled: locked, run: () => toggleOff(t) },
       { sep: true, label: "" },
@@ -1354,6 +1366,14 @@ function compose(c: CanvasRenderingContext2D) {
     c.drawImage(v, ...src(boxes.B), 0, pipTop ? 0 : ha, W, h2);
   }
 }
+/** Spotlight : voile sombre autour d'un disque, bord adouci par un degrade radial (apres le zoom, avant les effets). */
+function paintSpot() {
+  const sp = segs[ci]?.sp; if (!sp || segs[ci].off) return;
+  const c = clampSp(sp)!, { rin, rout, dim } = spotRadii(c), x = c.x * W, y = c.y * H;
+  const gr = cv.createRadialGradient(x, y, rin * W, x, y, Math.max(rout * W, rin * W + 1));
+  gr.addColorStop(0, "rgba(0,0,0,0)"); gr.addColorStop(1, `rgba(0,0,0,${dim})`);
+  cv.fillStyle = gr; cv.fillRect(0, 0, W, H);
+}
 /** Duree effective de la transition d'entree de la sequence i (recouvrement reel sur la timeline). */
 const effTr = (i: number) => i > 0 ? Math.max(0, starts[i - 1] + lens[i - 1] - starts[i]) : 0;
 const trCv: { snap?: CanvasRenderingContext2D; cur?: CanvasRenderingContext2D; of: number } = { of: -1 };
@@ -1376,9 +1396,13 @@ function paintTransition() {
 }
 function draw() {
   if (v.readyState < 2) return;
-  const z = zoomAt(ci, cursor);
-  if (z === 1) compose(cv);
+  const z = zoomAt(ci, cursor), zf = segs[ci]?.zf;
+  if (zf) {   // zoom dynamique : fenetre source bornee dans l'image (zoomRect), point focal + easing
+    const r = zoomRect(zf, (cursor - starts[ci]) / Math.max(lens[ci], 0.001));
+    compose(tc); cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); cv.drawImage(tc.canvas, r.x * W, r.y * H, r.w * W, r.h * H, 0, 0, W, H);
+  } else if (z === 1) compose(cv);
   else { compose(tc); cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); cv.drawImage(tc.canvas, (W * (1 - z)) / 2, (H * (1 - z)) / 2, W * z, H * z); }
+  paintSpot();
   paintTransition();   // transition d'entree de la sequence (apercu approche : l'export utilise le vrai filtre xfade)
   applyFx();   // effets de la piste « Effets » : sur la video seule, avant incrustations, textes et actions
   if (shown("ovl")) for (const o of ovls) if (!o.off && cursor >= o.at && cursor < o.at + o.len && o.el.readyState >= 2 && o.el.videoWidth) {
@@ -1638,7 +1662,7 @@ function drawMaster() {
   const fxHtml = fxs.map((f, i) => { const d = FXD[f.kind]; if (!inV(f.s, f.e)) return ""; return `<div class="blk fx${on("fx", i)}" data-k="fx" data-i="${i}" title="${esc(d.name)} · ${fmt1(f.s)} → ${fmt1(f.e)}" style="left:${pc(f.s)}%;width:${Math.max(0.8, pc(f.e - f.s))}%;top:${fxLane[i] * 26 + 2}px;height:24px;--c:${d.col}"><i class="rl"></i><em>${d.ico}</em><span>${esc(d.name)}</span><i class="rz"></i></div>`; }).join("");
   const gamHtml = segs.map((_, i) => !inV(starts[i], starts[i] + lens[i]) ? "" : `<div class="blk gam${trk.gam.mute || segs[i].off ? " muted" : ""}" data-k="gam" data-i="${i}" style="left:${pc(starts[i])}%;width:${Math.max(0.8, pc(lens[i]))}%">${wfSvg(i)}${i === 0 ? `<span>Jeu · ${Math.round(mainVol * 100)} %</span>` : ""}</div>`).join("");
   const html: Record<TrkId, string> = {
-    vid: segs.map((s, i) => blk("seg", i, starts[i], starts[i] + lens[i], `${i + 1} · ${s.speed}×${s.zoom > 1.001 ? " ⌕" : ""}${i > 0 && s.tr !== "cut" ? " ⇄" : ""}`, (i === sel || msel.has(`seg:${i}`) ? " sel" : "") + (s.off ? " off" : ""))).join("") + segs.map((s, i) => { if (i === 0 || s.tr === "cut" || !inV(starts[i] - 1, starts[i] + 1)) return ""; const d = effTr(i); return `<div class="trb${d ? "" : " bad"}${i === sel ? " sel" : ""}" data-i="${i}" title="${esc((TRANS.find(x => x[0] === s.tr)?.[1] ?? s.tr) + " · " + s.trd.toFixed(2) + " s" + (d ? "" : " (inactive : séquences trop courtes ou désactivées)"))}" style="left:${pc(starts[i])}%;width:max(16px,${pc(d)}%)"><b>⇄</b><i class="trh"></i></div>`; }).join(""),
+    vid: segs.map((s, i) => blk("seg", i, starts[i], starts[i] + lens[i], `${i + 1} · ${s.speed}×${s.zoom > 1.001 || s.zf ? " ⌕" : ""}${s.sp ? " ◉" : ""}${i > 0 && s.tr !== "cut" ? " ⇄" : ""}`, (i === sel || msel.has(`seg:${i}`) ? " sel" : "") + (s.off ? " off" : ""))).join("") + segs.map((s, i) => { if (i === 0 || s.tr === "cut" || !inV(starts[i] - 1, starts[i] + 1)) return ""; const d = effTr(i); return `<div class="trb${d ? "" : " bad"}${i === sel ? " sel" : ""}" data-i="${i}" title="${esc((TRANS.find(x => x[0] === s.tr)?.[1] ?? s.tr) + " · " + s.trd.toFixed(2) + " s" + (d ? "" : " (inactive : séquences trop courtes ou désactivées)"))}" style="left:${pc(starts[i])}%;width:max(16px,${pc(d)}%)"><b>⇄</b><i class="trh"></i></div>`; }).join(""),
     act: actsHtml, fx: fxHtml,
     ovl: ovls.map((o, i) => blk("ovl", i, o.at, o.at + o.len, o.name, on("ovl", i))).join(""),
     txt: txts.map((t, i) => blk("txt", i, t.s, t.e, t.t, on("txt", i))).join("") + stks.map((t, i) => blk("stk", i, t.s, t.e, t.emoji, on("stk", i))).join(""),
@@ -1977,6 +2001,8 @@ function renderPanel() {
   if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn); else if (tab === "kb") panelKb(pn); else if (tab === "fx") panelFx(pn);
   else if (tab === "audio") panelAudio(pn); else if (tab === "caps") panelCaps(pn); else panelStyle(pn);
 }
+const sl = (f: string, k: string, label: string, min: number, max: number, val: number, u: string) =>
+  row(`${label} : <b>${Math.round(val)} ${u}</b>`, `<input type="range" data-f="${f}" data-k="${k}" min="${min}" max="${max}" value="${Math.round(val)}">`);
 function panelSeq(pn: HTMLElement) {
   const sg = segs[sel];
   pn.innerHTML = `<div class="grp"><div class="lbl">Séquences (${segs.length}) — l'ordre de la liste = l'ordre du montage</div>
@@ -1987,6 +2013,10 @@ function panelSeq(pn: HTMLElement) {
     ${row(`Zoom : <b id="zv">${Math.round(sg.zoom * 100)} %</b>`, `<input id="zm" type="range" min="100" max="250" value="${Math.round(sg.zoom * 100)}">`)}
     ${row("Zoom progressif", `<input id="za" type="checkbox"${sg.anim ? " checked" : ""}>`)}
     ${sel > 0 ? row("Transition d'entrée", `<select id="tr">${opts(TRANS, sg.tr)}</select>`) + row(`Durée : <b id="tv">${sg.trd.toFixed(2)} s</b>`, `<input id="td" type="range" min="10" max="150" value="${Math.round(sg.trd * 100)}">`) : ""}
+    ${row("Zoom dynamique", `<input id="zfo" type="checkbox"${sg.zf ? " checked" : ""}>`)}
+    ${sg.zf ? sl("zf", "z0", "Zoom début", 100, 400, sg.zf.z0 * 100, "%") + sl("zf", "z1", "Zoom fin", 100, 400, sg.zf.z1 * 100, "%") + sl("zf", "fx", "Point focal X", 0, 100, sg.zf.fx * 100, "%") + sl("zf", "fy", "Point focal Y", 0, 100, sg.zf.fy * 100, "%") + row("Easing", `<select id="zfe">${opts([["io", "Ease in-out"], ["lin", "Linéaire"]], sg.zf.ease)}</select>`) : ""}
+    ${row("Spotlight", `<input id="spo" type="checkbox"${sg.sp ? " checked" : ""}>`)}
+    ${sg.sp ? sl("sp", "x", "Position X", 0, 100, sg.sp.x * 100, "%") + sl("sp", "y", "Position Y", 0, 100, sg.sp.y * 100, "%") + sl("sp", "r", "Rayon", 2, 100, sg.sp.r * 100, "%") + sl("sp", "dim", "Assombrissement", 0, 95, sg.sp.dim * 100, "%") + sl("sp", "feather", "Bords adoucis", 0, 100, sg.sp.feather * 100, "%") : ""}
     <p class="hint">Astuce punch-in : scinde la séquence autour de l'action (S), puis donne un zoom à la partie centrale. Ralenti : choisis une vitesse &lt; 1.</p></div>`;
   pn.querySelectorAll<HTMLElement>(".sgc").forEach(b => (b.onclick = () => { sel = +b.dataset.i!; update(); seekOut(starts[sel]); renderPanel(); }));
   $("#mvl").onclick = () => moveSeg(-1); $("#mvr").onclick = () => moveSeg(1); $("#dup").onclick = dupSeg; $("#rmv").onclick = () => { selItem = null; deleteSel(); };
@@ -1994,6 +2024,14 @@ function panelSeq(pn: HTMLElement) {
   const spd = $<HTMLSelectElement>("#spd"); spd.onchange = () => { apply({ speed: Number(spd.value) }); renderPanel(); seekOut(cursor); };
   const zm = $<HTMLInputElement>("#zm"); zm.oninput = () => { $("#zv").textContent = zm.value + " %"; apply({ zoom: Number(zm.value) / 100 }); };
   const za = $<HTMLInputElement>("#za"); za.onchange = () => apply({ anim: za.checked });
+  $<HTMLInputElement>("#zfo").onchange = e => setFocus(sel, "zf", (e.target as HTMLInputElement).checked);
+  $<HTMLInputElement>("#spo").onchange = e => setFocus(sel, "sp", (e.target as HTMLInputElement).checked);
+  const ze = document.querySelector<HTMLSelectElement>("#zfe"); if (ze) ze.onchange = () => { segs[sel].zf = clampZf({ ...segs[sel].zf, ease: ze.value as Zf["ease"] }) ?? undefined; dirty = true; };
+  pn.querySelectorAll<HTMLInputElement>("input[data-f]").forEach(inp => inp.oninput = () => {
+    const k = inp.dataset.f as "zf" | "sp", key = inp.dataset.k!, g = segs[sel], v2 = Number(inp.value) / 100;
+    if (k === "zf") g.zf = clampZf({ ...g.zf, [key]: v2 }) ?? undefined; else g.sp = clampSp({ ...g.sp, [key]: v2 }) ?? undefined;
+    const o = inp.parentElement?.querySelector("b"); if (o) o.textContent = Math.round(Number(inp.value)) + " %"; dirty = true;
+  });
   if (sel > 0) {
     const tr = $<HTMLSelectElement>("#tr"); tr.onchange = () => apply({ tr: tr.value });
     const td = $<HTMLInputElement>("#td"); td.oninput = () => { $("#tv").textContent = (Number(td.value) / 100).toFixed(2) + " s"; apply({ trd: Number(td.value) / 100 }); };
@@ -2350,7 +2388,7 @@ async function exportNow() {
     const spec = {
       kb_icons: kbIcons, kb: kbOut,
       video: g.video, out_w: OW, out_h: OH, fg_rect: rects.gameplay, bg_rect: rects.background, bg_crop: bgCrop, blur_sigma: blurSigma, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(), ass_top: buildAssTop(),
-      segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd, off: !!s.off })),
+      segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd, off: !!s.off, zf: clampZf(s.zf), sp: clampSp(s.sp) })),
       main_vol: gameVol(), stickers, fx: shown("fx") ? fxs.filter(f => !f.off).map(f => ({ kind: f.kind, s: f.s, e: f.e, a: f.a })) : [],
       audios: (audible("aud") ? auds.filter(a => !a.off) : []).map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),
       overlays: (shown("ovl") ? ovls.filter(o => !o.off) : []).map(o => ({ path: o.path, src_in: o.src_in, len: o.len, at: o.at, x: o.x, y: o.y, w: o.w, vol: o.vol })),
