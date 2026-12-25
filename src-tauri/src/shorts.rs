@@ -185,9 +185,18 @@ fn seg_audio(i: usize, has_a: bool, speed: f64, len: f64, off: bool) -> String {
     }
 }
 
+/// Duree utile d'une transition : bornee a [0 ; 1,5 s] et a la moitie de la plus courte des deux sequences voisines.
+/// Valeur invalide (NaN, negative, voisine vide ou trop courte) -> 0.0 = coupe franche. Meme regle que `clampTrd` (transition.ts).
+pub fn clamp_trd(want: f64, prev_len: f64, cur_len: f64) -> f64 {
+    if !(want.is_finite() && prev_len.is_finite() && cur_len.is_finite()) || want <= 0.0 || prev_len <= 0.0 || cur_len <= 0.0 { return 0.0; }
+    let d = want.min(1.5).min(0.5 * prev_len.min(cur_len));
+    if d >= 0.05 { d } else { 0.0 }
+}
+
 fn trans_name(t: &str) -> Option<&'static str> {
     Some(match t {
-        "fade" => "fade", "fadeblack" => "fadeblack", "slideleft" => "slideleft", "wipeleft" => "wipeleft",
+        "fade" => "fade", "fadeblack" => "fadeblack", "slideleft" => "slideleft", "slideright" => "slideright",
+        "slideup" => "slideup", "slidedown" => "slidedown", "wipeleft" => "wipeleft",
         "circleopen" => "circleopen", "zoomin" => "zoomin", "pixelize" => "pixelize",
         "fadewhite" => "fadewhite", "hblur" => "hblur",
         _ => return None,
@@ -324,7 +333,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     if n == 0 || n > 30 { return Err("Aucune sequence a exporter".into()); }
     let segs: Vec<SegSpec> = spec.segs.iter().map(|g| SegSpec {
         start: g.start.max(0.0), end: g.end, speed: g.speed.clamp(0.25, 4.0), zoom: g.zoom.clamp(1.0, 2.5),
-        anim: g.anim, tr: g.tr.clone(), trd: g.trd.clamp(0.0, 1.5),
+        anim: g.anim, tr: g.tr.clone(), trd: g.trd.clamp(0.0, 1.5), off: g.off,
     }).collect();
     if segs.iter().any(|g| !(g.end - g.start >= 0.2 && g.end - g.start <= 180.0)) { return Err("Sequence invalide".into()); }
     for a in &spec.audios {
@@ -350,7 +359,8 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     }
     let (mut cv, mut ca, mut cur) = ("sv0".to_string(), "sa0".to_string(), lens[0]);
     for i in 1..n {
-        let d = segs[i].trd.min(0.5 * cur.min(lens[i]));
+        // une sequence desactivee (noire) de part ou d'autre : coupe franche
+        let d = if segs[i].off || segs[i - 1].off { 0.0 } else { clamp_trd(segs[i].trd, cur, lens[i]) };
         match trans_name(&segs[i].tr) {
             Some(t) if d >= 0.05 => {
                 parts.push(format!("[{cv}][sv{i}]xfade=transition={t}:duration={d:.3}:offset={:.3}[xv{i}]", cur - d));
@@ -597,4 +607,23 @@ fn find_peaks(rms: &[f32]) -> Vec<f64> {
     }
     kept.sort_unstable();
     kept.into_iter().map(|i| i as f64 * 0.5 + 0.25).collect()
+}
+
+#[cfg(test)]
+mod tests_trans {
+    use super::*;
+    #[test]
+    fn clamp_trd_bornes() {
+        assert_eq!(clamp_trd(0.5, 10.0, 10.0), 0.5);
+        assert_eq!(clamp_trd(3.0, 10.0, 10.0), 1.5);        // plafond
+        assert_eq!(clamp_trd(0.5, 0.6, 10.0), 0.3);         // moitie de la voisine la plus courte
+        assert_eq!(clamp_trd(0.5, 0.08, 10.0), 0.0);        // voisine trop courte -> coupe
+        assert_eq!(clamp_trd(f64::NAN, 5.0, 5.0), 0.0);
+        assert_eq!(clamp_trd(-1.0, 5.0, 5.0), 0.0);
+        assert_eq!(clamp_trd(0.5, 0.0, 5.0), 0.0);
+    }
+    #[test]
+    fn slides_connus() {
+        for t in ["fade", "fadeblack", "slideleft", "slideright", "slideup", "slidedown"] { assert!(trans_name(t).is_some()); }
+    }
 }

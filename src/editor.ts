@@ -5,6 +5,7 @@ import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { label, LEv, LGame } from "./labels";
 import { confirmDialog, contextMenu } from "./dialog";
+import { clampTrd, canTransition, trState, TR_ESSENTIAL, TR_MAX } from "./transition";
 
 export interface EdGame extends LGame {
   title?: string | null;
@@ -51,7 +52,7 @@ const fmt = (t: number) => { const s = Math.max(0, Math.floor(t)); return `${Mat
 const fmt1 = (t: number) => `${fmt(t)}.${Math.floor((Math.max(0, t) % 1) * 10)}`;
 const FONTS = ["Impact", "Arial Black", "Segoe UI Black", "Bahnschrift", "Comic Sans MS"];
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
-const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu enchaîné"], ["fadewhite", "Flash blanc"], ["hblur", "Whip pan"], ["fadeblack", "Fondu au noir"], ["slideleft", "Glissement"],
+const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu enchaîné"], ["fadewhite", "Flash blanc"], ["hblur", "Whip pan"], ["fadeblack", "Fondu au noir"], ["slideleft", "Glissement ←"], ["slideright", "Glissement →"], ["slideup", "Glissement ↑"], ["slidedown", "Glissement ↓"],
   ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
 const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
 const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
@@ -85,7 +86,7 @@ const dur = () => g.duration || 1;
 /* ================= modele de la timeline ================= */
 const lenOf = (s: Seg) => (s.e - s.s) / s.speed;
 /** Duree effective de la transition d'entree de la sequence i (meme regle que le rendu Rust). */
-const tdur = (i: number, cur: number) => { const d = Math.min(segs[i].trd, 0.5 * Math.min(cur, lens[i])); return segs[i].tr !== "cut" && d >= 0.05 ? d : 0; };
+const tdur = (i: number, cur: number) => segs[i].tr !== "cut" && canTransition(segs[i - 1]?.off, segs[i].off) ? clampTrd(segs[i].trd, cur, lens[i]) : 0;
 function lay() {
   kbCache = null;   // l'overlay d'actions depend de la timeline
   lens = segs.map(lenOf); starts = [0]; let cur = lens[0];
@@ -659,8 +660,27 @@ function cutTargets(all: boolean) {
   selItem = null; msel = new Set(); drawMaster(); renderPanel(); dirty = true;
 }
 /** Menu du clic droit : sur un clip ou element (selon la selection), sur une action, ou sur le vide d'une piste. */
+/** Ajoute / modifie / supprime la transition d'entree de la sequence i (la duree reelle est bornee par clampTrd). */
+function setTrans(i: number, tr: string, trd?: number) {
+  if (i <= 0 || i >= segs.length) return;
+  const g = segs[i], was = g.tr; g.tr = tr;
+  if (tr !== "cut") g.trd = clamp(trd ?? (was === "cut" ? 0.5 : g.trd), 0.05, TR_MAX);
+  lay(); update(); seekOut(Math.max(0, starts[i] - 0.3)); renderPanel(); dirty = true;
+  if (tr !== "cut" && clampTrd(g.trd, starts[i - 1] + lens[i - 1], lens[i]) < g.trd - 0.001) ctx.toast(`Durée limitée à ${(effTr(i)).toFixed(2)} s (séquences voisines trop courtes)`);
+}
+function trItems(i: number): { label: string; hint?: string; danger?: boolean; disabled?: boolean; sep?: boolean; run?: () => void }[] {
+  const g = segs[i], has = g.tr !== "cut", lk = isLocked("seg");
+  return [
+    ...TR_ESSENTIAL.map(([id, name]) => ({ label: (g.tr === id ? "✓ " : "") + name, disabled: lk, run: () => setTrans(i, id) })),
+    { label: "Durée +0,1 s", disabled: lk || !has, run: () => setTrans(i, g.tr, g.trd + 0.1) },
+    { label: "Durée −0,1 s", disabled: lk || !has, run: () => setTrans(i, g.tr, g.trd - 0.1) },
+    { label: "Supprimer la transition", danger: true, disabled: lk || !has, run: () => setTrans(i, "cut") },
+  ];
+}
 function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
   const tg = e.target as HTMLElement, b = tg.closest<HTMLElement>(".blk"), row = tg.closest<HTMLElement>("[data-trk]")?.dataset.trk as TrkId | undefined, T = tAt(e.clientX);
+  const tb = tg.closest<HTMLElement>(".trb");
+  if (tb) { const i = +tb.dataset.i!; sel = i; selItem = null; msel = new Set([`seg:${i}`]); drawMaster(); return contextMenu(e, trItems(i)); }
   if (b && b.dataset.k === "act") {
     const id = b.dataset.id!; if (!actSel.has(id)) actSel = new Set([id]); selItem = null; msel = new Set(); drawMaster(); dirty = true;
     const n = actSel.size;
@@ -682,6 +702,7 @@ function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
     return contextMenu(e, [
       { label: "Couper à la tête de lecture", hint: "Ctrl+K", disabled: locked || !inside, run: () => cutTargets(false) },
       { label: n > 1 ? `Dupliquer (${n})` : "Dupliquer", hint: "Ctrl+D", disabled: locked, run: () => dupTargets(t) },
+      ...(segOnly && n === 1 && t[0].i > 0 ? [{ sep: true, label: "" }, ...trItems(t[0].i).map(x => x.sep ? x : { ...x, label: x.label === "Supprimer la transition" ? x.label : "Transition : " + x.label })] : []),
       { label: allOff ? "Activer" : "Désactiver", hint: "Maj+E", disabled: locked, run: () => toggleOff(t) },
       { sep: true, label: "" },
       { label: n > 1 ? `Supprimer (${n})` : "Supprimer", hint: "Suppr", danger: true, disabled: locked, run: () => deleteTargets(false) },
@@ -1333,11 +1354,32 @@ function compose(c: CanvasRenderingContext2D) {
     c.drawImage(v, ...src(boxes.B), 0, pipTop ? 0 : ha, W, h2);
   }
 }
+/** Duree effective de la transition d'entree de la sequence i (recouvrement reel sur la timeline). */
+const effTr = (i: number) => i > 0 ? Math.max(0, starts[i - 1] + lens[i - 1] - starts[i]) : 0;
+const trCv: { snap?: CanvasRenderingContext2D; cur?: CanvasRenderingContext2D; of: number } = { of: -1 };
+function trCanvas(k: "snap" | "cur") {
+  let c = trCv[k]; if (!c || c.canvas.width !== W || c.canvas.height !== H) { const e = document.createElement("canvas"); e.width = W; e.height = H; c = trCv[k] = e.getContext("2d")!; trCv.of = -1; }
+  return c;
+}
+/** Apercu : la derniere image de la sequence sortante est memorisee juste avant la coupe, puis melangee avec l'image entrante. */
+function paintTransition() {
+  const nx = ci + 1;
+  if (nx < segs.length && cursor < starts[nx] && cursor >= starts[nx] - 0.4 && effTr(nx) > 0) { const sn = trCanvas("snap"); sn.drawImage(cv.canvas, 0, 0); trCv.of = ci; }
+  const d = effTr(ci); if (!d || cursor >= starts[ci] + d) return;
+  const st = trState(segs[ci].tr, (cursor - starts[ci]) / d), cu = trCanvas("cur"), hasSnap = trCv.of === ci - 1 && !!trCv.snap;
+  cu.clearRect(0, 0, W, H); cu.drawImage(cv.canvas, 0, 0);
+  cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H);
+  if (hasSnap && st.a > 0) { cv.globalAlpha = st.a; cv.drawImage(trCv.snap!.canvas, st.ax * W, st.ay * H); }
+  cv.globalAlpha = st.b; cv.drawImage(cu.canvas, st.bx * W, st.by * H); cv.globalAlpha = st.black ? st.black : 0;
+  if (st.black) { cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); }
+  cv.globalAlpha = 1;
+}
 function draw() {
   if (v.readyState < 2) return;
   const z = zoomAt(ci, cursor);
   if (z === 1) compose(cv);
   else { compose(tc); cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); cv.drawImage(tc.canvas, (W * (1 - z)) / 2, (H * (1 - z)) / 2, W * z, H * z); }
+  paintTransition();   // transition d'entree de la sequence (apercu approche : l'export utilise le vrai filtre xfade)
   applyFx();   // effets de la piste « Effets » : sur la video seule, avant incrustations, textes et actions
   if (shown("ovl")) for (const o of ovls) if (!o.off && cursor >= o.at && cursor < o.at + o.len && o.el.readyState >= 2 && o.el.videoWidth) {
     const w = o.w * W, h = w * (o.el.videoHeight / o.el.videoWidth);
@@ -1596,7 +1638,7 @@ function drawMaster() {
   const fxHtml = fxs.map((f, i) => { const d = FXD[f.kind]; if (!inV(f.s, f.e)) return ""; return `<div class="blk fx${on("fx", i)}" data-k="fx" data-i="${i}" title="${esc(d.name)} · ${fmt1(f.s)} → ${fmt1(f.e)}" style="left:${pc(f.s)}%;width:${Math.max(0.8, pc(f.e - f.s))}%;top:${fxLane[i] * 26 + 2}px;height:24px;--c:${d.col}"><i class="rl"></i><em>${d.ico}</em><span>${esc(d.name)}</span><i class="rz"></i></div>`; }).join("");
   const gamHtml = segs.map((_, i) => !inV(starts[i], starts[i] + lens[i]) ? "" : `<div class="blk gam${trk.gam.mute || segs[i].off ? " muted" : ""}" data-k="gam" data-i="${i}" style="left:${pc(starts[i])}%;width:${Math.max(0.8, pc(lens[i]))}%">${wfSvg(i)}${i === 0 ? `<span>Jeu · ${Math.round(mainVol * 100)} %</span>` : ""}</div>`).join("");
   const html: Record<TrkId, string> = {
-    vid: segs.map((s, i) => blk("seg", i, starts[i], starts[i] + lens[i], `${i + 1} · ${s.speed}×${s.zoom > 1.001 ? " ⌕" : ""}${i > 0 && s.tr !== "cut" ? " ⇄" : ""}`, (i === sel || msel.has(`seg:${i}`) ? " sel" : "") + (s.off ? " off" : ""))).join(""),
+    vid: segs.map((s, i) => blk("seg", i, starts[i], starts[i] + lens[i], `${i + 1} · ${s.speed}×${s.zoom > 1.001 ? " ⌕" : ""}${i > 0 && s.tr !== "cut" ? " ⇄" : ""}`, (i === sel || msel.has(`seg:${i}`) ? " sel" : "") + (s.off ? " off" : ""))).join("") + segs.map((s, i) => { if (i === 0 || s.tr === "cut" || !inV(starts[i] - 1, starts[i] + 1)) return ""; const d = effTr(i); return `<div class="trb${d ? "" : " bad"}${i === sel ? " sel" : ""}" data-i="${i}" title="${esc((TRANS.find(x => x[0] === s.tr)?.[1] ?? s.tr) + " · " + s.trd.toFixed(2) + " s" + (d ? "" : " (inactive : séquences trop courtes ou désactivées)"))}" style="left:${pc(starts[i])}%;width:max(16px,${pc(d)}%)"><b>⇄</b><i class="trh"></i></div>`; }).join(""),
     act: actsHtml, fx: fxHtml,
     ovl: ovls.map((o, i) => blk("ovl", i, o.at, o.at + o.len, o.name, on("ovl", i))).join(""),
     txt: txts.map((t, i) => blk("txt", i, t.s, t.e, t.t, on("txt", i))).join("") + stks.map((t, i) => blk("stk", i, t.s, t.e, t.emoji, on("stk", i))).join(""),
@@ -1678,7 +1720,7 @@ function trimSeg(i: number, ns: number, ne: number) {
   if (total > MAXT) { sg.s = old[0]; sg.e = old[1]; lay(); }
 }
 function bindMaster() {
-  const el = $("#mt"); let drag = "", it: { k: Kind; i: number } | null = null, o: [number, number] = [0, 0], o2 = 0, x0 = 0, segI = 0, moved = false, sg0 = { s: 0, e: 0, sp: 1 };
+  const el = $("#mt"); let drag = "", it: { k: Kind; i: number } | null = null, o: [number, number] = [0, 0], o2 = 0, x0 = 0, segI = 0, trd0 = 0, moved = false, sg0 = { s: 0, e: 0, sp: 1 };
   /** Geste en cours sur la piste Actions : deplacer (mv), rogner le debut (l) ou la fin (r), ou selection par zone (lasso). */
   let ad: { mode: "mv" | "l" | "r" | "lasso"; x0: number; t0: number; base: Set<string>; st: Map<string, { ds: number; len: number; T: number }>; moved: boolean; id: string } | null = null;
   const rect = () => $("#mtr").getBoundingClientRect();
@@ -1704,6 +1746,12 @@ function bindMaster() {
     const tg = e.target as HTMLElement, b = tg.closest<HTMLElement>(".blk");
     if (!tg.closest("#mtr")) return;
     el.setPointerCapture(e.pointerId);
+    const tb = tg.closest<HTMLElement>(".trb");
+    if (tb && tool !== "razor") {   // badge de transition : clic = selection de la coupe, glisser la poignee = duree
+      const i = +tb.dataset.i!; sel = i; selItem = null; msel = new Set([`seg:${i}`]); segI = i; x0 = e.clientX; trd0 = segs[i].trd; tab = "seq";
+      if (tg.classList.contains("trh") && !isLocked("seg")) drag = "trd"; else { drag = ""; seekOut(starts[i]); }
+      drawMaster(); renderPanel(); dirty = true; return;
+    }
     const multi = e.shiftKey || e.ctrlKey || e.metaKey, k0 = b?.dataset.k, row = tg.closest<HTMLElement>("[data-trk]")?.dataset.trk as TrkId | undefined;
     if (b && k0 && isLocked(k0)) { drag = "scrub"; gpts = snapSorted({ noCursor: true }); seekOut(tAt(e.clientX)); return; }   // piste verrouillee : seule la tete de lecture bouge
     if (b?.dataset.k === "act" && tool !== "razor") {
@@ -1782,6 +1830,10 @@ function bindMaster() {
       const r = el.getBoundingClientRect(); if (tz > 1) { if (e.clientX > r.right - 40) el.scrollLeft += 24; else if (e.clientX < r.left + TH_W + 40) el.scrollLeft -= 24; }   // defilement automatique au bord
       return;
     }
+    if (drag === "trd") {
+      const g = segs[segI], dt = ((e.clientX - x0) / rect().width) * Math.max(total, 1), cap = Math.min(TR_MAX, 0.5 * Math.min(lens[segI - 1], lens[segI]));
+      g.trd = clamp(Math.round((trd0 + dt) * 20) / 20, 0.05, Math.max(0.05, cap)); lay(); drawMaster(); dirty = true; return;
+    }
     if (drag === "seg") { if (Math.abs(e.clientX - x0) > 6) { moved = true; el.classList.add("moving"); } return; }
     if (drag === "segrl" || drag === "segrz") {
       const dt = ((e.clientX - x0) / rect().width) * Math.max(total, 1);
@@ -1802,6 +1854,7 @@ function bindMaster() {
       saveActEd(); ad = null; drawMaster(); if (tab === "kb") renderPanel(); dirty = true; return;
     }
     if (drag === "segrl" || drag === "segrz") { update(); seekOut(cursor); renderPanel(); }
+    else if (drag === "trd") { update(); seekOut(Math.max(0, starts[segI] - 0.2)); renderPanel(); }
     else if (drag === "seg" && moved) {   // glisser-deposer : reordonne les sequences
       const j = segAt(tAt(e.clientX));
       if (j !== segI) { const [m] = segs.splice(segI, 1); segs.splice(j, 0, m); sel = j; update(); seekOut(starts[sel]); renderPanel(); }

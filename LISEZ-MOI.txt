@@ -78,3 +78,9 @@ Annuler / Rétablir : Ctrl+Z, Ctrl+Y ou Ctrl+Maj+Z, ou les boutons de la barre (
 déplacements, rognages, activation / désactivation, effets, médias importés et retouches d'actions.
 Raccourcis : Espace lecture, C ou Ctrl+K couper, Maj+C outil Rasoir, V sélection, Suppr / Retour arrière supprimer, Maj+Suppr supprimer en décalant,
 Ctrl+D dupliquer, Maj+E activer / désactiver, S aimantation, + / - zoom de la timeline. Aucun raccourci pendant une saisie dans un champ.
+
+TRANSITIONS (étape 3)
+- Clic droit sur une séquence (ou sur le badge jaune ⇄ à la coupe) : choisir Fondu enchaîné, Fondu au noir (Dip to Black) ou Glissement ← → ↑ ↓,
+  changer la durée (±0,1 s) ou supprimer la transition.
+- Glisse la poignée droite du badge pour régler la durée. Elle est bornée à la moitié de la plus courte des deux séquences voisines (max 1,5 s).
+- Badge gris = transition inactive (séquences trop courtes ou désactivées). L'aperçu est approché ; l'export utilise le vrai rendu.
