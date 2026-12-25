@@ -384,7 +384,7 @@ h3.sec { font-size: 12.5px; color: var(--mu); margin: 24px 0 10px; font-weight: 
 #mt .ml .rl { height: 20px; line-height: 20px; padding: 0; }
 .ed .tabs button { padding: 6px 5px; white-space: nowrap; font-size: 12.5px; flex: 1 1 auto; }
 .mctl select { max-width: 170px; }
-.edws { --bh: clamp(200px, 36vh, 400px); }
+.edws { --bh: clamp(250px, 44vh, 470px); }
 
 /* Overlay d'actions : reperes dans la timeline */
 .kt { position: absolute; top: 6px; bottom: 6px; width: 2px; background: #fbbf24; border-radius: 1px; }
@@ -452,3 +452,52 @@ h3.sec { font-size: 12.5px; color: var(--mu); margin: 24px 0 10px; font-weight: 
 .name b[title] { cursor: text; }
 input.rn { width: min(100%, 380px); box-sizing: border-box; background: var(--bg); color: var(--tx); border: 1px solid var(--ac); border-radius: 8px; padding: 4px 8px; font: inherit; font-weight: 600; outline: none; box-shadow: 0 0 0 3px rgba(124,156,255,.25); }
 .head h1[title] { cursor: text; }
+
+/* ===== timeline façon Premiere : en-têtes de pistes, verrou / oeil / muet / solo ===== */
+.mrows { grid-template-columns: 148px 1fr; }
+#mt .ml { padding: 0 4px; }
+#mt .ml .th { display: flex; align-items: center; gap: 5px; box-sizing: border-box; padding: 0 5px; border-radius: 7px; border: 1px solid #243253; overflow: hidden; }
+#mt .ml .th.l0 { background: #0a1020; } #mt .ml .th.l1 { background: #151f3a; }
+#mt .ml .th .tg { flex: none; min-width: 26px; height: auto; line-height: 1; text-align: center; font: 700 10.5px/1 "Segoe UI"; color: #0b1020; background: #7c9cff; border-radius: 4px; padding: 3px 4px; }
+#mt .ml .th .tn { flex: 1; min-width: 0; height: auto; line-height: 1.15; font-size: 11.5px; color: #cdd7ee; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; background: none; }
+#mt .ml .th .tn:hover { color: #fff; }
+#mt .ml .th .tbs { display: flex; gap: 2px; flex: none; height: auto; line-height: 1; background: none; }
+.tb { width: 22px; height: 22px; display: grid; place-items: center; border-radius: 5px; border: 0; background: rgba(255,255,255,.07); color: #9fb0cf; font: 700 10.5px "Segoe UI"; cursor: pointer; padding: 0; }
+.tb:hover { background: rgba(255,255,255,.16); color: #fff; } .tb.on { color: #0b1020; }
+.tb[data-tb="lock"].on { background: #fbbf24; } .tb[data-tb="hide"].on { background: #94a3b8; } .tb[data-tb="mute"].on { background: #f87171; } .tb[data-tb="solo"].on { background: #34d399; }
+#mt .ml .th.lk .tg { background: #fbbf24; } #mt .ml .th.hd .tn { opacity: .5; text-decoration: line-through; }
+.trk.lk { background-image: repeating-linear-gradient(135deg, rgba(251,191,36,.09) 0 8px, transparent 8px 16px); }
+.trk.lk .blk { opacity: .55; cursor: not-allowed; } .trk.hd { opacity: .4; }
+.blk > .rl { position: absolute; left: 0; top: 0; bottom: 0; height: auto; width: 7px; cursor: ew-resize; background: rgba(255,255,255,.25); }
+.blk.seg > .rl, .blk.seg > .rz { opacity: 0; } .blk.seg:hover > .rl, .blk.seg:hover > .rz, .blk.seg.sel > .rl, .blk.seg.sel > .rz { opacity: 1; }
+.blk.fx { background: color-mix(in srgb, var(--c, #5b8cff) 30%, transparent); border-color: var(--c, #5b8cff); padding: 0 10px; gap: 5px; }
+.blk.fx em { font-style: normal; flex: none; font-size: 12px; pointer-events: none; }
+.blk.gam { padding: 0; border-radius: 4px; } .blk.gam.muted { opacity: .35; }
+.blk.gam .wf { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.blk.gam .wf path { stroke: #7dd3fc; stroke-width: .8; fill: none; opacity: .9; }
+.blk.gam span { position: absolute; left: 6px; top: 2px; font-size: 10.5px; color: #cdd7ee; text-shadow: 0 1px 2px #000; }
+#snapl { display: none; position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #fbbf24; pointer-events: none; z-index: 4; box-shadow: 0 0 6px #fbbf24; }
+.tc { font: 600 13px "Cascadia Mono", "Consolas", monospace; color: #fff; background: rgba(255,255,255,.08); border-radius: 7px; padding: 3px 8px; letter-spacing: .4px; }
+.tzs { width: 90px; accent-color: var(--ac); }
+/* ===== bibliothèque d'effets ===== */
+.plbl { margin: 14px 0 6px; font-size: 11.5px; color: var(--mu); text-transform: uppercase; letter-spacing: .6px; }
+.pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 7px; }
+.pcard { display: flex; flex-direction: column; gap: 2px; text-align: left; padding: 9px 10px; background: var(--hover); border: 1px solid var(--line); border-radius: 10px; color: var(--tx); cursor: grab; font: inherit; }
+.pcard:hover { border-color: var(--ac); background: rgba(124,156,255,.12); }
+.pcard i { font-style: normal; font-size: 18px; } .pcard b { font-size: 12.5px; } .pcard small { color: var(--mu); font-size: 11px; line-height: 1.25; }
+.popt { margin-top: 8px; }
+
+.blk.fx { bottom: auto; }
+
+/* ===== menu contextuel de la timeline, éléments désactivés, sélection multiple ===== */
+.ctxm button { display: flex; justify-content: space-between; align-items: center; gap: 22px; }
+.ctxm button:disabled { opacity: .38; cursor: default; }
+.ctxm kbd { font: 500 11px "Segoe UI", sans-serif; color: var(--mu); }
+.ctxm hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; }
+.blk.off { opacity: .45; background-image: repeating-linear-gradient(135deg, rgba(255,255,255,.12) 0 6px, transparent 6px 12px); }
+.blk.off span { text-decoration: line-through; }
+
+/* ===== seuil d'aimantation, annuler / rétablir ===== */
+.snapw { display: inline-flex; align-items: center; gap: 3px; font-size: 11.5px; color: var(--mu); }
+.snapw input { width: 42px; box-sizing: border-box; background: var(--hover); color: var(--tx); border: 1px solid var(--line); border-radius: 7px; padding: 3px 4px; font: inherit; font-size: 12px; text-align: right; }
+#undob:disabled, #redob:disabled { opacity: .38; cursor: default; }

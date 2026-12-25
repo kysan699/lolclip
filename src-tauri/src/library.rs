@@ -116,7 +116,20 @@ pub fn rename_clip(state: State<AppState>, path: String, new_name: String) -> Re
     let same_file = target.to_string_lossy().to_lowercase() == canon.to_string_lossy().to_lowercase();   // simple changement de casse
     if target.exists() && !same_file { return Err("Un clip porte déjà ce nom".into()); }
     std::fs::rename(&canon, &target).map_err(|e| format!("Renommage impossible : {e}"))?;
+    let side = canon.with_extension("json");   // les donnees d'actions suivent le clip
+    if side.exists() { let _ = std::fs::rename(&side, target.with_extension("json")); }
     Ok(p.with_file_name(&file).to_string_lossy().into_owned())
+}
+
+/// Donnees d'actions d'un clip (touches, objets, vie, evenements recales sur le clip), si elles existent.
+#[tauri::command]
+pub fn clip_meta(state: State<AppState>, path: String) -> Option<GameMeta> {
+    let canon = std::fs::canonicalize(std::path::PathBuf::from(&path)).ok()?;
+    let in_lib = ["Clips", "Shorts"].iter().any(|sub| {
+        std::fs::canonicalize(state.dir.join(sub)).map_or(false, |d| canon.parent() == Some(d.as_path()))
+    });
+    if !in_lib { return None; }
+    serde_json::from_slice(&std::fs::read(canon.with_extension("json")).ok()?).ok()
 }
 
 /// Supprime un clip ou un short de la bibliotheque. Securite : uniquement un .mp4 situe directement dans
@@ -131,7 +144,8 @@ pub fn delete_clip(state: State<AppState>, path: String) -> Result<(), String> {
     });
     let is_mp4 = canon.extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("mp4"));
     if !in_lib || !is_mp4 { return Err("Ce fichier n'est pas un clip de la bibliothèque".into()); }
-    rm(&canon)
+    rm(&canon)?;
+    rm(&canon.with_extension("json"))   // donnees d'actions du clip
 }
 
 /// Supprime du disque un media importe dans l'editeur (MP4, MOV, WebM, MP3, WAV uniquement).

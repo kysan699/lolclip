@@ -4,7 +4,7 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { label, LEv, LGame } from "./labels";
-import { confirmDialog } from "./dialog";
+import { confirmDialog, contextMenu } from "./dialog";
 
 export interface EdGame extends LGame {
   title?: string | null;
@@ -14,10 +14,10 @@ export interface EdGame extends LGame {
 }
 export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
 interface Box { x: number; y: number; w: number; h: number }
-interface Seg { s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
-interface Cap { s: number; e: number; t: string }
-interface Aud { path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
-interface Ovl { path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
+interface Seg { off?: boolean; s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
+interface Cap { off?: boolean; s: number; e: number; t: string }
+interface Aud { off?: boolean; path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
+interface Ovl { off?: boolean; path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
 interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
 /** Overlay d'actions (sorts, objets, touches) : reglages memorises. */
 interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean; cats: Record<ActCat, boolean>; v?: number }
@@ -32,12 +32,12 @@ interface KAct extends Act { T: number; len: number }
 /** Une apparition d'icone : glisse de (x0,y0) vers (x1,y1) (centre de la carte, pixels de SORTIE). */
 interface KInst { col: string; chev: number; cs: number; key: string; icon: string; glyph: string; ts: number; te: number; slide: number; fi: number; fo: number; x0: number; y0: number; x1: number; y1: number; S: number; cardH: number }
 interface Preset { name: string; layout: Layout; A: Box; B: Box; pipTop: boolean; pipRatio: number; asp?: string; rects?: Record<"gameplay" | "background", { x: number; y: number; w: number; h: number }>; bgCrop?: Box; blurSigma?: number }
-interface Txt { t: string; x: number; y: number; s: number; e: number; size: number; color: string }
-interface Stk { emoji: string; x: number; y: number; size: number; s: number; e: number }
+interface Txt { off?: boolean; t: string; x: number; y: number; s: number; e: number; size: number; color: string }
+interface Stk { off?: boolean; emoji: string; x: number; y: number; size: number; s: number; e: number }
 interface Style { font: string; size: number; color: string; hl: string; outline: string; outlineW: number; shadow: number; anim: "none" | "word" | "highlight"; pos: number }
 type Layout = "center" | "blur" | "split";
 type K = "A" | "B";
-type Kind = "txt" | "stk" | "aud" | "cap" | "ovl";
+type Kind = "txt" | "stk" | "aud" | "cap" | "ovl" | "fx";
 type Sel = { k: Kind; i: number } | null;
 
 export const isEditorOpen = () => alive;
@@ -51,15 +51,15 @@ const fmt = (t: number) => { const s = Math.max(0, Math.floor(t)); return `${Mat
 const fmt1 = (t: number) => `${fmt(t)}.${Math.floor((Math.max(0, t) % 1) * 10)}`;
 const FONTS = ["Impact", "Arial Black", "Segoe UI Black", "Bahnschrift", "Comic Sans MS"];
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
-const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu"], ["fadeblack", "Fondu au noir"], ["slideleft", "Glissement"],
+const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu enchaîné"], ["fadewhite", "Flash blanc"], ["hblur", "Whip pan"], ["fadeblack", "Fondu au noir"], ["slideleft", "Glissement"],
   ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
 const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
 const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
 const TABTIP: Record<string, string> = { seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", kb: "Actions : overlay des sorts, objets et touches", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
-const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["media", "Médias"], ["text", "Texte"], ["kb", "Actions"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
+const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["fx", "Effets"], ["media", "Médias"], ["text", "Texte"], ["kb", "Actions"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
 const VEXT = ["mp4", "mov", "webm", "mkv", "m4v"], AEXT = ["mp3", "wav", "ogg", "m4a", "aac", "flac"];
 
-let alive = false, g: EdGame, ctx: Ctx, v: HTMLVideoElement, cv: CanvasRenderingContext2D, tc: CanvasRenderingContext2D, bg: CanvasRenderingContext2D, cvEl: HTMLCanvasElement;
+let cpFn: (() => void) | null = null, alive = false, g: EdGame, ctx: Ctx, v: HTMLVideoElement, cv: CanvasRenderingContext2D, tc: CanvasRenderingContext2D, fxc: CanvasRenderingContext2D, fxg: CanvasRenderingContext2D, bg: CanvasRenderingContext2D, cvEl: HTMLCanvasElement;
 let SW = 1920, SH = 1080, layout: Layout = "blur", boxes: Record<K, Box>, active: K = "A", pipTop = true, pipRatio = 0.35, tab = "seq";
 let segs: Seg[] = [], sel = 0, ci = 0, cursor = 0, starts: number[] = [], lens: number[] = [], total = 0;
 let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] = [], stks: Stk[] = [], auds: Aud[] = [], ovls: Ovl[] = [], mainVol = 1;
@@ -222,8 +222,8 @@ function deleteActs() {
   for (const id of actSel) (actEd[id] ??= {}).del = true;
   actSel = new Set(); actsTouched(); ctx.toast(`${n} action${n > 1 ? "s" : ""} supprimée${n > 1 ? "s" : ""} (restaurables dans l'onglet Actions)`);
 }
-/** Couleurs des bordures : sorts classiques cyan, sorts d'invocateur dore, auto-attaques rouge corail, objets vert, clutch rose. */
-const KC = { spell: "#4fd8ff", summ: "#ffc83d", aa: "#ff6b6b", item: "#6df0a9", clutch: "#f472b6" };
+/** Couleurs des bordures : sorts classiques cyan, sorts d'invocateur dore, auto-attaques blanc argent, objets vert, clutch rose. */
+const KC = { spell: "#4fd8ff", summ: "#ffc83d", aa: "#e3eaf5", item: "#6df0a9", clutch: "#f472b6" };
 const actCol = (a: Act) => (a.cat === "spell" ? (a.key === "D" || a.key === "F" ? KC.summ : KC.spell) : a.cat === "aa" ? KC.aa : a.cat === "item" ? KC.item : a.cat === "clutch" ? KC.clutch : KC.spell);
 const kbBd = (S: number) => Math.max(2, S * 0.05), kbRad = (S: number) => S * 0.2;
 /** Largeur du badge de touche (estimee, identique a l'apercu et a l'export). */
@@ -305,7 +305,7 @@ function drawKb() {
 }
 /** Meme overlay pour l'export : fonds arrondis, touches et glissements en ASS (les icones sont incrustees par FFmpeg). */
 function kbAssParts(): { under: string[]; over: string[] } {
-  const under: string[] = [], over: string[] = []; if (!kb.on || !g.inputs?.length) return { under, over };
+  const under: string[] = [], over: string[] = []; if (!kb.on || !g.inputs?.length || !shown("act")) return { under, over };
   const R = Math.round, ms = (x: number) => R(x * 1000);
   const hexA = (op: number) => R((1 - clamp(op, 0, 1)) * 255).toString(16).padStart(2, "0").toUpperCase();
   const bgr = (h: string) => h.slice(5, 7) + h.slice(3, 5) + h.slice(1, 3);   // #RRGGBB -> BBGGRR
@@ -334,6 +334,427 @@ function kbAssParts(): { under: string[]; over: string[] } {
 }
 const kbAss = () => kbAssParts().under;
 
+/* ================= pistes : verrou, visibilite, muet, solo ================= */
+type TrkId = "vid" | "act" | "fx" | "ovl" | "txt" | "gam" | "aud" | "cap";
+interface TrkState { lock: boolean; hide: boolean; mute: boolean; solo: boolean }
+type TrkCap = "lock" | "hide" | "mute" | "solo";
+interface TrkDef { id: TrkId; tag: string; name: string; caps: TrkCap[]; tab: string }
+const TRKS: TrkDef[] = [
+  { id: "vid", tag: "V1", name: "Vidéo", caps: ["lock"], tab: "seq" },
+  { id: "act", tag: "ACT", name: "Actions", caps: ["lock", "hide"], tab: "kb" },
+  { id: "fx", tag: "FX", name: "Effets", caps: ["lock", "hide"], tab: "fx" },
+  { id: "ovl", tag: "V2", name: "Incrustations", caps: ["lock", "hide"], tab: "media" },
+  { id: "txt", tag: "T", name: "Textes", caps: ["lock", "hide"], tab: "text" },
+  { id: "gam", tag: "A1", name: "Son du jeu", caps: ["lock", "mute", "solo"], tab: "audio" },
+  { id: "aud", tag: "A2", name: "Micro / musique", caps: ["lock", "mute", "solo"], tab: "audio" },
+  { id: "cap", tag: "ST", name: "Sous-titres", caps: ["lock", "hide"], tab: "caps" },
+];
+/** Piste de chaque type d'element (pour le verrouillage et l'inspecteur). */
+const KIND_TRK: Record<string, TrkId> = { seg: "vid", act: "act", fx: "fx", ovl: "ovl", txt: "txt", stk: "txt", gam: "gam", aud: "aud", cap: "cap" };
+const defTrk = (): Record<TrkId, TrkState> => Object.fromEntries(TRKS.map(t => [t.id, { lock: false, hide: false, mute: false, solo: false }])) as Record<TrkId, TrkState>;
+let trk: Record<TrkId, TrkState> = defTrk(), snapOn = true, snapPx = 8, snapOff = false, wave: number[] | null = null;
+const WAVE_RATE = 10;   // tranches de forme d'onde par seconde de source
+const isLocked = (k: string) => !!trk[KIND_TRK[k]]?.lock;
+const shown = (id: TrkId) => !trk[id].hide;
+/** Une piste audio est audible si elle n'est pas muette et, quand une piste est en solo, si c'est elle. */
+const audible = (id: "gam" | "aud") => { const any = trk.gam.solo || trk.aud.solo; return !trk[id].mute && (!any || trk[id].solo); };
+const gameVol = () => (audible("gam") ? clamp(mainVol, 0, 1) : 0);
+function loadTrk() { try { const sv = JSON.parse(localStorage.getItem(`vtrk:${g.id}`) ?? "{}"); trk = { ...defTrk(), ...sv }; } catch { trk = defTrk(); } snapOn = localStorage.getItem("vsnap") !== "0"; snapPx = clamp(Number(localStorage.getItem("vsnappx")) || 8, 2, 30); }
+function saveTrk() { try { localStorage.setItem(`vtrk:${g.id}`, JSON.stringify(trk)); localStorage.setItem("vsnap", snapOn ? "1" : "0"); localStorage.setItem("vsnappx", String(snapPx)); } catch { /* stockage indisponible */ } }
+/** Forme d'onde de l'audio de la partie (pistes « Son du jeu »), calculee par FFmpeg cote Rust. */
+async function loadWave() {
+  if (!g.video) return;
+  try { const r = await invoke<number[] | null>("waveform", { video: g.video, perSec: WAVE_RATE }); wave = Array.isArray(r) && r.length ? r : null; } catch { wave = null; }
+  drawMaster();
+}
+
+/* ================= effets : camera, transitions rapides, VFX (piste « Effets ») ================= */
+type FxKind = "punch" | "zin" | "zout" | "shake" | "flash" | "dip" | "vig" | "bars" | "mblur" | "glitch";
+/** Effet place sur la timeline de SORTIE (comme un calque d'ajustement) : `a` = intensite propre a l'effet. */
+interface Fx { off?: boolean; kind: FxKind; s: number; e: number; a: number }
+interface FxDef { name: string; ico: string; len: number; a: number; lo: number; hi: number; step: number; param: string; fmt: (a: number) => string; col: string }
+const pct = (a: number) => `${Math.round(a * 100)} %`;
+const FXD: Record<FxKind, FxDef> = {
+  punch: { name: "Zoom punch", ico: "💥", len: 0.7, a: 0.18, lo: 0.04, hi: 0.5, step: 0.01, param: "Intensité du zoom", fmt: a => `+${pct(a)}`, col: "#5b8cff" },
+  zin: { name: "Zoom avant progressif", ico: "🔎", len: 2.5, a: 0.3, lo: 0.05, hi: 0.8, step: 0.01, param: "Zoom final", fmt: a => `+${pct(a)}`, col: "#5b8cff" },
+  zout: { name: "Zoom arrière progressif", ico: "🔍", len: 2.5, a: 0.3, lo: 0.05, hi: 0.8, step: 0.01, param: "Zoom de départ", fmt: a => `+${pct(a)}`, col: "#5b8cff" },
+  shake: { name: "Camera shake", ico: "📳", len: 0.6, a: 0.012, lo: 0.004, hi: 0.04, step: 0.001, param: "Amplitude", fmt: a => `${(a * 100).toFixed(1)} %`, col: "#5b8cff" },
+  flash: { name: "Flash d'impact", ico: "⚡", len: 0.3, a: 0.9, lo: 0.2, hi: 1, step: 0.05, param: "Opacité", fmt: pct, col: "#fbbf24" },
+  dip: { name: "Fondu au noir", ico: "🌑", len: 1, a: 1, lo: 0.3, hi: 1, step: 0.05, param: "Opacité", fmt: pct, col: "#94a3b8" },
+  vig: { name: "Vignette cinéma", ico: "◐", len: 3, a: 0.7, lo: 0.1, hi: 1, step: 0.05, param: "Intensité", fmt: pct, col: "#f472b6" },
+  bars: { name: "Bandes cinéma", ico: "🎬", len: 3, a: 21 / 9, lo: 1.6, hi: 3.6, step: 0.01, param: "Format", fmt: a => `${a.toFixed(2)}:1`, col: "#f472b6" },
+  mblur: { name: "Flou de mouvement", ico: "💨", len: 0.5, a: 0.02, lo: 0.005, hi: 0.06, step: 0.001, param: "Force", fmt: a => `${(a * 100).toFixed(1)} %`, col: "#34d399" },
+  glitch: { name: "Glitch RVB", ico: "👾", len: 0.4, a: 0.012, lo: 0.004, hi: 0.04, step: 0.001, param: "Décalage", fmt: a => `${(a * 100).toFixed(1)} %`, col: "#34d399" },
+};
+let fxs: Fx[] = [], pWin = 2, pWhole = false;
+const fxU = (f: Fx, t: number) => (t - f.s) / Math.max(1e-6, f.e - f.s);
+const easeIO = (u: number) => 0.5 - 0.5 * Math.cos(Math.PI * u);
+const punchEnv = (u: number) => (u < 0.2 ? 1 - Math.pow(1 - u / 0.2, 3) : 0.5 + 0.5 * Math.cos((Math.PI * (u - 0.2)) / 0.8));
+const fxActive = (f: Fx, t: number) => t >= f.s && t <= f.e;
+/** Camera : zoom et decalage (px de sortie) cumules de tous les effets actifs a l'instant t. Memes formules que l'export (shorts.rs). */
+function fxCam(t: number): { z: number; dx: number; dy: number } {
+  let z = 1, dx = 0, dy = 0;
+  for (const f of fxs) {
+    if (f.off || !fxActive(f, t)) continue;
+    const u = fxU(f, t);
+    if (f.kind === "punch") z += clamp(f.a, 0.02, 0.6) * punchEnv(u);
+    else if (f.kind === "zin") z += clamp(f.a, 0.02, 0.8) * easeIO(u);
+    else if (f.kind === "zout") z += clamp(f.a, 0.02, 0.8) * (1 - easeIO(u));
+    else if (f.kind === "shake") {
+      const a = clamp(f.a, 0.002, 0.05), amp = a * OW * (1 - u);
+      z += 3.2 * a; dx += amp * (Math.sin(61 * t) + 0.6 * Math.sin(113 * t + 1)); dy += amp * (Math.sin(53 * t + 2) + 0.6 * Math.sin(97 * t));
+    }
+  }
+  return { z, dx, dy };
+}
+/** Opacite d'un flash (montee rapide puis decroissance) ou d'un fondu au noir (triangle), comme les fondus FFmpeg de l'export. */
+function fxOverlayAlpha(f: Fx, t: number): number {
+  const len = f.e - f.s, din = f.kind === "flash" ? Math.max(0.01, Math.min(0.04, len * 0.15)) : len / 2, dout = Math.max(len - din, 0.01), r = t - f.s;
+  return clamp(f.a, 0.1, 1) * (r < din ? r / din : Math.max(0, 1 - (r - din) / dout));
+}
+function fxBlur(sigmaPx: number) {   // flou de mouvement horizontal : moyenne de copies decalees (ecart-type = sigma)
+  fxc.clearRect(0, 0, W, H); fxc.drawImage(cvEl, 0, 0);
+  const n = 11, half = sigmaPx * 1.73;
+  cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H);
+  for (let i = 0; i < n; i++) { cv.globalAlpha = 1 / (i + 1); cv.drawImage(fxc.canvas, -half + (2 * half * i) / (n - 1), 0); }
+  cv.globalAlpha = 1;
+}
+function fxRgb(d: number) {   // glitch : canaux rouge / bleu decales de part et d'autre du vert
+  fxc.clearRect(0, 0, W, H); fxc.drawImage(cvEl, 0, 0);
+  cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); cv.globalCompositeOperation = "lighter";
+  for (const [col, dx] of [["#f00", -d], ["#0f0", 0], ["#00f", d]] as const) {
+    fxg.globalCompositeOperation = "source-over"; fxg.clearRect(0, 0, W, H); fxg.drawImage(fxc.canvas, dx, 0);
+    fxg.globalCompositeOperation = "multiply"; fxg.fillStyle = col; fxg.fillRect(0, 0, W, H); fxg.globalCompositeOperation = "source-over";
+    cv.drawImage(fxg.canvas, 0, 0);
+  }
+  cv.globalCompositeOperation = "source-over";
+}
+/** Applique les effets actifs a l'image deja composee (avant incrustations, textes et overlay d'actions). */
+function applyFx() {
+  if (!fxs.length || !shown("fx")) return;
+  const t = cursor, act = fxs.filter(f => !f.off && fxActive(f, t)); if (!act.length) return;
+  const f = W / OW, cam = fxCam(t);
+  if (cam.z !== 1 || cam.dx || cam.dy) {
+    fxc.clearRect(0, 0, W, H); fxc.drawImage(cvEl, 0, 0);
+    cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H);
+    const w = W * cam.z, h = H * cam.z; cv.drawImage(fxc.canvas, (W - w) / 2 - cam.dx * f, (H - h) / 2 - cam.dy * f, w, h);
+  }
+  for (const x of act) {
+    const u = fxU(x, t);
+    if (x.kind === "mblur") fxBlur(clamp(x.a * OW, 2, 90) * f);
+    else if (x.kind === "glitch") { if (t % 0.12 < 0.06) fxRgb(Math.round(clamp(x.a * OW, 2, 70)) * f); }
+    else if (x.kind === "vig") {
+      const ang = clamp(x.a, 0.1, 1) * (Math.PI / 3) * Math.min(1, u / 0.25, (1 - u) / 0.25), R = Math.hypot(W / 2, H / 2);
+      const gr = cv.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, R);
+      for (let i = 0; i <= 20; i++) gr.addColorStop(i / 20, `rgba(0,0,0,${(1 - Math.pow(Math.cos(ang * 1.053 * (i / 20)), 4)).toFixed(3)})`);   // meme courbe que le filtre vignette de FFmpeg
+      cv.fillStyle = gr; cv.fillRect(0, 0, W, H);
+    } else if (x.kind === "bars") {
+      const bh = Math.max(0, Math.round((OH - OW / clamp(x.a, 1.6, 3.6)) / 4) * 2) * f; cv.fillStyle = "#000"; cv.fillRect(0, 0, W, bh); cv.fillRect(0, H - bh, W, bh);
+    }
+  }
+  for (const x of act) if (x.kind === "flash" || x.kind === "dip") { cv.globalAlpha = fxOverlayAlpha(x, t); cv.fillStyle = x.kind === "flash" ? "#fff" : "#000"; cv.fillRect(0, 0, W, H); cv.globalAlpha = 1; }
+}
+function loadFx() { try { fxs = (JSON.parse(localStorage.getItem(`vfx:${g.id}`) ?? "[]") as Fx[]).filter(f => f && FXD[f.kind] && Number.isFinite(f.s) && Number.isFinite(f.e)); } catch { fxs = []; } }
+function saveFx() { try { localStorage.setItem(`vfx:${g.id}`, JSON.stringify(fxs)); } catch { /* stockage indisponible */ } }
+function addFx(kind: FxKind, at = cursor, len?: number): number {
+  const d = FXD[kind], st = clamp(at, 0, Math.max(0, total - 0.3)), e = Math.max(st + 0.3, Math.min(Math.max(total, st + 0.3), st + (len ?? d.len)));
+  fxs.push({ kind, s: st, e, a: d.a }); const i = fxs.length - 1;
+  selItem = { k: "fx", i }; actSel = new Set(); tab = "fx"; saveFx(); drawMaster(); renderPanel(); dirty = true; return i;
+}
+/** Temps de sortie d'un instant de la source (null s'il est coupe du montage). */
+function outTime(srcT: number): number | null { for (let i = 0; i < segs.length; i++) if (srcT >= segs[i].s && srcT < segs[i].e) return starts[i] + (srcT - segs[i].s) / segs[i].speed; return null; }
+/** « Zoom punch » automatique sur chacun de tes kills. */
+function punchKills() {
+  let n = 0;
+  for (const e of g.events) if (e.mine && e.kind === "kill") { const T = outTime(e.video_time); if (T !== null) { fxs.push({ kind: "punch", s: Math.max(0, T - 0.1), e: T + 0.6, a: FXD.punch.a }); n++; } }
+  if (n) { saveFx(); drawMaster(); renderPanel(); dirty = true; }
+  ctx.toast(n ? `Zoom punch ajouté sur ${n} kill${n > 1 ? "s" : ""}` : "Aucun de tes kills dans la partie montée");
+}
+
+/* ---- presets : vitesse (decoupe en sous-sequences), transitions (a la coupe), effets (piste Effets) ---- */
+interface FxPreset { id: string; name: string; sub: string; ico: string }
+const PRESET_GROUPS: [string, string, FxPreset[]][] = [
+  ["time", "Temps · vitesse", [
+    { id: "s:0.5", name: "Ralenti 50 %", sub: "action clé fluide", ico: "🐢" }, { id: "s:0.25", name: "Ralenti 25 %", sub: "super slow-mo", ico: "🐌" },
+    { id: "s:2", name: "Accéléré ×2", sub: "temps morts", ico: "⏩" }, { id: "s:4", name: "Accéléré ×4", sub: "déplacements", ico: "⏭" },
+    { id: "s:ramp", name: "Speed ramp", sub: "accélère puis impact au ralenti", ico: "🚀" }]],
+  ["cam", "Caméra · mouvement", [
+    { id: "punch", name: "Zoom punch", sub: "impact, retour fluide", ico: "💥" }, { id: "zin", name: "Zoom avant", sub: "ease-in-out", ico: "🔎" },
+    { id: "zout", name: "Zoom arrière", sub: "ease-in-out", ico: "🔍" }, { id: "shake", name: "Camera shake", sub: "tremblement d'impact", ico: "📳" }]],
+  ["trans", "Transitions (à la coupe)", [
+    { id: "t:fade", name: "Fondu enchaîné", sub: "cross dissolve", ico: "🌗" }, { id: "t:fadeblack", name: "Fondu au noir", sub: "dip to black", ico: "🌑" },
+    { id: "t:fadewhite", name: "Flash blanc", sub: "outplays", ico: "⚡" }, { id: "t:pixelize", name: "Glitch", sub: "pixelisation", ico: "👾" },
+    { id: "t:hblur", name: "Whip pan", sub: "balayage rapide", ico: "↔" }]],
+  ["vfx", "Effets visuels", [
+    { id: "flash", name: "Flash d'impact", sub: "à la tête de lecture", ico: "⚡" }, { id: "dip", name: "Fondu au noir", sub: "dans le plan", ico: "🌑" },
+    { id: "vig", name: "Vignette cinéma", sub: "bords assombris", ico: "◐" }, { id: "bars", name: "Bandes cinéma", sub: "format 21:9", ico: "🎬" },
+    { id: "mblur", name: "Flou de mouvement", sub: "filé horizontal", ico: "💨" }, { id: "glitch", name: "Glitch RVB", sub: "décalage des couleurs", ico: "👾" }]],
+];
+function srcAt(T: number): { i: number; p: number } { const i = segAt(T); return { i, p: segs[i].s + (T - starts[i]) * segs[i].speed }; }
+/** Remplace une sequence par plusieurs (copie des reglages) ; annule tout si le montage depasse la duree maximale. */
+function replaceSeg(i: number, pieces: Seg[]): boolean {
+  const old = segs.slice(); segs.splice(i, 1, ...pieces); lay();
+  if (total > MAXT || segs.length > 30) { segs = old; lay(); ctx.toast(total > MAXT ? `Le montage dépasserait ${MAXT} s` : "Trop de séquences (30 maximum)"); return false; }
+  return true;
+}
+/** Preset de vitesse : sur la sequence entiere, ou sur une zone autour de la tete de lecture (decoupee en sous-sequences). */
+function applySpeed(kind: string, T: number) {
+  const { i, p } = srcAt(T), sg = segs[i];
+  let plan: [number, number, number][];   // [debut source, fin source, vitesse] autour du point d'impact p
+  if (kind === "ramp") plan = [[-2, -1.5, 1.3], [-1.5, -1, 1.9], [-1, -0.5, 2.8], [-0.5, 0, 4], [0, 0.4, 0.25], [0.4, 1, 0.5]];
+  else if (pWhole) plan = [[-1e9, 1e9, Number(kind)]];
+  else plan = [[-pWin / 2, pWin / 2, Number(kind)]];
+  // zones bornees a la sequence, contigues, de 0,2 s minimum (les trop courtes sont absorbees par leur voisine)
+  const z: [number, number, number][] = [];
+  for (const [a, b, sp] of plan) { const x = clamp(p + a, sg.s, sg.e), y = clamp(p + b, sg.s, sg.e); if (y - x < 0.01) continue; if (z.length && x - z[z.length - 1][1] > 1e-6) z[z.length - 1][1] = x; z.push([x, y, sp]); }
+  for (let j = z.length - 1; j >= 0; j--) if (z[j][1] - z[j][0] < 0.2) { if (j > 0) { z[j - 1][1] = z[j][1]; z.splice(j, 1); } else if (z.length > 1) { z[1][0] = z[0][0]; z.splice(0, 1); } }
+  if (!z.length) return ctx.toast("Zone trop courte pour cet effet");
+  const pieces: Seg[] = []; let first = true, selPiece = 0;
+  const mk = (s0: number, e0: number, speed: number): Seg => { const r: Seg = { ...sg, s: s0, e: e0, speed, tr: first ? sg.tr : "cut", trd: first ? sg.trd : 0.4 }; first = false; return r; };
+  if (z[0][0] - sg.s >= 0.2) pieces.push(mk(sg.s, z[0][0], sg.speed)); else z[0][0] = sg.s;
+  selPiece = pieces.length;
+  for (const [a, b, sp] of z) pieces.push(mk(a, b, sp));
+  const last = z[z.length - 1];
+  if (sg.e - last[1] >= 0.2) pieces.push(mk(last[1], sg.e, sg.speed)); else pieces[pieces.length - 1].e = sg.e;
+  if (replaceSeg(i, pieces)) { sel = i + selPiece; update(); seekOut(starts[sel]); renderPanel(); ctx.toast(kind === "ramp" ? "Speed ramp appliqué" : `Vitesse ${Number(kind)}× appliquée`); }
+}
+/** Transition : sur la coupe la plus proche, ou en coupant la sequence a la tete de lecture. */
+function applyTransition(tr: string, T: number) {
+  let j = segAt(T);
+  if (!(j > 0 && T - starts[j] < 0.25)) {
+    seekOut(T); const n0 = segs.length; sel = segAt(T); splitSeg();
+    if (segs.length === n0) return ctx.toast("Place la tête de lecture à l'intérieur d'une séquence, à plus de 0,3 s de ses bords");
+    j = sel;
+  }
+  if (j <= 0) return ctx.toast("Une transition relie deux séquences : place la tête de lecture plus loin dans la vidéo");
+  segs[j].tr = tr; segs[j].trd = tr === "hblur" ? 0.25 : tr === "fadewhite" ? 0.3 : tr === "pixelize" ? 0.35 : 0.5;
+  lay(); update(); seekOut(starts[j]); renderPanel(); ctx.toast("Transition appliquée à la coupe");
+}
+function applyFxPreset(id: string, T = cursor) {
+  if (id.startsWith("s:")) applySpeed(id.slice(2), T); else if (id.startsWith("t:")) applyTransition(id.slice(2), T); else if (id in FXD) addFx(id as FxKind, T);
+}
+function panelFx(pn: HTMLElement) {
+  const sf = selItem?.k === "fx" ? fxs[selItem.i] : null, i = selItem?.i ?? -1;
+  const insp = sf ? (() => { const d = FXD[sf.kind]; return `<div class="grp"><div class="lbl">${d.ico} ${d.name}</div>
+    <div class="lgrid"><label>Début (s)<input id="fxs" type="number" step="0.05" min="0" value="${sf.s.toFixed(2)}"></label><label>Fin (s)<input id="fxe" type="number" step="0.05" min="0" value="${sf.e.toFixed(2)}"></label></div>
+    ${row(`${d.param} : <b id="fxav">${d.fmt(sf.a)}</b>`, `<input id="fxa" type="range" min="${d.lo}" max="${d.hi}" step="${d.step}" value="${sf.a}">`)}
+    <div class="edrow"><button class="btn s" id="fxdup">Dupliquer</button><button class="btn s" id="fxdel">Supprimer</button></div></div>`; })()
+    : `<p class="hint">Clique un effet de la piste « Effets » pour régler sa durée et son intensité.</p>`;
+  pn.innerHTML = `${insp}<div class="grp"><div class="lbl">Bibliothèque de presets</div>
+    <p class="hint">Clique un preset pour l'appliquer à la tête de lecture, ou glisse-le sur la timeline.</p>
+    ${PRESET_GROUPS.map(([gid, gname, list]) => `<div class="plbl">${gname}</div><div class="pgrid">${list.map(p => `<button class="pcard" draggable="true" data-p="${p.id}" title="${esc(p.sub)}"><i>${p.ico}</i><b>${esc(p.name)}</b><small>${esc(p.sub)}</small></button>`).join("")}</div>${gid === "time" ? `
+      <div class="popt">${row(`Zone autour de la tête de lecture : <b id="pwv">${pWin.toFixed(1)} s</b>`, `<input id="pw" type="range" min="0.6" max="8" step="0.2" value="${pWin}">`)}
+      <label class="chk"><input id="pwh" type="checkbox"${pWhole ? " checked" : ""}><span>Appliquer à toute la séquence</span></label></div>` : ""}${gid === "cam" ? `<div class="edrow"><button class="btn s" id="pk">Zoom punch sur tous mes kills</button></div>` : ""}`).join("")}</div>`;
+  pn.querySelectorAll<HTMLElement>(".pcard").forEach(b => {
+    b.onclick = () => applyFxPreset(b.dataset.p!);
+    b.addEventListener("dragstart", e => { e.dataTransfer?.setData("text/lolclip-preset", b.dataset.p!); if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy"; });
+  });
+  const pw = pn.querySelector<HTMLInputElement>("#pw"); if (pw) pw.oninput = () => { pWin = Number(pw.value); $("#pwv").textContent = `${pWin.toFixed(1)} s`; };
+  const ph = pn.querySelector<HTMLInputElement>("#pwh"); if (ph) ph.onchange = () => { pWhole = ph.checked; };
+  const pk = pn.querySelector<HTMLElement>("#pk"); if (pk) pk.onclick = punchKills;
+  if (sf) {
+    const touch = () => { saveFx(); drawMaster(); dirty = true; };
+    const fs = pn.querySelector<HTMLInputElement>("#fxs")!, fe = pn.querySelector<HTMLInputElement>("#fxe")!, fa = pn.querySelector<HTMLInputElement>("#fxa")!;
+    fs.onchange = () => { if (Number.isFinite(fs.valueAsNumber)) { sf.s = clamp(fs.valueAsNumber, 0, sf.e - 0.1); touch(); renderPanel(); } };
+    fe.onchange = () => { if (Number.isFinite(fe.valueAsNumber)) { sf.e = Math.max(sf.s + 0.1, fe.valueAsNumber); touch(); renderPanel(); } };
+    fa.oninput = () => { sf.a = Number(fa.value); $("#fxav").textContent = FXD[sf.kind].fmt(sf.a); touch(); };
+    pn.querySelector<HTMLElement>("#fxdup")!.onclick = () => { const len = sf.e - sf.s; fxs.push({ ...sf, s: sf.e, e: sf.e + len }); selItem = { k: "fx", i: fxs.length - 1 }; touch(); renderPanel(); };
+    pn.querySelector<HTMLElement>("#fxdel")!.onclick = () => { fxs.splice(i, 1); selItem = null; touch(); renderPanel(); };
+  }
+}
+
+/* ================= selection multiple + menu contextuel (clic droit) ================= */
+/** Selection multiple de clips et d'elements (cles « seg:3 », « fx:1 »...) ; l'element principal reste `sel` / `selItem`. */
+let msel = new Set<string>();
+interface Tg { k: string; i: number }
+/** Tableau d'elements d'un type (cle -> tableau), pour les operations communes. */
+function itemsOf(k: string): { off?: boolean }[] {
+  return (k === "seg" ? segs : k === "txt" ? txts : k === "stk" ? stks : k === "cap" ? caps : k === "ovl" ? ovls : k === "aud" ? auds : k === "fx" ? fxs : []) as { off?: boolean }[];
+}
+/** Cibles des actions : la selection multiple, sinon l'element principal. Pistes verrouillees et index invalides ecartes. */
+function selTargets(): Tg[] {
+  const out: Tg[] = [], ok = (k: string, i: number) => Number.isInteger(i) && i >= 0 && i < itemsOf(k).length && !isLocked(k);
+  for (const key of msel) { const [k, n] = key.split(":"); if (ok(k, Number(n))) out.push({ k, i: Number(n) }); }
+  if (!out.length) { if (selItem && ok(selItem.k, selItem.i)) out.push({ k: selItem.k, i: selItem.i }); else if (!selItem && ok("seg", sel)) out.push({ k: "seg", i: sel }); }
+  return out;
+}
+/** Active / desactive : si au moins un element est actif on les desactive tous, sinon on les active. Un clip desactive garde sa duree. */
+function toggleOff(t: Tg[]) {
+  if (!t.length) return;
+  const off = t.some(x => !itemsOf(x.k)[x.i].off);
+  for (const x of t) itemsOf(x.k)[x.i].off = off || undefined;
+  if (t.some(x => x.k === "fx")) saveFx();
+  drawMaster(); dirty = true; ctx.toast(off ? "Désactivé" : "Activé");
+}
+function dupItem(k: string, i: number) {
+  const [s0, e0] = seItem(k as Kind, i), len = e0 - s0;
+  if (k === "txt") txts.push({ ...structuredClone(txts[i]), s: e0, e: e0 + len });
+  else if (k === "stk") stks.push({ ...structuredClone(stks[i]), s: e0, e: e0 + len });
+  else if (k === "cap") caps.push({ ...structuredClone(caps[i]), s: e0, e: e0 + len });
+  else if (k === "fx") { fxs.push({ ...structuredClone(fxs[i]), s: e0, e: e0 + len }); saveFx(); }
+  else if (k === "ovl") ovls.push({ ...ovls[i], at: e0, el: mkVideo(ovls[i].path) });
+  else if (k === "aud") auds.push({ ...auds[i], at: e0, el: mkAudio(auds[i].path) });
+  else return;
+  selItem = { k: k as Kind, i: itemsOf(k).length - 1 };
+}
+/** Duplique : une sequence est copiee juste apres elle-meme (verifie la duree max et les 30 sequences), un element est copie a la suite. */
+function dupTargets(t = selTargets()) {
+  if (!t.length) return;
+  const si = t.filter(x => x.k === "seg").map(x => x.i).sort((a, b) => b - a);
+  if (si.length) {
+    const old = segs.slice();
+    for (const i of si) segs.splice(i + 1, 0, { ...segs[i], tr: "cut", trd: 0.4 });
+    lay();
+    if (total > MAXT || segs.length > 30) { segs = old; lay(); return ctx.toast(total > MAXT ? `Le montage dépasserait ${MAXT} s` : "Trop de séquences (30 maximum)"); }
+    sel = si[si.length - 1] + 1; selItem = null; msel = new Set([`seg:${sel}`]); update();
+  }
+  for (const x of t.filter(x => x.k !== "seg")) dupItem(x.k, x.i);
+  drawMaster(); renderPanel(); dirty = true; ctx.toast("Dupliqué");
+}
+/** Piste d'un type d'element (txt et stk partagent la piste Textes). */
+const trackKinds = (k: string): Kind[] => (KIND_TRK[k] === "txt" ? ["txt", "stk"] : [k as Kind]);
+/** Decale (ripple) les elements des types `kinds` situes apres chaque intervalle supprime. Complexite O(n x m) (n elements, m intervalles). */
+function shiftAfter(cuts: [number, number][], kinds: Kind[]) {
+  for (const k of kinds) for (let i = 0; i < itemsOf(k).length; i++) {
+    const [s0, e0] = seItem(k, i); let sh = 0;
+    for (const [a, b] of cuts) if (b <= s0 + 1e-6) sh += b - a;
+    if (sh > 0) setSE(k, i, s0 - sh, e0 - sh);
+  }
+}
+/** Supprime la selection. `ripple` : les elements de la meme piste qui suivent se decalent ; pour une sequence, TOUTES les pistes (hors actions,
+ *  deja liees au temps de la source) se decalent. Les sequences se suivent toujours : leur suppression referme le vide dans tous les cas. */
+function deleteTargets(ripple: boolean) {
+  const t = selTargets(); if (!t.length) return;
+  const si = t.filter(x => x.k === "seg").map(x => x.i).sort((a, b) => b - a), gen = t.filter(x => x.k !== "seg");
+  if (si.length && si.length >= segs.length) return ctx.toast("Il doit rester au moins une séquence.");
+  const cuts = new Map<string, [number, number][]>(), segCuts: [number, number][] = [];
+  for (const x of gen) { const [a, b] = seItem(x.k as Kind, x.i), tr = KIND_TRK[x.k]; if (!cuts.has(tr)) cuts.set(tr, []); cuts.get(tr)!.push([a, b]); }
+  for (const i of si) segCuts.push([starts[i], starts[i] + lens[i]]);
+  for (const k of ["txt", "stk", "cap", "ovl", "aud", "fx"]) {
+    const idx = gen.filter(x => x.k === k).map(x => x.i).sort((a, b) => b - a);
+    for (const i of idx) { if (k === "ovl") ovls[i].el.pause(); if (k === "aud") auds[i].el.pause(); itemsOf(k).splice(i, 1); }
+  }
+  if (gen.some(x => x.k === "fx")) saveFx();
+  for (const i of si) segs.splice(i, 1);
+  lay();
+  if (ripple) {
+    for (const [tr, c] of cuts) shiftAfter(c, tr === "txt" ? ["txt", "stk"] : [tr as Kind]);
+    if (segCuts.length) shiftAfter(segCuts, ["txt", "stk", "cap", "ovl", "aud", "fx"]);
+  }
+  selItem = null; msel = new Set(); sel = clamp(sel, 0, segs.length - 1); update(); seekOut(Math.min(cursor, total)); drawMaster(); renderPanel(); dirty = true;
+  ctx.toast(ripple ? "Supprimé (éléments suivants décalés)" : "Supprimé");
+}
+/** Coupe a la tete de lecture. `all` : tous les elements deverrouilles sous la tete de lecture, sinon la selection. Chaque element est coupe une fois. */
+function cutTargets(all: boolean) {
+  const t: Tg[] = [];
+  if (all) {
+    for (const k of ["txt", "stk", "cap", "ovl", "aud", "fx"]) itemsOf(k).forEach((_, i) => { if (!isLocked(k)) { const [a, b] = seItem(k as Kind, i); if (cursor > a + 0.05 && cursor < b - 0.05) t.push({ k, i }); } });
+    if (!isLocked("seg")) t.push({ k: "seg", i: segAt(cursor) });
+  } else t.push(...selTargets());
+  let n = 0;
+  for (const x of t.filter(x => x.k !== "seg").sort((a, b) => b.i - a.i)) { const before = itemsOf(x.k).length; selItem = { k: x.k as Kind, i: x.i }; splitAtCursor(); if (itemsOf(x.k).length > before) n++; }
+  const sg = t.find(x => x.k === "seg");
+  if (sg && segAt(cursor) === sg.i) { const before = segs.length; sel = sg.i; splitSeg(); if (segs.length > before) n++; }
+  if (!n) ctx.toast("Place la tête de lecture à l'intérieur de l'élément (à plus de 0,05 s de ses bords)");
+  selItem = null; msel = new Set(); drawMaster(); renderPanel(); dirty = true;
+}
+/** Menu du clic droit : sur un clip ou element (selon la selection), sur une action, ou sur le vide d'une piste. */
+function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
+  const tg = e.target as HTMLElement, b = tg.closest<HTMLElement>(".blk"), row = tg.closest<HTMLElement>("[data-trk]")?.dataset.trk as TrkId | undefined, T = tAt(e.clientX);
+  if (b && b.dataset.k === "act") {
+    const id = b.dataset.id!; if (!actSel.has(id)) actSel = new Set([id]); selItem = null; msel = new Set(); drawMaster(); dirty = true;
+    const n = actSel.size;
+    return contextMenu(e, [
+      { label: n > 1 ? `Supprimer ${n} actions` : "Supprimer l'action", hint: "Suppr", danger: true, run: deleteActs },
+      { label: "Réinitialiser le timing", run: () => { for (const x of actSel) delete actEd[x]; actsTouched(); } },
+      { sep: true, label: "" }, { label: "Tout sélectionner", hint: "Ctrl+A", run: () => { actSel = new Set(kbActions(false).map(a => a.id)); drawMaster(); renderPanel(); } },
+    ]);
+  }
+  if (b) {
+    let k = b.dataset.k!; const i = +b.dataset.i!; if (k === "gam") k = "seg";
+    const key = `${k}:${i}`;
+    if (!msel.has(key)) { msel = new Set([key]); if (k === "seg") { sel = i; selItem = null; } else selItem = { k: k as Kind, i }; }
+    actSel = new Set(); drawMaster(); dirty = true;
+    const t = selTargets(), n = t.length, locked = isLocked(k);
+    const allOff = t.length > 0 && t.every(x => itemsOf(x.k)[x.i].off), inside = t.some(x => { const [a, c] = x.k === "seg" ? [starts[x.i], starts[x.i] + lens[x.i]] : seItem(x.k as Kind, x.i); return T0() > a + 0.05 && T0() < c - 0.05; });
+    function T0() { return cursor; }
+    const segOnly = t.every(x => x.k === "seg");
+    return contextMenu(e, [
+      { label: "Couper à la tête de lecture", hint: "Ctrl+K", disabled: locked || !inside, run: () => cutTargets(false) },
+      { label: n > 1 ? `Dupliquer (${n})` : "Dupliquer", hint: "Ctrl+D", disabled: locked, run: () => dupTargets(t) },
+      { label: allOff ? "Activer" : "Désactiver", hint: "Maj+E", disabled: locked, run: () => toggleOff(t) },
+      { sep: true, label: "" },
+      { label: n > 1 ? `Supprimer (${n})` : "Supprimer", hint: "Suppr", danger: true, disabled: locked, run: () => deleteTargets(false) },
+      { label: segOnly ? "Supprimer et décaler les autres pistes" : "Supprimer et combler le vide (ripple)", hint: "Maj+Suppr", danger: true, disabled: locked, run: () => deleteTargets(true) },
+      { sep: true, label: "" },
+      { label: trk[KIND_TRK[k]].lock ? "Déverrouiller la piste" : "Verrouiller la piste", run: () => toggleTrk(KIND_TRK[k], "lock") },
+    ]);
+  }
+  // vide : tete de lecture, coupe globale, piste
+  const tr = row ? trk[row] : null;
+  contextMenu(e, [
+    { label: "Placer la tête de lecture ici", run: () => seekOut(T) },
+    { label: "Couper tout à la tête de lecture", hint: "Ctrl+K", run: () => cutTargets(true) },
+    { sep: true, label: "" },
+    { label: snapOn ? "Désactiver le magnétisme" : "Activer le magnétisme", hint: "S", run: toggleSnap },
+    { label: "Ajuster le zoom à la fenêtre", run: () => $("#tzfit").click() },
+    ...(row && tr ? [{ sep: true, label: "" }, { label: tr.lock ? "Déverrouiller la piste" : "Verrouiller la piste", run: () => toggleTrk(row, "lock") }] : []),
+  ]);
+}
+/* ================= historique Undo / Redo ================= */
+/** Instantane du MONTAGE (metadonnees uniquement : sequences, elements, retouches d'actions). Les medias importes sont references par leur
+ *  chemin ; leurs elements <video>/<audio> (donc leurs tampons) ne sont jamais conserves dans l'historique. */
+interface HState { segs: Seg[]; txts: Txt[]; stks: Stk[]; caps: Cap[]; fxs: Fx[]; ovls: Omit<Ovl, "el">[]; auds: Omit<Aud, "el">[]; actEd: Record<string, ActEdit> }
+const HIST_MAX = 50;
+let undoS: HState[] = [], redoS: HState[] = [], histCur: HState | null = null, histKey = "";
+const histSnap = (): HState => ({
+  segs: structuredClone(segs), txts: structuredClone(txts), stks: structuredClone(stks), caps: structuredClone(caps), fxs: structuredClone(fxs),
+  ovls: ovls.map(o => { const { el: _e, ...m } = o; return m; }), auds: auds.map(a => { const { el: _e, ...m } = a; return m; }), actEd: structuredClone(actEd),
+});
+function histBtns() {
+  const u = document.querySelector<HTMLButtonElement>("#undob"), r = document.querySelector<HTMLButtonElement>("#redob");
+  if (u) u.disabled = !undoS.length; if (r) r.disabled = !redoS.length;
+}
+/** Etat de depart : appele une fois le montage charge. */
+function histReset() { undoS = []; redoS = []; histCur = histSnap(); histKey = JSON.stringify(histCur); histBtns(); }
+/** Appele apres chaque geste (relachement de la souris, touche, changement de champ, menu) : si le montage a change depuis le dernier point
+ *  de controle, l'etat precedent est empile (50 maximum, le plus ancien est ecarte) et la pile Redo est videe. Cout O(taille du montage). */
+function checkpoint() {
+  if (!histCur || !alive) return;
+  const s2 = histSnap(), k = JSON.stringify(s2); if (k === histKey) return;
+  undoS.push(histCur); if (undoS.length > HIST_MAX) undoS.shift();
+  redoS = []; histCur = s2; histKey = k; histBtns();
+}
+/** Remplace le montage par un instantane ; les elements media existants sont reutilises (par chemin), les autres sont recrees, les inutilises mis en pause. */
+function histRestore(st: HState) {
+  const pool = new Map<string, HTMLMediaElement[]>(), put = (key: string, el: HTMLMediaElement) => { const a = pool.get(key); if (a) a.push(el); else pool.set(key, [el]); };
+  ovls.forEach(o => put("v:" + o.path, o.el)); auds.forEach(a => put("a:" + a.path, a.el));
+  segs = structuredClone(st.segs); txts = structuredClone(st.txts); stks = structuredClone(st.stks); caps = structuredClone(st.caps); fxs = structuredClone(st.fxs); actEd = structuredClone(st.actEd);
+  ovls = st.ovls.map(m => ({ ...structuredClone(m), el: (pool.get("v:" + m.path)?.pop() ?? mkVideo(m.path)) as HTMLVideoElement })) as Ovl[];
+  auds = st.auds.map(m => ({ ...structuredClone(m), el: (pool.get("a:" + m.path)?.pop() ?? mkAudio(m.path)) as HTMLAudioElement })) as Aud[];
+  for (const arr of pool.values()) arr.forEach(el => el.pause());
+  sel = clamp(sel, 0, segs.length - 1); selItem = null; msel = new Set(); actSel = new Set(); kbCache = null;
+  lay(); saveFx(); saveActEd(); update(); seekOut(Math.min(cursor, total)); drawMaster(); renderPanel(); dirty = true;
+  histCur = histSnap(); histKey = JSON.stringify(histCur); histBtns();
+}
+function undo() {
+  checkpoint();
+  const st = undoS.pop(); if (!st || !histCur) return ctx.toast("Rien à annuler");
+  redoS.push(histCur); histRestore(st); ctx.toast("Annulé");
+}
+function redo() {
+  checkpoint();
+  const st = redoS.pop(); if (!st || !histCur) return ctx.toast("Rien à rétablir");
+  undoS.push(histCur); histRestore(st); ctx.toast("Rétabli");
+}
+/** Zoom de la timeline autour de la tete de lecture (ou du centre de la zone visible si elle est hors ecran). */
+function zoomKey(f: number) {
+  const mt = $("#mt"), T = Math.max(total, 1), r0 = $("#mtr").getBoundingClientRect(), mr = mt.getBoundingClientRect();
+  let x0 = r0.left + (cursor / T) * r0.width;
+  if (x0 < mr.left + TH_W || x0 > mr.right) x0 = (mr.left + TH_W + mr.right) / 2;
+  const t0 = ((x0 - r0.left) / r0.width) * T;
+  setTz(tz * f); const r1 = $("#mtr").getBoundingClientRect(); mt.scrollLeft += r1.left + (t0 / T) * r1.width - x0;
+}
 /* ================= format de sortie, moniteur, panneaux ================= */
 function setAspect(a: string, init = false) {
   const [w, h] = ASP[a] ?? ASP["9:16"]; asp = ASP[a] ? a : "9:16"; OW = w; OH = h; W = w / 2; H = h / 2;
@@ -608,7 +1029,7 @@ function bindGizmo() {
 export function openEditor(game: EdGame, c: Ctx, at = 0) {
   closeEditor();
   g = game; ctx = c; alive = true; layout = "blur"; active = "A"; tab = "seq"; tool = "sel"; tz = 1; rects = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, background: { x: 0, y: 0, w: 1, h: 1 } }; bgCrop = { x: 0, y: 0, w: 1, h: 1 }; blurSigma = 5; cropMode = false; layerLock = { gameplay: true, background: true }; selectedLayer = "gameplay";
-  peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true; loadActEd(); kbSel = false;
+  peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true; fxs = []; wave = null; loadActEd(); loadFx(); loadTrk(); void loadWave(); kbSel = false;
   try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
   try { const sv = JSON.parse(localStorage.getItem("vkb") ?? "{}"); if ((sv.v ?? 1) < 2) { delete sv.gap; delete sv.dur; delete sv.hist; }   /* nouveau design : espacement, duree et nombre d'actions par defaut */
@@ -657,11 +1078,11 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
       <div class="spl y" id="spl3" title="Glisse pour redimensionner"></div>
       <section class="pnl" id="tp">
         <div class="tbar">
-          <button class="btn s tool on" id="tsel" title="Sélection (V)">Sélection</button><button class="btn s tool" id="trz" title="Outil Rasoir : clique sur un élément pour le couper (C)">Rasoir</button><span class="vsep"></span>
-          <button class="btn s" id="splitb" title="Scinder le clip à la position de lecture (S)">Scinder (S)</button><button class="btn s" id="delb" title="Supprime la sélection (Suppr)">Supprimer</button><button class="btn s" id="addb" title="Ajouter une séquence à la position de lecture">+ Séquence</button><span class="vsep"></span>
+          <button class="btn s tool on" id="tsel" title="Sélection (V)">Sélection (V)</button><button class="btn s tool" id="trz" title="Outil Rasoir : clique sur un élément pour le couper (Maj+C)">Rasoir (Maj+C)</button><button class="btn s tool on" id="snapb" title="Magnétisme : aimante les éléments, la tête de lecture et les bords des séquences (S). Maintiens Alt pendant un glisser pour le désactiver temporairement.">🧲 Magnétisme (S)</button><label class="snapw" title="Seuil d'aimantation en pixels"><input type="number" id="snapw" min="2" max="30" step="1" value="8"> px</label><span class="vsep"></span><button class="btn s" id="undob" title="Annuler (Ctrl+Z)" disabled>↶ Annuler</button><button class="btn s" id="redob" title="Rétablir (Ctrl+Y ou Ctrl+Maj+Z)" disabled>↷ Rétablir</button><span class="vsep"></span>
+          <button class="btn s" id="splitb" title="Scinder le clip à la position de lecture (Ctrl+K)">Scinder (Ctrl+K)</button><button class="btn s" id="delb" title="Supprime la sélection (Suppr)">Supprimer</button><button class="btn s" id="addb" title="Ajouter une séquence à la position de lecture">+ Séquence</button><span class="vsep"></span>
           <button class="btn s" id="mk" title="Ajouter un marqueur à la position de lecture (M)">+ Marqueur (M)</button><button class="btn s" id="pk" title="Détecter les pics audio : analyse le son pour suggérer des moments forts">Détecter les pics audio</button>
-          <span class="sp"></span><span class="mu">Sortie <b id="tot"></b></span><span class="vsep"></span>
-          <span class="mu">Zoom</span><button class="btn s" id="tzout" title="Dézoomer la timeline (Ctrl+molette)">−</button><button class="btn s" id="tzin" title="Zoomer la timeline (Ctrl+molette)">+</button><button class="btn s" id="tzfit" title="Ajuster la timeline à la largeur">Ajuster</button>
+          <span class="sp"></span><span class="tc" id="tcode" title="Position de la tête de lecture : heures:minutes:secondes:images (60 i/s)">00:00:00:00</span><span class="mu">Sortie <b id="tot"></b></span><span class="vsep"></span>
+          <span class="mu">Zoom</span><button class="btn s" id="tzout" title="Dézoomer la timeline (Ctrl+molette)">−</button><button class="btn s" id="tzin" title="Zoomer la timeline (Ctrl+molette)">+</button><button class="btn s" id="tzfit" title="Ajuster la timeline à la largeur">Ajuster</button><input type="range" id="tzs" class="tzs" min="0" max="100" value="0" title="Zoom de la timeline (Ctrl ou Alt + molette)">
         </div>
         <div class="tover"><div id="ovw"></div></div>
         <div class="edrow" id="bnd"></div>
@@ -674,13 +1095,13 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   v = $<HTMLVideoElement>("#ev");
   cvEl = $<HTMLCanvasElement>("#cv"); cv = cvEl.getContext("2d")!;
   const mkc = () => { const c2 = document.createElement("canvas"); c2.width = W; c2.height = H; return c2.getContext("2d")!; };
-  tc = mkc(); bg = document.createElement("canvas").getContext("2d")!; bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
-  v.volume = clamp(Number(localStorage.getItem("vol") ?? 0.6), 0, 1);
+  tc = mkc(); fxc = mkc(); fxg = mkc(); bg = document.createElement("canvas").getContext("2d")!; bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
+  v.volume = gameVol();
   v.src = convertFileSrc(g.video);
   v.onloadedmetadata = () => {
     SW = v.videoWidth || 1920; SH = v.videoHeight || 1080;
     if (!g.duration) { g.duration = v.duration; const s0b = clamp(segs[0].s, 0, Math.max(0, g.duration - 3)); segs[0].s = s0b; segs[0].e = Math.min(g.duration, s0b + 30); }
-    resetBoxes(); loadComposition(); buildBoxes(); lay(); layoutSource(); layoutMonitor(); seekOut(0); update();
+    resetBoxes(); loadComposition(); buildBoxes(); lay(); layoutSource(); layoutMonitor(); seekOut(0); update(); histReset();
   };
   v.onseeked = () => { dirty = true; };
   v.onplay = () => { $("#eplay").textContent = "Pause"; };
@@ -701,8 +1122,11 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   $("#eplay").onclick = togglePlay; v.onclick = togglePlay; $("#pfs").onclick = togglePreviewFs;
   $("#edws").addEventListener("pointerdown", e => setActivePanel((e.target as HTMLElement).closest(".pnl")), true); setActivePanel($("#pm")); bindTips();
   $("#fbk").onclick = () => { v.pause(); seekOut(cursor - 1 / 60); }; $("#ffw").onclick = () => { v.pause(); seekOut(cursor + 1 / 60); };
-  $("#splitb").onclick = splitAtCursor; $("#delb").onclick = deleteSel; $("#addb").onclick = addSeg;
+  $("#splitb").onclick = splitAtCursor; $("#delb").onclick = () => deleteSel(); $("#addb").onclick = addSeg;
   $("#mk").onclick = addMarker; $("#pk").onclick = detect;
+  $("#tzs").oninput = () => setTz(Math.pow(30, Number(($("#tzs") as HTMLInputElement).value) / 100)); $("#snapb").onclick = toggleSnap; $("#snapb").classList.toggle("on", snapOn);
+  const sw = $("#snapw") as HTMLInputElement; sw.value = String(snapPx); sw.oninput = () => { snapPx = clamp(Number(sw.value) || 8, 2, 30); saveTrk(); };
+  $("#undob").onclick = undo; $("#redob").onclick = redo;
   $("#tsel").onclick = () => setTool("sel"); $("#trz").onclick = () => setTool("razor");
   $("#tzin").onclick = () => setTz(tz * 1.5); $("#tzout").onclick = () => setTz(tz / 1.5); $("#tzfit").onclick = () => setTz(1);
   const asel = $<HTMLSelectElement>("#asp"); asel.onchange = () => { setAspect(asel.value); asel.blur(); };
@@ -714,6 +1138,9 @@ export function openEditor(game: EdGame, c: Ctx, at = 0) {
   $("#tabs").onclick = e => { const t = (e.target as HTMLElement).dataset.t; if (t) { tab = t; if (t === "kb" && kb.on) { kbSel = true; selItem = null; } else if (t !== "kb") kbSel = false; renderPanel(); dirty = true; } };
   bindOverview(); bindMaster(); bindCanvas(); bindGizmo();
   keyFn = onKey; document.addEventListener("keydown", keyFn);
+  cpFn = () => { setTimeout(checkpoint, 0); }; for (const ev of ["pointerup", "click", "keyup", "change"]) document.addEventListener(ev, cpFn);   // point de controle apres chaque geste
+  // et, de facon synchrone, AVANT chaque nouveau geste (phase de capture, avant tout gestionnaire) : deux actions rapprochees ne sont jamais fusionnees
+  for (const ev of ["pointerdown", "keydown"]) document.addEventListener(ev, checkpoint, true);
   listen<number>("export-progress", e => {
     const p = Math.round(e.payload * 100);
     const bar = document.querySelector<HTMLElement>("#ebar"); if (bar) bar.style.width = p + "%";
@@ -732,6 +1159,8 @@ export function closeEditor() {
   unl2?.(); unl2 = null;
   if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
   if (keyFn) document.removeEventListener("keydown", keyFn);
+  if (cpFn) { for (const ev of ["pointerup", "click", "keyup", "change"]) document.removeEventListener(ev, cpFn); for (const ev of ["pointerdown", "keydown"]) document.removeEventListener(ev, checkpoint, true); cpFn = null; }
+  undoS = []; redoS = []; histCur = null;
   keyFn = null; unl?.(); unl = null;
   if (fsFn) { window.removeEventListener("resize", fsFn); document.removeEventListener("fullscreenchange", fsFn); fsFn = null; }
   if (document.fullscreenElement) document.exitFullscreen();
@@ -749,7 +1178,7 @@ function tick() {
       if (ci + 1 < segs.length) { ci++; v.playbackRate = segs[ci].speed; v.currentTime = segs[ci].s; cursor = starts[ci]; }
       else seekOut(0);
     }
-    syncAudio(); syncOvl(true);
+    v.volume = segs[ci]?.off ? 0 : gameVol(); syncAudio(); syncOvl(true);
   }
   if (!v.paused || dirty) {
     if (v.paused && ovls.length) syncOvl(false); try { draw(); drawGizmo(); } catch (e) { console.error(e); } playhead(); dirty = false; }
@@ -758,9 +1187,9 @@ function tick() {
 function syncAudio() {
   for (const a of auds) {
     const rel = cursor - a.at, el = a.el;
-    if (rel >= 0 && rel < a.len) {
+    if (!a.off && rel >= 0 && rel < a.len) {
       const f = Math.min(a.fi > 0 ? rel / a.fi : 1, a.fo > 0 ? (a.len - rel) / a.fo : 1, 1);   // fondus d'entree / sortie
-      el.volume = clamp(a.vol * Math.max(0, f), 0, 1);
+      el.volume = audible("aud") ? clamp(a.vol * Math.max(0, f), 0, 1) : 0;
       const want = a.src_in + rel;
       if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
       else if (Math.abs(el.currentTime - want) > 0.35) el.currentTime = want;
@@ -770,7 +1199,7 @@ function syncAudio() {
 function syncOvl(playing: boolean) {
   for (const o of ovls) {
     const rel = cursor - o.at, el = o.el;
-    if (rel < 0 || rel >= o.len) { if (!el.paused) el.pause(); continue; }
+    if (o.off || rel < 0 || rel >= o.len) { if (!el.paused) el.pause(); continue; }
     const want = o.src_in + rel; el.volume = clamp(o.vol, 0, 1);
     if (playing) {
       if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
@@ -779,7 +1208,7 @@ function syncOvl(playing: boolean) {
   }
 }
 function togglePlay() {
-  if (v.paused) { if (cursor >= total - 0.05) seekOut(0); v.volume = clamp(mainVol, 0, 1); v.play(); } else v.pause();
+  if (v.paused) { if (cursor >= total - 0.05) seekOut(0); v.volume = gameVol(); v.play(); } else v.pause();
 }
 function update() {
   lay(); drawOverview(); drawMaster(); drawBounds(); drawSuggestions(); applyBoxes();
@@ -807,10 +1236,10 @@ function splitSeg() {
 function splitAtCursor() {
   if (!selItem) { splitSeg(); return; }
   const { k, i } = selItem, T = cursor, bad = () => ctx.toast("Place la tête de lecture à l'intérieur de l'élément sélectionné.");
-  if (k === "txt" || k === "stk" || k === "cap") {
-    const arr = (k === "txt" ? txts : k === "stk" ? stks : caps) as { s: number; e: number }[], it = arr[i];
+  if (k === "txt" || k === "stk" || k === "cap" || k === "fx") {
+    const arr = (k === "txt" ? txts : k === "stk" ? stks : k === "fx" ? fxs : caps) as { s: number; e: number }[], it = arr[i];
     if (T <= it.s + 0.15 || T >= it.e - 0.15) return bad();
-    arr.splice(i, 1, { ...it, e: T }, { ...it, s: T });
+    arr.splice(i, 1, { ...it, e: T }, { ...it, s: T }); if (k === "fx") saveFx();
   } else if (k === "aud") {
     const it = auds[i]; if (T <= it.at + 0.15 || T >= it.at + it.len - 0.15) return bad();
     const cut = T - it.at; auds.splice(i, 1, { ...it, len: cut, fo: 0 }, { ...it, at: T, src_in: it.src_in + cut, len: it.len - cut, fi: 0, el: mkAudio(it.path) });
@@ -820,8 +1249,9 @@ function splitAtCursor() {
   }
   selItem = null; drawMaster(); renderPanel(); dirty = true;
 }
-function deleteSel() {
+function deleteSel(ripple = false) {
   if (actSel.size) { deleteActs(); return; }
+  if (msel.size > 1 || ripple) { deleteTargets(ripple); return; }
   if (selItem) { deleteItem(); return; }
   if (segs.length < 2) return ctx.toast("Il doit rester au moins une séquence.");
   segs.splice(sel, 1); sel = Math.min(sel, segs.length - 1); update(); seekOut(starts[sel]); renderPanel();
@@ -849,15 +1279,22 @@ function nudge(k: string) {
 
 function onKey(e: KeyboardEvent) {
   const tg = e.target as HTMLElement;
-  if (["INPUT", "TEXTAREA", "SELECT"].includes(tg.tagName)) return;
-  const k = e.key.toLowerCase();
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(tg.tagName) || tg.isContentEditable) return;   // pas de raccourci pendant une saisie (renommage, champs)
+  const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
+  if (mod && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+  if (mod && k === "y") { e.preventDefault(); redo(); return; }
   if (k === "escape" && layout === "blur" && (cropMode || selectedLayer)) { if (cropMode) cropMode = false; else selectedLayer = null; refreshLayerUi(); }
   else if (k === " ") { e.preventDefault(); togglePlay(); }
-  else if (k === "s") splitAtCursor();
+  else if (k === "s" && !e.ctrlKey && !e.metaKey) toggleSnap();
+  else if (k === "k" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); cutTargets(!msel.size && !selItem); }
+  else if (k === "d" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); dupTargets(); }
+  else if (k === "e" && e.shiftKey) { e.preventDefault(); toggleOff(selTargets()); }
   else if (k === "f") togglePreviewFs();
   else if (k === "v") setTool("sel");
-  else if (k === "c") setTool("razor");
-  else if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSel(); }
+  else if (k === "c" && !mod) { if (e.shiftKey) setTool("razor"); else cutTargets(!msel.size && !selItem); }   // C : coupe ; Maj+C : outil Rasoir
+  else if (k === "+" || k === "=") { e.preventDefault(); zoomKey(1.25); }
+  else if (k === "-" || k === "_") { e.preventDefault(); zoomKey(0.8); }
+  else if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSel(e.shiftKey); }
   else if (k === "a" && (e.ctrlKey || e.metaKey) && tab === "kb") { e.preventDefault(); actSel = new Set(kbActions(false).map(a => a.id)); drawMaster(); renderPanel(); }
   else if (k === "i") { if (setSeg(sel, { s: segs[ci].s + (v.currentTime - segs[ci].s) })) update(); }
   else if (k === "o") { if (setSeg(sel, { e: v.currentTime })) update(); }
@@ -883,6 +1320,7 @@ function paintBlurLayer(c: CanvasRenderingContext2D) {
 }
 function compose(c: CanvasRenderingContext2D) {
   c.fillStyle = "#000"; c.fillRect(0, 0, W, H); c.imageSmoothingEnabled = true; c.imageSmoothingQuality = "high";
+  if (segs[ci]?.off) return;   // sequence desactivee : image noire, son coupe (la duree est conservee)
   const src = (b: Box): [number, number, number, number] => [b.x * SW, b.y * SH, b.w * SW, b.h * SH];
   const A = boxes.A;
   if (layout === "center") c.drawImage(v, ...src(A), 0, 0, W, H);
@@ -900,17 +1338,18 @@ function draw() {
   const z = zoomAt(ci, cursor);
   if (z === 1) compose(cv);
   else { compose(tc); cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); cv.drawImage(tc.canvas, (W * (1 - z)) / 2, (H * (1 - z)) / 2, W * z, H * z); }
-  for (const o of ovls) if (cursor >= o.at && cursor < o.at + o.len && o.el.readyState >= 2 && o.el.videoWidth) {
+  applyFx();   // effets de la piste « Effets » : sur la video seule, avant incrustations, textes et actions
+  if (shown("ovl")) for (const o of ovls) if (!o.off && cursor >= o.at && cursor < o.at + o.len && o.el.readyState >= 2 && o.el.videoWidth) {
     const w = o.w * W, h = w * (o.el.videoHeight / o.el.videoWidth);
     cv.drawImage(o.el, o.x * W - w / 2, o.y * H - h / 2, w, h);
   }
-  for (const s of stks) if (cursor >= s.s && cursor < s.e) {
+  if (shown("txt")) for (const s of stks) if (!s.off && cursor >= s.s && cursor < s.e) {
     cv.font = `${s.size / 2}px "Segoe UI Emoji","Apple Color Emoji",sans-serif`; cv.textAlign = "center"; cv.textBaseline = "middle"; cv.fillStyle = "#fff";
     cv.fillText(s.emoji, s.x * W, s.y * H);
   }
-  drawKb();
-  for (const t of txts) if (cursor >= t.s && cursor < t.e) paintWords(t.t.trim().split(/\s+/).filter(Boolean), 999, -1, t.y * H, t.size / 2, t.color, t.x * W);
-  const c = caps.find(x => cursor >= x.s && cursor < x.e);
+  if (shown("act")) drawKb();
+  if (shown("txt")) for (const t of txts) if (!t.off && cursor >= t.s && cursor < t.e) paintWords(t.t.trim().split(/\s+/).filter(Boolean), 999, -1, t.y * H, t.size / 2, t.color, t.x * W);
+  const c = shown("cap") ? caps.find(x => !x.off && cursor >= x.s && cursor < x.e) : undefined;
   if (c) {
     const words = c.t.trim().split(/\s+/).filter(Boolean); if (!words.length) return;
     const idx = Math.min(words.length - 1, Math.floor(((cursor - c.s) / (c.e - c.s)) * words.length));
@@ -1093,6 +1532,7 @@ function drawBounds() {
 function seItem(k: Kind, i: number): [number, number] {
   if (k === "txt") return [txts[i].s, txts[i].e]; if (k === "stk") return [stks[i].s, stks[i].e];
   if (k === "cap") return [caps[i].s, caps[i].e];
+  if (k === "fx") return [fxs[i].s, fxs[i].e];
   if (k === "ovl") return [ovls[i].at, ovls[i].at + ovls[i].len];
   return [auds[i].at, auds[i].at + auds[i].len];
 }
@@ -1101,70 +1541,191 @@ function setSE(k: Kind, i: number, s: number, e: number) {
     const it = k === "aud" ? auds[i] : ovls[i]; it.at = Math.max(0, s);
     it.len = clamp(e - it.at, 0.3, Math.max(0.3, it.fdur - it.src_in)); return;
   }
-  const it = k === "txt" ? txts[i] : k === "stk" ? stks[i] : caps[i]; it.s = Math.max(0, s); it.e = Math.max(it.s + 0.3, e);
+  const it = k === "txt" ? txts[i] : k === "stk" ? stks[i] : k === "fx" ? fxs[i] : caps[i]; it.s = Math.max(0, s); it.e = Math.max(it.s + 0.3, e);
+  if (k === "fx") saveFx();
 }
+/** Rognage du bord gauche : le debut avance, la fin ne bouge pas (pour les medias, le point d'entree dans le fichier suit). */
+function trimLeft(k: Kind, i: number, ns: number, o: { s: number; e: number; src: number }) {
+  if (k === "aud" || k === "ovl") {
+    const it = k === "aud" ? auds[i] : ovls[i], d = clamp(ns - o.s, -Math.min(o.s, o.src), o.e - o.s - 0.3);
+    it.at = o.s + d; it.src_in = o.src + d; it.len = o.e - o.s - d; return;
+  }
+  const it = k === "txt" ? txts[i] : k === "stk" ? stks[i] : k === "fx" ? fxs[i] : caps[i]; it.s = clamp(ns, 0, o.e - 0.3); it.e = o.e;
+  if (k === "fx") saveFx();
+}
+const TH_W = 148;
+const TB_ICO: Record<TrkCap, string> = {
+  lock: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>',
+  hide: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
+  mute: "M", solo: "S",
+};
+const TB_TIP: Record<TrkCap, [string, string]> = { lock: ["Verrouiller la piste", "Déverrouiller la piste"], hide: ["Masquer la piste (aperçu et export)", "Afficher la piste"], mute: ["Muet", "Réactiver le son"], solo: ["Solo : n'écouter que cette piste", "Retirer le solo"] };
+/** Forme d'onde d'une sequence (barres verticales, une par tranche de temps de sortie). */
+function wfSvg(i: number): string {
+  if (!wave) return "";
+  const sg = segs[i], n = clamp(Math.round(lens[i] * 14), 6, 500); let d = "";
+  for (let j = 0; j < n; j++) {
+    const a = Math.floor((sg.s + (j / n) * (sg.e - sg.s)) * WAVE_RATE), b = Math.max(a + 1, Math.floor((sg.s + ((j + 1) / n) * (sg.e - sg.s)) * WAVE_RATE));
+    let m = 0; for (let q = a; q < b && q < wave.length; q++) m = Math.max(m, wave[q]);
+    const h = Math.max(0.6, m * 9.5); d += `M${j + 0.5} ${(10 - h).toFixed(1)}V${(10 + h).toFixed(1)}`;
+  }
+  return `<svg class="wf" viewBox="0 0 ${n} 20" preserveAspectRatio="none"><path d="${d}"/></svg>`;
+}
+/** Plage de temps de sortie (s) visible dans la timeline selon le defilement horizontal ; infinie quand tout tient a l'ecran. O(1). */
+function viewT(wpx?: number): [number, number] {
+  const mt = document.querySelector<HTMLElement>("#mt"); if (!mt || tz <= 1) return [-Infinity, Infinity];
+  const T = Math.max(total, 1), w = wpx ?? Math.max(300, mt.clientWidth - TH_W) * tz;
+  return [((mt.scrollLeft - TH_W) / w) * T, ((mt.scrollLeft + mt.clientWidth) / w) * T];
+}
+let built: [number, number] = [-Infinity, Infinity];   // plage de temps reellement construite (zone visible + demi-fenetre de marge de chaque cote)
 function drawMaster() {
   const T = Math.max(total, 1), pc = (t: number) => (t / T) * 100;
-  const blk = (k: string, i: number, s: number, e: number, txt: string, cls = "", rz = true) =>
-    `<div class="blk ${k}${cls}" data-k="${k}" data-i="${i}" style="left:${pc(s)}%;width:${Math.max(0.8, pc(e - s))}%"><span>${esc(txt)}</span>${rz ? '<i class="rz"></i>' : ""}</div>`;
-  const on = (k: Kind, i: number) => (selItem && selItem.k === k && selItem.i === i ? " sel" : "");
+  const mt = $("#mt"), wpx = Math.max(300, mt.clientWidth - TH_W) * tz, [vw0, vw1] = viewT(wpx), pad = (vw1 - vw0) * 0.5, c0 = vw0 - pad, c1 = vw1 + pad;
+  built = [c0, c1];
+  const inV = (a: number, b: number) => b >= c0 && a <= c1;   // seuls les blocs qui touchent la plage construite sont generes : cout independant de la longueur du montage
+  const blk = (k: string, i: number, s: number, e: number, txt: string, cls = "", rz = true, rl = true) => !inV(s, e) ? "" :
+    `<div class="blk ${k}${cls}" data-k="${k}" data-i="${i}" style="left:${pc(s)}%;width:${Math.max(0.8, pc(e - s))}%">${rl ? '<i class="rl"></i>' : ""}<span>${esc(txt)}</span>${rz ? '<i class="rz"></i>' : ""}</div>`;
+  const on = (k: Kind, i: number) => ((selItem && selItem.k === k && selItem.i === i) || msel.has(`${k}:${i}`) ? " sel" : "") + (itemsOf(k)[i]?.off ? " off" : "");
   const LH = 20, A2 = kbActions(false), laneEnd: number[] = [];
   const lanes = A2.map(a => { let l = laneEnd.findIndex(en => en <= a.T + 0.001); if (l < 0) { l = laneEnd.length; laneEnd.push(0); } laneEnd[l] = a.T + a.len; return Math.min(l, 3); });
   const actH = Math.max(1, Math.min(4, laneEnd.length)) * LH + 6;
-  const actsHtml = A2.map((a, i) => `<div class="blk act c-${a.cat}${actSel.has(a.id) ? " sel" : ""}${a.est ? " est" : ""}" data-k="act" data-id="${esc(a.id)}" title="${esc(a.name)} · ${fmt1(a.T)} → ${fmt1(a.T + a.len)}${a.est ? " (estimé)" : ""}" style="left:${pc(a.T)}%;width:${Math.max(0.8, pc(a.len))}%;top:${lanes[i] * LH + 3}px;height:${LH - 2}px"><i class="rl"></i>${a.icon ? `<img src="${esc(a.icon)}" alt="">` : a.glyph !== a.label ? `<em>${esc(a.glyph)}</em>` : ""}<span>${esc(a.label)}</span><i class="rz"></i></div>`).join("");
-  const rows = [
-    segs.map((s, i) => blk("seg", i, starts[i], starts[i] + lens[i], `${i + 1} · ${s.speed}×${s.zoom > 1.001 ? " ⌕" : ""}`, i === sel ? " sel" : "", false)).join(""),
-    ovls.map((o, i) => blk("ovl", i, o.at, o.at + o.len, o.name, on("ovl", i))).join(""),
-    txts.map((t, i) => blk("txt", i, t.s, t.e, t.t, on("txt", i))).join("") + stks.map((t, i) => blk("stk", i, t.s, t.e, t.emoji, on("stk", i))).join(""),
-    blk("gam", 0, 0, total, `Jeu · ${Math.round(mainVol * 100)} %`, "", false),
-    auds.map((a, i) => blk("aud", i, a.at, a.at + a.len, a.name + (a.duck ? " · duck" : ""), on("aud", i))).join(""),
-    caps.map((c, i) => blk("cap", i, c.s, c.e, c.t, on("cap", i))).join(""),
-    actsHtml,
-  ];
-  rows.splice(1, 0, rows.pop() as string);   // la piste Actions juste sous la video : visible sans defiler
-  const mt = $("#mt"), wpx = Math.max(300, mt.clientWidth - 78) * tz;
-  const step = [1, 2, 5, 10, 15, 30, 60, 120].find(s => (s / T) * wpx >= 64) ?? 120;
-  let ticks = ""; for (let t = 0; t <= T + 0.01; t += step) ticks += `<i style="left:${pc(t)}%"><b>${fmt(t)}</b></i>`;
-  mt.innerHTML = `<div class="mrows" style="width:calc(78px + (100% - 78px) * ${tz})">
-    <div class="ml"><span class="rl"></span>${["Vidéo", "Actions", "Incrustation", "Texte", "Audio jeu", "Audio ext.", "Sous-titres"].map((n, i) => i === 1 ? `<span class="l1 lab-act" data-lab="act" style="height:${actH}px;line-height:${actH}px" title="Ouvrir les filtres et réglages des actions">${n}</span>` : `<span class="l${i % 2}">${n}</span>`).join("")}</div>
-    <div class="mtr" id="mtr"><div class="ruler">${ticks}</div>${rows.map((r, i) => `<div class="trk r${i % 2}"${i === 1 ? ` data-trk="act" style="height:${actH}px"` : ""}>${r}</div>`).join("")}<div id="mph"></div></div></div>`;
+  const actsHtml = A2.map((a, i) => !inV(a.T, a.T + a.len) ? "" : `<div class="blk act c-${a.cat}${actSel.has(a.id) ? " sel" : ""}${a.est ? " est" : ""}" data-k="act" data-id="${esc(a.id)}" title="${esc(a.name)} · ${fmt1(a.T)} → ${fmt1(a.T + a.len)}${a.est ? " (estimé)" : ""}" style="left:${pc(a.T)}%;width:${Math.max(0.8, pc(a.len))}%;top:${lanes[i] * LH + 3}px;height:${LH - 2}px"><i class="rl"></i>${a.icon ? `<img src="${esc(a.icon)}" alt="">` : a.glyph !== a.label ? `<em>${esc(a.glyph)}</em>` : ""}<span>${esc(a.label)}</span><i class="rz"></i></div>`).join("");
+  const fxLaneEnd: number[] = [], fxLane: number[] = [];   // effets qui se chevauchent : empiles sur plusieurs couloirs
+  fxs.map((f, i) => [f, i] as const).sort((x, y) => x[0].s - y[0].s).forEach(([f, i]) => { let l = fxLaneEnd.findIndex(en => en <= f.s + 0.001); if (l < 0) { l = fxLaneEnd.length; fxLaneEnd.push(0); } fxLaneEnd[l] = f.e; fxLane[i] = Math.min(l, 2); });
+  const fxH = Math.max(1, Math.min(3, fxLaneEnd.length)) * 26 + 4;
+  const fxHtml = fxs.map((f, i) => { const d = FXD[f.kind]; if (!inV(f.s, f.e)) return ""; return `<div class="blk fx${on("fx", i)}" data-k="fx" data-i="${i}" title="${esc(d.name)} · ${fmt1(f.s)} → ${fmt1(f.e)}" style="left:${pc(f.s)}%;width:${Math.max(0.8, pc(f.e - f.s))}%;top:${fxLane[i] * 26 + 2}px;height:24px;--c:${d.col}"><i class="rl"></i><em>${d.ico}</em><span>${esc(d.name)}</span><i class="rz"></i></div>`; }).join("");
+  const gamHtml = segs.map((_, i) => !inV(starts[i], starts[i] + lens[i]) ? "" : `<div class="blk gam${trk.gam.mute || segs[i].off ? " muted" : ""}" data-k="gam" data-i="${i}" style="left:${pc(starts[i])}%;width:${Math.max(0.8, pc(lens[i]))}%">${wfSvg(i)}${i === 0 ? `<span>Jeu · ${Math.round(mainVol * 100)} %</span>` : ""}</div>`).join("");
+  const html: Record<TrkId, string> = {
+    vid: segs.map((s, i) => blk("seg", i, starts[i], starts[i] + lens[i], `${i + 1} · ${s.speed}×${s.zoom > 1.001 ? " ⌕" : ""}${i > 0 && s.tr !== "cut" ? " ⇄" : ""}`, (i === sel || msel.has(`seg:${i}`) ? " sel" : "") + (s.off ? " off" : ""))).join(""),
+    act: actsHtml, fx: fxHtml,
+    ovl: ovls.map((o, i) => blk("ovl", i, o.at, o.at + o.len, o.name, on("ovl", i))).join(""),
+    txt: txts.map((t, i) => blk("txt", i, t.s, t.e, t.t, on("txt", i))).join("") + stks.map((t, i) => blk("stk", i, t.s, t.e, t.emoji, on("stk", i))).join(""),
+    gam: gamHtml,
+    aud: auds.map((a, i) => blk("aud", i, a.at, a.at + a.len, a.name + (a.duck ? " · duck" : ""), on("aud", i))).join(""),
+    cap: caps.map((c, i) => blk("cap", i, c.s, c.e, c.t, on("cap", i))).join(""),
+  };
+  const HT: Record<TrkId, number> = { vid: 30, act: actH, fx: fxH, ovl: 30, txt: 30, gam: 40, aud: 30, cap: 30 };
+  const th = (d: TrkDef, i: number) => {
+    const st = trk[d.id];
+    return `<div class="th l${i % 2}${st.lock ? " lk" : ""}${st.hide ? " hd" : ""}" data-th="${d.id}" style="height:${HT[d.id]}px"><b class="tg">${d.tag}</b><span class="tn" title="Ouvrir les réglages de la piste">${d.name}</span><span class="tbs">${d.caps.map(c => `<button class="tb${st[c] ? " on" : ""}" data-tb="${c}" data-t="${d.id}" title="${TB_TIP[c][st[c] ? 1 : 0]}" aria-pressed="${st[c]}">${TB_ICO[c]}</button>`).join("")}</span></div>`;
+  };
+  const step = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120].find(s2 => (s2 / T) * wpx >= 64) ?? 120;   // graduations adaptees au zoom
+  let ticks = ""; for (let n = Math.max(0, Math.floor(c0 / step)); n * step <= Math.min(T + 0.01, c1); n++) { const t = n * step; ticks += `<i style="left:${pc(t)}%"><b>${step < 1 ? fmt1(t) : fmt(t)}</b></i>`; }
+  mt.innerHTML = `<div class="mrows" style="width:calc(${TH_W}px + (100% - ${TH_W}px) * ${tz})">
+    <div class="ml"><span class="rl"></span>${TRKS.map(th).join("")}</div>
+    <div class="mtr" id="mtr"><div class="ruler">${ticks}</div>${TRKS.map((d, i) => `<div class="trk r${i % 2}${trk[d.id].lock ? " lk" : ""}${trk[d.id].hide ? " hd" : ""}" data-trk="${d.id}" style="height:${HT[d.id]}px">${html[d.id]}</div>`).join("")}<div id="mph"></div><div id="snapl"></div></div></div>`;
 }
 function setTool(t: "sel" | "razor") {
   tool = t;
   document.querySelector("#tsel")?.classList.toggle("on", t === "sel"); document.querySelector("#trz")?.classList.toggle("on", t === "razor");
   document.querySelector("#mt")?.classList.toggle("razor", t === "razor");
 }
-function setTz(z: number) { tz = clamp(z, 1, 30); drawMaster(); dirty = true; }
+function setTz(z: number) {
+  tz = clamp(z, 1, 30); drawMaster(); dirty = true;
+  const sl = document.querySelector<HTMLInputElement>("#tzs"); if (sl) sl.value = String(Math.round((Math.log(tz) / Math.log(30)) * 100));
+}
+function toggleSnap() {
+  snapOn = !snapOn; saveTrk(); showSnap(null); document.querySelector("#snapb")?.classList.toggle("on", snapOn);
+  ctx.toast(snapOn ? "Magnétisme activé" : "Magnétisme désactivé");
+}
+function toggleTrk(id: TrkId, cap: TrkCap) {
+  trk[id][cap] = !trk[id][cap];
+  if (cap === "lock" && trk[id].lock) { if (selItem && KIND_TRK[selItem.k] === id) selItem = null; if (id === "act") actSel = new Set(); }
+  if (cap === "mute" || cap === "solo") { v.volume = gameVol(); syncAudio(); }
+  saveTrk(); drawMaster(); if (tab === "kb" || tab === "fx") renderPanel(); dirty = true;
+}
+/** Ouvre le panneau de reglages (inspecteur) correspondant a une piste. */
+function openInspector(id: TrkId) {
+  tab = TRKS.find(t => t.id === id)!.tab;
+  if (tab === "kb" && kb.on) { kbSel = true; selItem = null; }
+  renderPanel(); dirty = true;
+}
+/** Points d'aimantation : debut, fin, tete de lecture, bords des sequences et de tous les elements (sauf celui qu'on deplace). */
+function snapPoints(skip?: { k?: string; i?: number; acts?: Set<string>; noCursor?: boolean }): number[] {
+  const p = skip?.noCursor ? [0, total] : [0, total, cursor];
+  segs.forEach((_, i) => p.push(starts[i], starts[i] + lens[i]));
+  const add = (k: string, arr: [number, number][]) => arr.forEach(([a, b], i) => { if (!(skip?.k === k && skip.i === i)) p.push(a, b); });
+  add("txt", txts.map(t => [t.s, t.e])); add("stk", stks.map(t => [t.s, t.e])); add("cap", caps.map(t => [t.s, t.e]));
+  add("ovl", ovls.map(t => [t.at, t.at + t.len])); add("aud", auds.map(t => [t.at, t.at + t.len])); add("fx", fxs.map(t => [t.s, t.e]));
+  for (const a of kbActions(false)) if (!skip?.acts?.has(a.id)) p.push(a.T, a.T + a.len);
+  return p;
+}
+/** Points d'aimantation tries : calcules UNE fois au debut d'un geste (pas a chaque mouvement de souris), puis interroges par recherche dichotomique. */
+type Pts = { readonly length: number; readonly [i: number]: number };
+const snapSorted = (skip?: Parameters<typeof snapPoints>[0]): Pts => Float64Array.from(snapPoints(skip)).sort();
+function nearestIn(pts: Pts, t: number): number {   // O(log n)
+  let lo = 0, hi = pts.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (pts[m] < t) lo = m; else hi = m; }
+  return Math.abs(pts[lo] - t) <= Math.abs(pts[hi] - t) ? pts[lo] : pts[hi];
+}
+/** Decalage (s) a ajouter pour qu'un des bords `edges` tombe sur un point d'aimantation a moins de `tol` secondes ; 0 si aucun.
+ *  Inactif si le magnetisme est coupe (S) ou si Alt est maintenu pendant le geste. */
+function snapShift(edges: number[], pts: Pts, tol: number): number {
+  if (!snapOn || snapOff || !pts.length) { showSnap(null); return 0; }
+  let best = 0, bd = tol, hit: number | null = null;
+  for (const ed of edges) { const q = nearestIn(pts, ed), d = q - ed; if (Math.abs(d) < bd) { bd = Math.abs(d); best = d; hit = q; } }
+  showSnap(hit); return best;
+}
+function showSnap(t: number | null) {
+  const l = document.querySelector<HTMLElement>("#snapl"); if (!l) return;
+  if (t === null) { l.style.display = "none"; return; }
+  l.style.display = "block"; l.style.left = `${(t / Math.max(total, 1)) * 100}%`;
+}
+/** Rognage d'une sequence par ses bords : le contenu reste cale, les sequences suivantes se decalent (ripple). */
+function trimSeg(i: number, ns: number, ne: number) {
+  const sg = segs[i], old: [number, number] = [sg.s, sg.e], max = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
+  const e2 = clamp(ne, 0.2, max), s2 = clamp(ns, 0, e2 - 0.2); sg.s = s2; sg.e = e2; lay();
+  if (total > MAXT) { sg.s = old[0]; sg.e = old[1]; lay(); }
+}
 function bindMaster() {
-  const el = $("#mt"); let drag = "", it: { k: Kind; i: number } | null = null, o: [number, number] = [0, 0], x0 = 0, segI = 0, moved = false;
+  const el = $("#mt"); let drag = "", it: { k: Kind; i: number } | null = null, o: [number, number] = [0, 0], o2 = 0, x0 = 0, segI = 0, moved = false, sg0 = { s: 0, e: 0, sp: 1 };
   /** Geste en cours sur la piste Actions : deplacer (mv), rogner le debut (l) ou la fin (r), ou selection par zone (lasso). */
   let ad: { mode: "mv" | "l" | "r" | "lasso"; x0: number; t0: number; base: Set<string>; st: Map<string, { ds: number; len: number; T: number }>; moved: boolean; id: string } | null = null;
   const rect = () => $("#mtr").getBoundingClientRect();
   const tAt = (x: number) => { const r = rect(); return clamp((x - r.left) / r.width, 0, 1) * Math.max(total, 1); };
-  el.addEventListener("click", e => { if ((e.target as HTMLElement).closest("[data-lab=act]")) { tab = "kb"; if (kb.on) { kbSel = true; selItem = null; } renderPanel(); dirty = true; } });
+  let gpts: Pts = new Float64Array(0);   // points d'aimantation du geste en cours
+  const tol = () => (snapPx / rect().width) * Math.max(total, 1);
+  el.addEventListener("click", e => {
+    const t = e.target as HTMLElement, tb = t.closest<HTMLElement>(".tb");
+    if (tb) { toggleTrk(tb.dataset.t as TrkId, tb.dataset.tb as TrkCap); return; }
+    const hd = t.closest<HTMLElement>(".th .tn, .th .tg");
+    if (hd) openInspector((hd.closest(".th") as HTMLElement).dataset.th as TrkId);
+  });
+  // glisser-deposer d'un preset depuis la bibliotheque d'effets : applique a l'endroit du depot
+  el.addEventListener("dragover", e => { if (e.dataTransfer?.types.includes("text/lolclip-preset")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; showSnap(tAt(e.clientX)); } });
+  el.addEventListener("dragleave", () => showSnap(null));
+  el.addEventListener("drop", e => {
+    const id = e.dataTransfer?.getData("text/lolclip-preset"); if (!id) return;
+    e.preventDefault(); showSnap(null); const T = tAt(e.clientX); seekOut(T); applyFxPreset(id, T);
+  });
+  el.addEventListener("contextmenu", e => { if ((e.target as HTMLElement).closest("#mtr")) timelineMenu(e, tAt); });
   el.onpointerdown = e => {
+    if (e.button !== 0) return;
     const tg = e.target as HTMLElement, b = tg.closest<HTMLElement>(".blk");
     if (!tg.closest("#mtr")) return;
     el.setPointerCapture(e.pointerId);
-    const multi = e.shiftKey || e.ctrlKey || e.metaKey;
+    const multi = e.shiftKey || e.ctrlKey || e.metaKey, k0 = b?.dataset.k, row = tg.closest<HTMLElement>("[data-trk]")?.dataset.trk as TrkId | undefined;
+    if (b && k0 && isLocked(k0)) { drag = "scrub"; gpts = snapSorted({ noCursor: true }); seekOut(tAt(e.clientX)); return; }   // piste verrouillee : seule la tete de lecture bouge
     if (b?.dataset.k === "act" && tool !== "razor") {
       const id = b.dataset.id!, A = new Map(kbActions(false).map(a => [a.id, a] as const));
       if (multi) { if (actSel.has(id)) actSel.delete(id); else actSel.add(id); } else if (!actSel.has(id)) actSel = new Set([id]);
-      selItem = null;
+      selItem = null; tab = "kb";
       if (actSel.has(id)) {
         const st = new Map<string, { ds: number; len: number; T: number }>();
         for (const sid of actSel) { const a = A.get(sid); if (a) st.set(sid, { ds: actEd[sid]?.ds ?? 0, len: a.len, T: a.T }); }
         ad = { mode: tg.classList.contains("rz") ? "r" : tg.classList.contains("rl") ? "l" : "mv", x0: e.clientX, t0: 0, base: new Set(), st, moved: false, id };
+        gpts = snapSorted({ acts: new Set(st.keys()) });
         if (!multi && A.get(id)) seekOut(A.get(id)!.T);
       }
-      drawMaster(); if (tab === "kb") renderPanel(); dirty = true; return;
+      drawMaster(); renderPanel(); dirty = true; return;
     }
-    if (!b && tg.closest('[data-trk="act"]') && tool !== "razor") {   // glisser sur la piste vide : selection par zone
+    if (!b && row === "act" && tool !== "razor" && !trk.act.lock) {   // glisser sur la piste vide : selection par zone
       ad = { mode: "lasso", x0: e.clientX, t0: tAt(e.clientX), base: multi ? new Set(actSel) : new Set(), st: new Map(), moved: false, id: "" };
       selItem = null; seekOut(tAt(e.clientX)); return;
     }
     actSel = new Set();
-    if (!b || b.dataset.k === "gam") { drag = "scrub"; seekOut(tAt(e.clientX)); drawMaster(); if (b) { tab = "audio"; renderPanel(); } return; }
+    if (!b && !multi) msel = new Set();
+    if (!b || k0 === "gam") { drag = "scrub"; gpts = snapSorted({ noCursor: true }); seekOut(tAt(e.clientX)); drawMaster(); if (b && tab !== "fx") { tab = "audio"; renderPanel(); } return; }
     const k = b.dataset.k as string, i = +b.dataset.i!;
     if (tool === "razor") {   // outil Rasoir : un clic coupe l'element a cet endroit
       seekOut(tAt(e.clientX));
@@ -1172,11 +1733,26 @@ function bindMaster() {
       if (k === "seg") { sel = ci; selItem = null; splitSeg(); } else { selItem = { k: k as Kind, i }; splitAtCursor(); }
       drag = ""; return;
     }
-    if (k === "seg") { sel = i; selItem = null; segI = i; x0 = e.clientX; moved = false; drag = "seg"; update(); seekOut(tAt(e.clientX)); renderPanel(); return; }
+    if (multi) {   // Maj / Ctrl + clic : ajoute ou retire de la selection multiple (pas de glisser)
+      const key = `${k}:${i}`; if (!msel.size) msel = new Set(k === "seg" ? [`seg:${sel}`] : selItem ? [`${selItem.k}:${selItem.i}`] : []);
+      if (msel.has(key)) msel.delete(key); else msel.add(key);
+      drawMaster(); dirty = true; return;
+    }
+    msel = new Set([`${k}:${i}`]);
+    if (k === "seg") {
+      sel = i; selItem = null; segI = i; x0 = e.clientX; moved = false;
+      if (tab !== "fx") tab = "seq";
+      if (tg.classList.contains("rl") || tg.classList.contains("rz")) { drag = tg.classList.contains("rl") ? "segrl" : "segrz"; sg0 = { s: segs[i].s, e: segs[i].e, sp: segs[i].speed }; update(); renderPanel(); return; }
+      drag = "seg"; update(); seekOut(tAt(e.clientX)); renderPanel(); return;
+    }
     it = { k: k as Kind, i }; selItem = it; o = seItem(it.k, i); x0 = e.clientX;
-    drag = tg.classList.contains("rz") ? "rz" : "mv"; drawMaster(); renderPanel(); dirty = true;
+    o2 = it.k === "aud" ? auds[i].src_in : it.k === "ovl" ? ovls[i].src_in : 0;
+    drag = tg.classList.contains("rz") ? "rz" : tg.classList.contains("rl") ? "rl" : "mv"; gpts = snapSorted({ k, i });
+    tab = TRKS.find(t => t.id === KIND_TRK[k])!.tab;   // l'element selectionne ouvre ses reglages
+    drawMaster(); renderPanel(); dirty = true;
   };
   el.onpointermove = e => {
+    snapOff = e.altKey;   // Alt maintenu : pas d'aimantation pendant ce geste
     if (ad) {
       const dt = ((e.clientX - ad.x0) / rect().width) * Math.max(total, 1);
       if (Math.abs(e.clientX - ad.x0) > 4) ad.moved = true;
@@ -1187,8 +1763,8 @@ function bindMaster() {
         actSel = sel2; drawMaster(); dirty = true; return;
       }
       if (!ad.moved) return;
-      let d = dt; const p = ad.st.get(ad.id), tol = (6 / rect().width) * Math.max(total, 1);
-      if (p) { const edge = ad.mode === "r" ? p.T + p.len + d : p.T + d; if (Math.abs(edge - cursor) < tol) d += cursor - edge; }   // aimantation sur la tete de lecture
+      let d = dt; const p = ad.st.get(ad.id);
+      if (p) d += snapShift(ad.mode === "r" ? [p.T + p.len + d] : ad.mode === "l" ? [p.T + d] : [p.T + d, p.T + p.len + d], gpts, tol());   // aimantation
       for (const sv of ad.st.values()) {
         if (ad.mode === "mv") d = Math.max(d, -sv.T);
         else if (ad.mode === "l") d = Math.min(Math.max(d, -sv.T), sv.len - 0.3);
@@ -1200,38 +1776,66 @@ function bindMaster() {
       }
       kbCache = null; drawMaster(); dirty = true; return;
     }
-    if (drag === "scrub") { seekOut(tAt(e.clientX)); return; }
+    if (drag === "scrub") {
+      let t = tAt(e.clientX); t += snapShift([t], gpts, tol());   // la tete de lecture s'aimante aux bords des clips et elements
+      seekOut(clamp(t, 0, total));
+      const r = el.getBoundingClientRect(); if (tz > 1) { if (e.clientX > r.right - 40) el.scrollLeft += 24; else if (e.clientX < r.left + TH_W + 40) el.scrollLeft -= 24; }   // defilement automatique au bord
+      return;
+    }
     if (drag === "seg") { if (Math.abs(e.clientX - x0) > 6) { moved = true; el.classList.add("moving"); } return; }
+    if (drag === "segrl" || drag === "segrz") {
+      const dt = ((e.clientX - x0) / rect().width) * Math.max(total, 1);
+      if (drag === "segrz") trimSeg(segI, sg0.s, sg0.e + dt * sg0.sp); else trimSeg(segI, sg0.s + dt * sg0.sp, sg0.e);
+      drawMaster(); dirty = true; return;
+    }
     if (!drag || !it) return;
-    const dt = ((e.clientX - x0) / rect().width) * Math.max(total, 1);
-    if (drag === "mv") setSE(it.k, it.i, o[0] + dt, o[1] + dt); else setSE(it.k, it.i, o[0], o[1] + dt);
+    const dt = ((e.clientX - x0) / rect().width) * Math.max(total, 1), pts = gpts;
+    if (drag === "mv") { const sh = snapShift([o[0] + dt, o[1] + dt], pts, tol()); setSE(it.k, it.i, o[0] + dt + sh, o[1] + dt + sh); }
+    else if (drag === "rz") { const sh = snapShift([o[1] + dt], pts, tol()); setSE(it.k, it.i, o[0], o[1] + dt + sh); }
+    else { const sh = snapShift([o[0] + dt], pts, tol()); trimLeft(it.k, it.i, o[0] + dt + sh, { s: o[0], e: o[1], src: o2 }); }
     drawMaster(); dirty = true;
   };
   el.onpointerup = el.onpointercancel = e => {
+    showSnap(null);
     if (ad) {
       if (ad.mode === "lasso" && !ad.moved) actSel = new Set(ad.base);   // simple clic sur la piste vide : on deselectionne
       saveActEd(); ad = null; drawMaster(); if (tab === "kb") renderPanel(); dirty = true; return;
     }
-    if (drag === "seg" && moved) {   // glisser-deposer : reordonne les sequences
+    if (drag === "segrl" || drag === "segrz") { update(); seekOut(cursor); renderPanel(); }
+    else if (drag === "seg" && moved) {   // glisser-deposer : reordonne les sequences
       const j = segAt(tAt(e.clientX));
       if (j !== segI) { const [m] = segs.splice(segI, 1); segs.splice(j, 0, m); sel = j; update(); seekOut(starts[sel]); renderPanel(); }
-    } else if (drag === "mv" || drag === "rz") renderPanel();
+    } else if (drag === "mv" || drag === "rz" || drag === "rl") renderPanel();
     el.classList.remove("moving"); drag = ""; it = null; moved = false;
   };
-  el.onwheel = e => { if (e.ctrlKey) { e.preventDefault(); setTz(tz * (e.deltaY < 0 ? 1.25 : 0.8)); } };   // Ctrl + molette = zoom timeline
+  el.onwheel = e => {   // Ctrl ou Alt + molette : zoom ancre sous la souris (le point pointe reste en place)
+    if (!(e.ctrlKey || e.altKey)) return;
+    e.preventDefault();
+    const r0 = rect(), frac = (e.clientX - r0.left) / r0.width; setTz(tz * (e.deltaY < 0 ? 1.25 : 0.8));
+    const r1 = rect(); el.scrollLeft += r1.left + frac * r1.width - e.clientX;
+  };
+  // rendu limite a la zone visible : on redessine quand la fenetre sort de la plage deja construite (marge d'une demi-fenetre)
+  let rafS = 0;
+  el.addEventListener("scroll", () => {
+    if (tz <= 1 || rafS) return;
+    rafS = requestAnimationFrame(() => { rafS = 0; const [a, c] = viewT(); if (a < built[0] || c > built[1]) drawMaster(); });
+  }, { passive: true });   // Ctrl ou Alt + molette = zoom de la timeline
 }
+const tcode = (t: number) => { const f = Math.floor(Math.max(0, t) * 60), ff = f % 60, s2 = Math.floor(f / 60), p = (n: number) => String(n).padStart(2, "0"); return `${p(Math.floor(s2 / 3600))}:${p(Math.floor(s2 / 60) % 60)}:${p(s2 % 60)}:${p(ff)}`; };
 function playhead() {
   const ph = document.querySelector<HTMLElement>("#mph"); if (ph) ph.style.left = `${clamp((cursor / Math.max(total, 1)) * 100, 0, 100)}%`;
   const t = document.querySelector<HTMLElement>("#etime"); if (t) t.textContent = `${fmt1(cursor)} / ${fmt1(total)}`;
+  const tcEl = document.querySelector<HTMLElement>("#tcode"); if (tcEl) tcEl.textContent = tcode(cursor);
   const mtr = document.querySelector<HTMLElement>("#mtr");
   if (tz > 1 && !v.paused && mtr) {   // la timeline suit la lecture quand elle est zoomee
-    const mt = $("#mt"), x = (cursor / Math.max(total, 1)) * mtr.offsetWidth + 78;
+    const mt = $("#mt"), x = (cursor / Math.max(total, 1)) * mtr.offsetWidth + TH_W;
     if (x < mt.scrollLeft + 90 || x > mt.scrollLeft + mt.clientWidth - 30) mt.scrollLeft = Math.max(0, x - mt.clientWidth * 0.3);
   }
 }
 function deleteItem() {
   if (!selItem) return; const { k, i } = selItem;
   if (k === "txt") txts.splice(i, 1); else if (k === "stk") stks.splice(i, 1); else if (k === "cap") caps.splice(i, 1);
+  else if (k === "fx") { fxs.splice(i, 1); saveFx(); }
   else if (k === "ovl") { ovls[i].el.pause(); ovls.splice(i, 1); }
   else { auds[i].el.pause(); auds.splice(i, 1); }
   selItem = null; drawMaster(); renderPanel(); dirty = true;
@@ -1317,7 +1921,7 @@ const opts = (list: [string, string][], cur: string) => list.map(([v2, l]) => `<
 function renderPanel() {
   document.querySelectorAll<HTMLElement>("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === tab));
   const pn = $("#pn");
-  if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn); else if (tab === "kb") panelKb(pn);
+  if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn); else if (tab === "kb") panelKb(pn); else if (tab === "fx") panelFx(pn);
   else if (tab === "audio") panelAudio(pn); else if (tab === "caps") panelCaps(pn); else panelStyle(pn);
 }
 function panelSeq(pn: HTMLElement) {
@@ -1570,7 +2174,7 @@ function panelAudio(pn: HTMLElement) {
     <div class="grp"><div class="lbl">Musiques / effets sonores (fichiers audio)</div><button class="btn" id="aadd">+ Importer et ajouter un son</button></div>
     <div id="alist"></div>
     <p class="hint">Chaque piste a son volume, ses fondus et son point de départ (glisse son bloc dans la timeline, scinde-la avec S). « Atténuation auto » baisse la musique quand l'audio du jeu est fort (appliquée à l'export). L'aperçu limite le volume à 100 %.</p>`;
-  const mv = $<HTMLInputElement>("#mv"); mv.oninput = () => { mainVol = Number(mv.value) / 100; $("#mvv").textContent = mv.value + " %"; v.volume = clamp(mainVol, 0, 1); drawMaster(); };
+  const mv = $<HTMLInputElement>("#mv"); mv.oninput = () => { mainVol = Number(mv.value) / 100; $("#mvv").textContent = mv.value + " %"; v.volume = gameVol(); drawMaster(); };
   $("#aadd").onclick = async () => {
     const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
     const path = Array.isArray(p) ? p[0] : p; if (!path || typeof path !== "string") return;
@@ -1649,7 +2253,7 @@ function panelStyle(pn: HTMLElement) {
 const bgr = (hex: string) => hex.slice(5, 7) + hex.slice(3, 5) + hex.slice(1, 3);
 const ts = (t: number) => { const c = Math.round(Math.max(0, t) * 100), h = Math.floor(c / 360000), m = Math.floor((c % 360000) / 6000), s = Math.floor((c % 6000) / 100); return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`; };
 function buildAss(): string | null {
-  const list = caps.filter(c => c.t.trim() && c.s < total), tl = txts.filter(t => t.t.trim() && t.s < total);
+  const list = shown("cap") ? caps.filter(c => !c.off && c.t.trim() && c.s < total) : [], tl = shown("txt") ? txts.filter(t => !t.off && t.t.trim() && t.s < total) : [];
   const kbl = kbAss();
   if (!list.length && !tl.length && !kbl.length) return null;
   const out: string[] = [], y = Math.round(style.pos * OH), pre = `{\\an5\\pos(${OW / 2},${y})}`;
@@ -1686,17 +2290,17 @@ async function exportNow() {
   const btn = $<HTMLButtonElement>("#eexp"), pg = $("#eprog");
   btn.disabled = true; pg.hidden = false; $("#ebar").style.width = "0%"; $("#epct").textContent = "0 %";
   try {
-    const stickers = await Promise.all(stks.map(async s => ({ png: await emojiPng(s.emoji), x: s.x, y: s.y, w: s.size, start: s.s, end: s.e })));
-    const ki = kb.on ? kbInst().filter(k => k.icon && k.ts < total) : [];
+    const stickers = await Promise.all((shown("txt") ? stks.filter(x => !x.off) : []).map(async s => ({ png: await emojiPng(s.emoji), x: s.x, y: s.y, w: s.size, start: s.s, end: s.e })));
+    const ki = kb.on && shown("act") ? kbInst().filter(k => k.icon && k.ts < total) : [];
     const kbIcons = [...new Set(ki.map(k => k.icon))].map(u => ({ id: u, url: u }));
     const kbOut = ki.map(k => ({ icon: k.icon, x0: k.x0, y0: k.y0 - k.cardH / 2 + k.S / 2, x1: k.x1, y1: k.y1 - k.cardH / 2 + k.S / 2, ts: k.ts, te: Math.min(k.te, total), slide: k.slide, fi: k.fi, fo: k.fo, size: Math.round(k.S - 2 * kbBd(k.S)), r: kbRad(k.S) - kbBd(k.S), opacity: kb.opacity }));
     const spec = {
       kb_icons: kbIcons, kb: kbOut,
       video: g.video, out_w: OW, out_h: OH, fg_rect: rects.gameplay, bg_rect: rects.background, bg_crop: bgCrop, blur_sigma: blurSigma, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(), ass_top: buildAssTop(),
-      segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd })),
-      main_vol: mainVol, stickers,
-      audios: auds.map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),
-      overlays: ovls.map(o => ({ path: o.path, src_in: o.src_in, len: o.len, at: o.at, x: o.x, y: o.y, w: o.w, vol: o.vol })),
+      segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd, off: !!s.off })),
+      main_vol: gameVol(), stickers, fx: shown("fx") ? fxs.filter(f => !f.off).map(f => ({ kind: f.kind, s: f.s, e: f.e, a: f.a })) : [],
+      audios: (audible("aud") ? auds.filter(a => !a.off) : []).map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),
+      overlays: (shown("ovl") ? ovls.filter(o => !o.off) : []).map(o => ({ path: o.path, src_in: o.src_in, len: o.len, at: o.at, x: o.x, y: o.y, w: o.w, vol: o.vol })),
     };
     const p = await invoke<string>("render_vertical", { spec });
     ctx.toast(`Short exporté (${OW}×${OH}, 60 fps)`, p); ctx.changed?.();

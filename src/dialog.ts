@@ -35,25 +35,30 @@ export function confirmDialog(o: DlgOpts): Promise<{ ok: boolean; checked: boole
   });
 }
 
-export interface MenuItem { label: string; danger?: boolean; run: () => void }
+export interface MenuItem { label: string; danger?: boolean; disabled?: boolean; hint?: string; sep?: boolean; run?: () => void }
 
-/** Menu contextuel a l'emplacement du clic droit. */
+/** Menu contextuel a l'emplacement du clic droit. Se ferme par clic exterieur, Echap, defilement, redimensionnement ou perte du focus ;
+ *  fleches haut / bas pour naviguer, Entree pour valider. Les entrees desactivees ne sont pas selectionnables. */
 export function contextMenu(e: MouseEvent, items: MenuItem[]) {
   e.preventDefault();
   document.querySelectorAll(".ctxm").forEach(m => m.remove());
   const m = document.createElement("div");
   m.className = "ctxm"; m.setAttribute("role", "menu");
-  m.innerHTML = items.map((it, i) => `<button role="menuitem" class="${it.danger ? "danger" : ""}" data-i="${i}">${escH(it.label)}</button>`).join("");
+  m.innerHTML = items.map((it, i) => it.sep ? `<hr role="separator">` : `<button role="menuitem" class="${it.danger ? "danger" : ""}" data-i="${i}"${it.disabled ? " disabled" : ""}><span>${escH(it.label)}</span>${it.hint ? `<kbd>${escH(it.hint)}</kbd>` : ""}</button>`).join("");
   document.body.appendChild(m);
-  const r = m.getBoundingClientRect();
+  const r = m.getBoundingClientRect();   // le menu reste entierement dans la fenetre, meme pres d'un bord
   m.style.left = `${Math.max(4, Math.min(e.clientX, innerWidth - r.width - 4))}px`;
   m.style.top = `${Math.max(4, Math.min(e.clientY, innerHeight - r.height - 4))}px`;
-  const close = () => { m.remove(); removeEventListener("pointerdown", away, true); removeEventListener("keydown", key, true); removeEventListener("blur", close); };
+  const btns = [...m.querySelectorAll<HTMLButtonElement>("button:not([disabled])")];
+  const close = () => { m.remove(); removeEventListener("pointerdown", away, true); removeEventListener("keydown", key, true); removeEventListener("blur", close); removeEventListener("resize", close); removeEventListener("scroll", close, true); removeEventListener("wheel", close, true); };
   const away = (ev: Event) => { if (!m.contains(ev.target as Node)) close(); };
-  const key = (ev: KeyboardEvent) => { if (ev.key === "Escape") close(); };
-  addEventListener("pointerdown", away, true); addEventListener("keydown", key, true); addEventListener("blur", close);
-  m.querySelectorAll<HTMLElement>("button").forEach(b => (b.onclick = () => { const it = items[+b.dataset.i!]; close(); it.run(); }));
-  m.querySelector<HTMLElement>("button")?.focus();
+  const key = (ev: KeyboardEvent) => {
+    if (ev.key === "Escape") { ev.stopPropagation(); close(); }
+    else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") { ev.preventDefault(); const i = btns.indexOf(document.activeElement as HTMLButtonElement); btns[(i + (ev.key === "ArrowDown" ? 1 : -1) + btns.length) % btns.length]?.focus(); }
+  };
+  addEventListener("pointerdown", away, true); addEventListener("keydown", key, true); addEventListener("blur", close); addEventListener("resize", close); addEventListener("scroll", close, true); addEventListener("wheel", close, { capture: true, passive: true });
+  btns.forEach(b => (b.onclick = () => { const it = items[+b.dataset.i!]; close(); it.run?.(); }));
+  btns[0]?.focus();
 }
 
 /**

@@ -44,7 +44,9 @@ fn full_crop() -> Box4 { Box4 { x: 0.0, y: 0.0, w: 1.0, h: 1.0 } }
 
 /// Une sequence de la timeline : un extrait de la source, sa vitesse, son zoom et la transition d'entree.
 #[derive(Deserialize)]
-pub struct SegSpec { pub start: f64, pub end: f64, pub speed: f64, pub zoom: f64, pub anim: bool, pub tr: String, pub trd: f64 }
+pub struct SegSpec { pub start: f64, pub end: f64, pub speed: f64, pub zoom: f64, pub anim: bool, pub tr: String, pub trd: f64,
+    /// Sequence desactivee : image noire et silence, la duree est conservee.
+    #[serde(default)] pub off: bool }
 
 #[derive(Deserialize)]
 pub struct AudioSpec {
@@ -57,6 +59,11 @@ pub struct AudioSpec {
 /// Video importee (meme, illustration, overlay) incrustee librement sur la timeline.
 #[derive(Deserialize)]
 pub struct OverlaySpec { pub path: String, pub src_in: f64, pub len: f64, pub at: f64, pub x: f64, pub y: f64, pub w: f64, pub vol: f64 }
+
+/// Effet de la piste « Effets » (temps = timeline de sortie) : punch, zin, zout, shake, flash, dip, vig, bars, mblur, glitch.
+/// `a` = intensite propre a l'effet (voir `fx_chain`).
+#[derive(Deserialize, Clone)]
+pub struct FxSpec { pub kind: String, pub s: f64, pub e: f64, pub a: f64 }
 
 #[derive(Deserialize)]
 pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, pub start: f64, pub end: f64 }
@@ -95,6 +102,7 @@ pub struct ShortSpec {
     pub audios: Vec<AudioSpec>,
     pub overlays: Vec<OverlaySpec>,
     pub stickers: Vec<StickerSpec>,
+    #[serde(default)] pub fx: Vec<FxSpec>,   // effets de la piste « Effets » (camera, VFX), appliques a la video avant les incrustations
     #[serde(default)]
     pub kb_icons: Vec<KbIcon>,
     #[serde(default)]
@@ -154,6 +162,7 @@ fn seg_video(s: &ShortSpec, i: usize, g: &SegSpec, len: f64) -> Result<String, S
             f += &format!(",crop=w=trunc({ow}/{z:.4}/2)*2:h=trunc({oh}/{z:.4}/2)*2,scale={ow}:{oh}:flags=lanczos", z = g.zoom, ow = s.out_w, oh = s.out_h);
         }
     }
+    if g.off { f += ",drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill"; }
     f += &format!(",format=yuv420p,setsar=1[sv{i}]");
     Ok(f)
 }
@@ -167,9 +176,10 @@ fn atempo(speed: f64) -> String {
 }
 
 /// Audio d'une sequence -> [sa{i}] (silence genere si la source n'a pas de piste audio).
-fn seg_audio(i: usize, has_a: bool, speed: f64, len: f64) -> String {
+fn seg_audio(i: usize, has_a: bool, speed: f64, len: f64, off: bool) -> String {
     if has_a {
-        format!("[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{},asetpts=PTS-STARTPTS[sa{i}]", atempo(speed))
+        let mute = if off { ",volume=0" } else { "" };
+        format!("[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo{}{mute},asetpts=PTS-STARTPTS[sa{i}]", atempo(speed))
     } else {
         format!("anullsrc=r=48000:cl=stereo,atrim=duration={len:.3},asetpts=PTS-STARTPTS[sa{i}]")
     }
@@ -179,8 +189,93 @@ fn trans_name(t: &str) -> Option<&'static str> {
     Some(match t {
         "fade" => "fade", "fadeblack" => "fadeblack", "slideleft" => "slideleft", "wipeleft" => "wipeleft",
         "circleopen" => "circleopen", "zoomin" => "zoomin", "pixelize" => "pixelize",
+        "fadewhite" => "fadewhite", "hblur" => "hblur",
         _ => return None,
     })
+}
+
+fn fx_push(parts: &mut Vec<String>, vl: &mut String, n: &mut usize, f: String) {
+    *n += 1;
+    let out = format!("fx{n}");
+    parts.push(format!("[{vl}]{f}[{out}]"));
+    *vl = out;
+}
+
+/// Chaine d'effets appliquee a la video composee (avant incrustations, textes et overlay d'actions).
+/// Les courbes et amplitudes sont celles de l'apercu de l'editeur. La camera (punch, zooms, shake) est regroupee en
+/// UN SEUL passage `scale` + `crop` par image, quel que soit le nombre d'effets.
+fn fx_chain(fx: &[FxSpec], ow: f64, oh: f64, total: f64, input: String, parts: &mut Vec<String>) -> String {
+    let list: Vec<(String, f64, f64, f64)> = fx.iter().take(60)
+        .map(|f| (f.kind.clone(), f.s.max(0.0), f.e.min(total), f.a))
+        .filter(|(_, s, e, _)| e - s >= 0.05 && *s < total).collect();
+    if list.is_empty() { return input; }
+    let (iw, ih) = (ow as i64, oh as i64);
+    let (mut vl, mut n) = (input, 0usize);
+
+    // 1) camera : zoom Z(t) et decalage (DX, DY) en pixels, somme de tous les effets actifs
+    let (mut z, mut dx, mut dy, mut cam) = (String::from("1"), String::from("0"), String::from("0"), false);
+    for (k, s, e, a) in &list {
+        let len = e - s;
+        let u = format!("((t-{s:.3})/{len:.3})");
+        let g = format!("between(t,{s:.3},{e:.3})");
+        match k.as_str() {
+            "punch" => { cam = true; z += &format!("+{g}*{:.4}*if(lt({u},0.2),1-pow(1-{u}/0.2,3),0.5+0.5*cos(PI*({u}-0.2)/0.8))", a.clamp(0.02, 0.6)); }
+            "zin" => { cam = true; z += &format!("+{g}*{:.4}*(0.5-0.5*cos(PI*{u}))", a.clamp(0.02, 0.8)); }
+            "zout" => { cam = true; z += &format!("+{g}*{:.4}*(0.5+0.5*cos(PI*{u}))", a.clamp(0.02, 0.8)); }
+            "shake" => {
+                cam = true;
+                let a = a.clamp(0.002, 0.05);
+                z += &format!("+{g}*{:.4}", 3.2 * a);   // leger zoom pour ne jamais montrer les bords
+                dx += &format!("+{g}*{:.2}*(1-{u})*(sin(61*t)+0.6*sin(113*t+1))", a * ow);
+                dy += &format!("+{g}*{:.2}*(1-{u})*(sin(53*t+2)+0.6*sin(97*t))", a * ow);
+            }
+            _ => {}
+        }
+    }
+    if cam {
+        fx_push(parts, &mut vl, &mut n, format!("scale=w='trunc({iw}*({z})/2)*2':h='trunc({ih}*({z})/2)*2':eval=frame:flags=bilinear,crop=w={iw}:h={ih}:x='(in_w-{iw})/2+({dx})':y='(in_h-{ih})/2+({dy})',setsar=1"));
+    }
+
+    // 2) flou de mouvement, glitch RVB, vignette, bandes cinema (filtres actives sur la fenetre de l'effet)
+    for (k, s, e, a) in &list {
+        let len = e - s;
+        let en = format!("between(t,{s:.3},{e:.3})");
+        let u = format!("((t-{s:.3})/{len:.3})");
+        match k.as_str() {
+            "mblur" => fx_push(parts, &mut vl, &mut n, format!("gblur=sigma={:.1}:sigmaV=0:enable='{en}'", (a * ow).clamp(2.0, 90.0))),
+            "glitch" => {
+                let d = (a * ow).round().clamp(2.0, 70.0) as i64;
+                fx_push(parts, &mut vl, &mut n, format!("rgbashift=rh=-{d}:bh={d}:enable='{en}*lt(mod(t,0.12),0.06)'"));
+            }
+            "vig" => {
+                let amax = a.clamp(0.1, 1.0) * std::f64::consts::PI / 3.0;   // angle fort = vignette forte ; 0 = aucun effet
+                fx_push(parts, &mut vl, &mut n, format!("vignette=angle='{amax:.4}*min(1,min({u}/0.25,(1-{u})/0.25))':eval=frame:enable='{en}'"));
+            }
+            "bars" => {
+                let ratio = a.clamp(1.6, 3.6);
+                let bh = (((oh - ow / ratio) / 4.0).round() * 2.0).max(0.0) as i64;   // hauteur de chaque bande, paire
+                if bh > 0 {
+                    fx_push(parts, &mut vl, &mut n, format!("drawbox=x=0:y=0:w=iw:h={bh}:color=black:t=fill:enable='{en}',drawbox=x=0:y=ih-{bh}:w=iw:h={bh}:color=black:t=fill:enable='{en}'"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3) flash blanc et fondu au noir : calque de couleur dont l'opacite suit une enveloppe (fondu entrant puis sortant)
+    for (i, (k, s, e, a)) in list.iter().enumerate() {
+        let len = e - s;
+        let (col, op, din) = match k.as_str() {
+            "flash" => ("white", a.clamp(0.1, 1.0), (len * 0.15).min(0.04).max(0.01)),
+            "dip" => ("black", a.clamp(0.1, 1.0), len / 2.0),
+            _ => continue,
+        };
+        let dout = (len - din).max(0.01);
+        parts.push(format!("color=c={col}:s={iw}x{ih}:r=60:d={total:.3},format=yuva420p,fade=t=in:st={s:.3}:d={din:.3}:alpha=1,fade=t=out:st={:.3}:d={dout:.3}:alpha=1,colorchannelmixer=aa={op:.3}[fk{i}]", s + din));
+        parts.push(format!("[{vl}][fk{i}]overlay=eof_action=pass[fo{i}]"));
+        vl = format!("fo{i}");
+    }
+    vl
 }
 
 fn checked(dir: &PathBuf, video: &str) -> Result<(PathBuf, PathBuf), String> {
@@ -251,7 +346,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     let mut parts: Vec<String> = Vec::new();
     for (i, g) in segs.iter().enumerate() {
         parts.push(seg_video(&spec, i, g, lens[i])?);
-        parts.push(seg_audio(i, has_a, g.speed, lens[i]));
+        parts.push(seg_audio(i, has_a, g.speed, lens[i], g.off));
     }
     let (mut cv, mut ca, mut cur) = ("sv0".to_string(), "sa0".to_string(), lens[0]);
     for i in 1..n {
@@ -279,6 +374,8 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     let tmp = std::env::temp_dir().join("lolclip_export");
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let mut vl = cv.clone();
+    // --- effets de la piste « Effets » : sur la video seule, avant incrustations, textes et overlay d'actions ---
+    vl = fx_chain(&spec.fx, ow, oh, total, vl, &mut parts);
 
     // --- piste video secondaire : incrustations libres (placees sur la timeline de sortie) ---
     for (k, o) in spec.overlays.iter().enumerate() {

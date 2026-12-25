@@ -49,3 +49,32 @@ position, taille et rendu sont identiques à l'export.
 Replays, Clips et accueil de l'Édition : crayon au survol, double-clic sur le titre, clic droit > Renommer, ou F2.
 Entrée = valider, Échap = annuler (la perte du focus valide). Un clip est vraiment renommé (fichier .mp4) ;
 une partie garde son fichier game_<n>.mp4 et reçoit un titre (métadonnée) : un titre vide rétablit le nom du champion.
+
+=== Refonte : effets, timeline, clips ===
+CLIPS : un clip créé depuis une partie est désormais accompagné d'un fichier <clip>.json (touches, objets, vie, événements
+recalés sur le clip). Ouvert dans l'Édition, il affiche donc tout de suite la frise d'actions. Les clips créés AVANT cette
+version n'ont pas ces données (la source d'origine n'est plus reliée) : refais-les depuis la partie.
+EFFETS (onglet « Effets ») : presets cliquables ou glissables sur la timeline.
+  - Temps : ralenti 50 / 25 %, accéléré ×2 / ×4, speed ramp. Appliqués sur une zone autour de la tête de lecture
+    (réglable) ou sur toute la séquence ; la séquence est découpée automatiquement.
+  - Caméra : zoom punch (+ « sur tous mes kills »), zoom avant / arrière progressif, camera shake.
+  - Transitions à la coupe : fondu enchaîné, fondu au noir, flash blanc, glitch, whip pan.
+  - Visuels : flash d'impact, fondu au noir, vignette cinéma, bandes 21:9, flou de mouvement, glitch RVB.
+  Les effets de la piste « Effets » se déplacent, se rognent par les bords, se règlent dans l'inspecteur et s'exportent.
+TIMELINE : en-têtes de pistes (verrou, oeil, muet, solo), forme d'onde du son du jeu, magnétisme (S), outils V / C,
+rognage aux bords de tous les éléments (y compris les séquences), timecode précis, zoom (curseur, Ctrl/Alt + molette),
+clic sur un élément = ses réglages s'ouvrent. Scinder = Ctrl+K.
+
+=== Timeline : clic droit, multi-sélection, longs montages ===
+Clic droit sur un clip : Couper à la tête de lecture, Dupliquer, Désactiver / Activer, Supprimer, Supprimer en décalant.
+Clic droit dans le vide d'une piste : couper tout, placer la tête de lecture, magnétisme, zoom, verrou de piste.
+Maj / Ctrl + clic = sélection multiple. Raccourcis : Ctrl+K couper, Ctrl+D dupliquer, Maj+E activer/désactiver, Suppr, Maj+Suppr (ripple).
+Un clip désactivé garde sa durée : image noire et silence (aperçu et export). Zoom ancré sous la souris (Ctrl / Alt + molette).
+
+=== Confort d'édition : aimantation, annuler / rétablir, raccourcis ===
+Aimantation (S) : seuil réglable en pixels dans la barre de la timeline ; maintiens Alt pendant un glisser pour la couper temporairement.
+Elle s'applique aux éléments, aux actions ET à la tête de lecture (bords des clips, autres éléments).
+Annuler / Rétablir : Ctrl+Z, Ctrl+Y ou Ctrl+Maj+Z, ou les boutons de la barre (50 étapes). Couvre coupes, suppressions, duplications,
+déplacements, rognages, activation / désactivation, effets, médias importés et retouches d'actions.
+Raccourcis : Espace lecture, C ou Ctrl+K couper, Maj+C outil Rasoir, V sélection, Suppr / Retour arrière supprimer, Maj+Suppr supprimer en décalant,
+Ctrl+D dupliquer, Maj+E activer / désactiver, S aimantation, + / - zoom de la timeline. Aucun raccourci pendant une saisie dans un champ.

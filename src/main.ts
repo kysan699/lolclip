@@ -511,7 +511,11 @@ async function renderEditorHome() {
   fixImgs(pg);
   pg.querySelectorAll<HTMLElement>("[data-c]").forEach(b => {
     const c = src[+b.dataset.c!];
-    const edit = () => openEditor({ id: c.name, video: c.path, duration: 0, champion: stem(c.name), events: [] } as EdGame, ctx, 0);
+    // un clip cree par l'app est accompagne des donnees de sa partie (touches, objets, vie, evenements) : la frise d'actions s'affiche des l'ouverture
+    const edit = async () => {
+      const meta = await invoke<EdGame | null>("clip_meta", { path: c.path }).catch(() => null);
+      openEditor({ events: [], ...(meta ?? {}), id: c.name, video: c.path, duration: 0, champion: meta?.champion || stem(c.name), title: stem(c.name) } as EdGame, ctx, 0);
+    };
     b.onclick = edit;
     b.onkeydown = e => { if (e.target !== b) return; if (e.key === "Enter") edit(); else if (e.key === "Delete") askDeleteClip(c); };
     b.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDeleteClip(c); };
