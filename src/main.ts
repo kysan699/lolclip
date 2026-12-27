@@ -1,8 +1,11 @@
 import { confirmDialog, contextMenu, inlineRename } from "./dialog";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openEditor, closeEditor, isEditorOpen, EdGame } from "./editor";
+import { openEditor, closeEditor, isEditorOpen, endDraft, EdGame } from "./editor";
+import { indicator } from "./autosave";
 import { label } from "./labels";
+import { prefs, savePrefs, resetPrefs, loadPrefs, applyPrefs, setSize, defaults, NAVS, PANELS, SIZE_BOUNDS } from "./prefs";
+import { mountShare, copyWithFeedback, linkFor } from "./share";
 import "./style.css";
 
 type Kind = "kill" | "death" | "assist" | "dragon" | "baron" | "herald" | "turret" | "inhibitor" | "multikill";
@@ -50,12 +53,14 @@ let page: Page = "games", cur: Game | null = null;
 let v: HTMLVideoElement, tIn: number | null = null, tOut: number | null = null;
 const shown = new Set<string>(["k", "d", "o"]);
 const dur = () => cur?.duration || v?.duration || 1;
-const visible = () => cur!.events.filter(e => shown.has(cat(e.kind))).sort((a, b) => a.video_time - b.video_time);
+let evQ = "";   // filtre rapide du panneau des moments forts
+const visible = () => cur!.events.filter(e => shown.has(cat(e.kind)) && (!evQ || `${label(cur!, e).title} ${label(cur!, e).sub ?? ""}`.toLowerCase().includes(evQ))).sort((a, b) => a.video_time - b.video_time);
 
 /* ---- Structure ---- */
 $("#app").innerHTML = `
+  <a class="skip" href="#page" id="skip">Aller au contenu</a>
   <div id="shell">
-    <nav class="side">
+    <nav class="side" aria-label="Navigation principale">
       <div class="brand"><span class="logo"></span>LoL Clip</div>
       <button class="nav" data-p="games">${ICON.games}Parties</button>
       <button class="nav" data-p="clips">${ICON.clips}Clips</button>
@@ -63,8 +68,9 @@ $("#app").innerHTML = `
       <button class="nav" data-p="settings">${ICON.settings}Réglages</button>
       <span class="grow"></span>
       <div class="rec" id="rec"><span class="dot"></span><span id="rect"></span></div>
+      ${indicator()}
     </nav>
-    <main id="page"></main>
+    <main id="page" tabindex="-1"></main>
   </div>`;
 document.querySelectorAll<HTMLElement>(".nav").forEach(b => (b.onclick = () => go(b.dataset.p as Page)));
 
@@ -193,6 +199,7 @@ const I = {
   bk: SVG('<path d="M6 6h2v12H6zM20 6v12L9.5 12z"/>'), fw: SVG('<path d="M16 6h2v12h-2zM4 6v12l10.5-6z"/>'),
   vol: SVG('<path d="M3 10v4h4l5 4V6L7 10zM15 8a5 5 0 010 8l-1.2-1.4a3 3 0 000-5.2z"/>'),
   mute: SVG('<path d="M3 10v4h4l5 4V6L7 10zM16 9l5 6m0-6l-5 6" stroke="currentColor" stroke-width="2" fill="none"/>'),
+  b5: SVG('<path d="M11 5V2L6 6l5 4V7a5 5 0 11-5 5H4a7 7 0 107-7z"/>'), f5: SVG('<path d="M13 5V2l5 4-5 4V7a5 5 0 105 5h2a7 7 0 11-7-7z"/>'),
   fs: SVG('<path d="M4 4h6v2H6v4H4zM14 4h6v6h-2V6h-4zM4 14h2v4h4v2H4zM18 14h2v6h-6v-2h4z"/>'),
 };
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
@@ -203,9 +210,11 @@ let precise = localStorage.getItem("precise") === "1", loopPrev = localStorage.g
 const px = (t: number) => (t - vw.a) / Math.max(0.001, vw.b - vw.a);
 const fmtp = (t: number) => { const c = Math.round(Math.max(0, t) * 100); return `${Math.floor(c / 6000)}:${String(Math.floor((c % 6000) / 100)).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`; };
 
+let uiTxt = "", uiW = "";   // le DOM n'est touche que si la valeur a change (pas de reflow inutile pendant la lecture)
 const ui = (t = v.currentTime) => {
-  $("#time").textContent = `${fmt(t)} / ${fmt(dur())}`;
-  $("#prog").style.width = `${clamp(px(t), 0, 1) * 100}%`;
+  const tx = `${fmt(t)} / ${fmt(dur())}`, w = `${clamp(px(t), 0, 1) * 100}%`;
+  if (tx !== uiTxt) { uiTxt = tx; $("#time").textContent = tx; }
+  if (w !== uiW) { uiW = w; $("#prog").style.width = w; }
 };
 const redraw = () => { drawMarks(); drawTrim(); ui(); };
 
@@ -220,22 +229,29 @@ function openGame(g: Game) {
   pg.innerHTML = `
     <button class="back" id="back">← Retour aux parties</button>
     <div class="head">${avatar(g, "sm")}<h1 title="Double-clic pour renommer">${esc(gname(g))}</h1>
-      <span class="kda">${g.kills} / ${g.deaths} / ${g.assists}</span><span class="res ${rc(g)}">${rt(g)}</span></div>
+      <button class="btn s" id="pnl" title="Afficher / masquer les panneaux">Panneaux ▾</button><span class="kda">${g.kills} / ${g.deaths} / ${g.assists}</span><span class="res ${rc(g)}">${rt(g)}</span></div>
     <div class="detail">
       <section>
         <div class="pc" id="pc">
-          <video id="v" preload="auto"></video>
+          <div class="vwrap">
+            <video id="v" preload="auto"></video>
+            <button class="bigplay" id="bigplay" title="Lecture (Espace)" aria-label="Lecture"></button>
+            <div class="vload" id="vload" hidden><i></i><span>Chargement…</span></div>
+            <div class="verr" id="verr" hidden><b>Lecture impossible</b><span id="verrt"></span><button class="btn pri" id="vretry">Réessayer</button></div>
+          </div>
           <div class="ctl">
-            <div id="tl"><div id="trim"><span class="th l" title="Début du clip"></span><span class="th r" title="Fin du clip"></span></div><div id="prog"></div><div id="marks"></div></div>
+            <div id="tl"><div id="trim"><span class="th l" title="Début du clip"></span><span class="th r" title="Fin du clip"></span></div><div id="prog"></div><div id="marks"></div><div id="hov" hidden></div></div>
             <div class="crow">
-              <button class="ib" id="play" title="Lecture / Pause (Espace)"></button>
-              <button class="ib" id="bk" title="Image précédente ( , )">${I.bk}</button>
-              <button class="ib" id="fw" title="Image suivante ( ; )">${I.fw}</button>
+              <button class="ib" id="play" title="Lecture / Pause (Espace)" aria-label="Lecture / Pause"></button>
+              <button class="ib" id="b5" title="Reculer de 5 s (←)" aria-label="Reculer de 5 secondes">${I.b5}</button>
+              <button class="ib" id="bk" title="Image précédente (Maj+←)" aria-label="Image précédente">${I.bk}</button>
+              <button class="ib" id="fw" title="Image suivante (Maj+→)" aria-label="Image suivante">${I.fw}</button>
+              <button class="ib" id="f5" title="Avancer de 5 s (→)" aria-label="Avancer de 5 secondes">${I.f5}</button>
               <span id="time">0:00 / ${fmt(g.duration)}</span><span class="sp"></span>
-              <button class="ib" id="mute" title="Muet (M)"></button>
+              <select id="spd" title="Vitesse de lecture" aria-label="Vitesse">${SPEEDS.map(x => `<option value="${x}"${x === 1 ? " selected" : ""}>${x}×</option>`).join("")}</select>
+              <button class="ib" id="mute" title="Muet (M)" aria-label="Muet"></button>
               <input id="vol" type="range" min="0" max="1" step="0.01" aria-label="Volume">
-              <select id="spd" title="Vitesse de lecture">${SPEEDS.map(x => `<option value="${x}"${x === 1 ? " selected" : ""}>${x}×</option>`).join("")}</select>
-              <button class="ib" id="fs" title="Plein écran (F)">${I.fs}</button>
+              <button class="ib" id="fs" title="Plein écran (F)" aria-label="Plein écran">${I.fs}</button>
             </div>
           </div>
         </div>
@@ -255,8 +271,20 @@ function openGame(g: Game) {
         </div>
         <p class="hint">Molette sur la timeline = zoom · glisse les poignées bleues · I / O début / fin · P aperçu · E créer · Espace lecture · ← → ±5 s · Maj+← → image par image · ↑ ↓ volume · F plein écran · N B moment suivant / précédent</p>
       </section>
+      <div class="spl x" id="evspl" role="separator" aria-orientation="vertical" tabindex="0" title="Glisse (ou flèches) pour redimensionner · double-clic : taille par défaut"></div>
       <aside class="evs" id="evs"></aside>
     </div>`;
+  {
+    const sp = $("#evspl"), [lo, hi] = SIZE_BOUNDS.evw, cw = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--evw")) || 290;
+    const set = (w: number) => { const n = Math.min(hi, Math.max(lo, w)); document.documentElement.style.setProperty("--evw", `${Math.round(n)}px`); setSize("evw", n); };
+    let x0 = 0, w0 = 0, down = false; const dir = () => (document.body.classList.contains("evs-left") ? 1 : -1);
+    sp.onpointerdown = e => { down = true; x0 = e.clientX; w0 = cw(); sp.setPointerCapture(e.pointerId); sp.classList.add("on"); };
+    sp.onpointermove = e => { if (down) set(w0 + dir() * (e.clientX - x0)); };
+    sp.onpointerup = sp.onpointercancel = () => { down = false; sp.classList.remove("on"); };
+    sp.ondblclick = () => { prefs.sizes.evw = 0; document.documentElement.style.setProperty("--evw", "290px"); void savePrefs(); };
+    sp.onkeydown = e => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); set(cw() + dir() * (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 64 : 16)); } };
+  }
+  $("#pnl").onclick = e => contextMenu(e as MouseEvent, PANELS.map(([k, l]) => ({ label: (prefs.panels[k] ? "✓ " : "   ") + l, run: async () => { prefs.panels[k] = !prefs.panels[k]; await savePrefs(); } })));
   fixImgs(pg);
   {
     const h1 = pg.querySelector<HTMLElement>(".head h1");
@@ -272,7 +300,14 @@ function openGame(g: Game) {
   const pc = $("#pc"), tl = $("#tl"), vol = $<HTMLInputElement>("#vol"), spd = $<HTMLSelectElement>("#spd");
 
   /* lecture + apercu de la selection */
-  const icon = () => ($("#play").innerHTML = v.paused ? I.play : I.pause);
+  const icon = () => { $("#play").innerHTML = v.paused ? I.play : I.pause; $("#bigplay").innerHTML = I.play; $("#bigplay").classList.toggle("show", v.paused && $("#verr").hidden); };
+  const setLoad = (on: boolean) => { $("#vload").hidden = !on; };
+  const showErr = (msg: string) => { $("#verrt").textContent = msg; $("#verr").hidden = false; setLoad(false); icon(); };
+  v.onwaiting = v.onloadstart = () => { if (!v.paused || v.readyState < 2) setLoad(true); };
+  v.oncanplay = v.onplaying = () => { setLoad(false); $("#verr").hidden = true; icon(); };
+  v.onerror = () => showErr(v.error?.code === 4 ? "Fichier vidéo introuvable ou format non pris en charge." : v.error?.code === 3 ? "La vidéo est corrompue ou incomplète." : "Erreur de lecture de la vidéo.");
+  $("#vretry").onclick = () => { $("#verr").hidden = true; setLoad(true); v.load(); };
+  setLoad(true);
   let raf = 0;
   const loop = () => {
     ui(); follow();
@@ -285,7 +320,8 @@ function openGame(g: Game) {
   v.onpause = () => { icon(); ui(); if (!dragging) previewing = false; };
   v.onseeked = v.onloadedmetadata = v.ontimeupdate = () => { if (!dragging) ui(); };
   icon();
-  $("#play").onclick = togglePlay; v.onclick = togglePlay; v.ondblclick = toggleFs; $("#fs").onclick = toggleFs;
+  $("#play").onclick = togglePlay; $("#bigplay").onclick = togglePlay; v.onclick = togglePlay;
+  $("#b5").onclick = () => skip(-5); $("#f5").onclick = () => skip(5); v.ondblclick = toggleFs; $("#fs").onclick = toggleFs;
   $("#bk").onclick = () => step(-1); $("#fw").onclick = () => step(1);
 
   /* volume (memorise) et vitesse */
@@ -309,7 +345,13 @@ function openGame(g: Game) {
     dragMode = tg.classList.contains("th") ? (tg.classList.contains("l") ? "in" : "out") : "scrub";
     tl.setPointerCapture(e.pointerId); mv(e);
   };
-  tl.onpointermove = e => { if (dragging) mv(e); };
+  const hov = $("#hov");
+  tl.onpointermove = e => {
+    if (dragging) mv(e);
+    const t = tAtX(e.clientX), r = tl.getBoundingClientRect(), near = visible().find(x => Math.abs(px(x.video_time) - px(t)) * r.width < 6);
+    hov.hidden = false; hov.style.left = `${clamp(e.clientX - r.left, 24, r.width - 24)}px`; hov.textContent = `${fmt(t)}${near ? " · " + label(cur!, near).title : ""}`;
+  };
+  tl.onpointerleave = () => { hov.hidden = true; };
   tl.onpointerup = tl.onpointercancel = () => { dragging = false; dragMode = ""; };
   tl.onwheel = e => { e.preventDefault(); zoomBy(e.deltaY < 0 ? 0.8 : 1.25, tAtX(e.clientX)); };
   $("#zin").onclick = () => zoomBy(0.6, v.currentTime); $("#zout").onclick = () => zoomBy(1.6, v.currentTime);
@@ -359,6 +401,8 @@ function applyVolume() {
   if (s) s.value = String(muted ? 0 : volume);
   if (m) m.innerHTML = v.muted ? I.mute : I.vol;
 }
+/** Saut en secondes, borne a la video. */
+function skip(d: number) { v.currentTime = clamp(v.currentTime + d, 0, dur()); }
 function togglePlay() { v.paused ? v.play() : v.pause(); }
 function toggleMute() { muted = !muted; save(); applyVolume(); }
 function toggleFs() { const pc = $("#pc"); document.fullscreenElement ? document.exitFullscreen() : pc.requestFullscreen(); }
@@ -401,8 +445,11 @@ function startPreview() {
   if (tIn === null || tOut === null) return toast("Place un début (I) et une fin (O) pour lancer l'aperçu.");
   previewing = true; v.currentTime = tIn; v.play();
 }
+/** Pre / post-roll des clips (s), memorises. */
+const roll = { pre: Number(localStorage.getItem("roll:pre") ?? 8) || 8, post: Number(localStorage.getItem("roll:post") ?? 4) || 4 };
+const rollSet = (k: "pre" | "post", n: number) => { roll[k] = clamp(Number.isFinite(n) ? n : roll[k], 0, 60); try { localStorage.setItem("roll:" + k, String(roll[k])); } catch { /* stockage indisponible */ } };
 function selectAround(t: number) {   // bouton "Clip" d'un moment fort : selectionne, zoome, lance l'apercu
-  tIn = Math.max(0, t - 8); tOut = Math.min(dur(), t + 4);
+  tIn = Math.max(0, t - roll.pre); tOut = Math.min(dur(), t + roll.post);
   zoomSel(); startPreview();
 }
 
@@ -416,14 +463,26 @@ function drawMarks() {
 
 function drawEvents() {
   const evs = visible();
-  $("#evs").innerHTML = `<h3>Moments forts (${evs.length})</h3>` + (evs.length ? evs.map((e, i) => {
+  $("#evs").innerHTML = `<h3>Moments forts (${evs.length})</h3>
+    <input id="evq" class="evq" type="search" placeholder="Filtrer les moments…" value="${esc(evQ)}" aria-label="Filtrer les moments forts">
+    <div class="rollbar" title="Marge ajoutée avant / après chaque moment"><label>Avant <input id="rpre" type="number" min="0" max="60" step="1" value="${roll.pre}"> s</label>
+      <label>Après <input id="rpost" type="number" min="0" max="60" step="1" value="${roll.post}"> s</label>
+      <button class="btn s" id="rall" ${evs.length ? "" : "disabled"} title="Crée un clip par moment (les plages qui se chevauchent sont fusionnées), en tâche de fond">Tout clipper</button></div>` + (evs.length ? evs.map((e, i) => {
     const l = label(cur!, e);
     return `<div class="ev ${cat(e.kind)}"><i></i>
       <button class="go" data-i="${i}"><b>${esc(l.title)}</b>${l.sub ? `<small>${esc(l.sub)}</small>` : ""}</button>
       <span class="t">${fmt(e.video_time)}</span>
       <button class="clipit" data-i="${i}" title="Sélectionne 8 s avant et 4 s après, puis lance l'aperçu">Clip</button>
     </div>`;
-  }).join("") : `<p class="hint" style="padding:10px">Aucun événement.</p>`);
+  }).join("") : `<div class="evempty">${evQ ? "Aucun moment ne correspond à « " + esc(evQ) + " »." : "Aucun moment fort avec ces filtres."}<br><small>${evQ ? "Efface la recherche ou" : "Active"} une autre catégorie (Kills, Morts, Assists, Objectifs).</small></div>`);
+  const q = $<HTMLInputElement>("#evq"); q.oninput = () => { evQ = q.value.trim().toLowerCase(); const p = q.selectionStart; drawEvents(); drawMarks(); const q2 = $<HTMLInputElement>("#evq"); q2.focus(); q2.setSelectionRange(p, p); };
+  $<HTMLInputElement>("#rpre").onchange = e => rollSet("pre", Number((e.target as HTMLInputElement).value));
+  $<HTMLInputElement>("#rpost").onchange = e => rollSet("post", Number((e.target as HTMLInputElement).value));
+  $("#rall").onclick = async () => {
+    if (!cur) return;
+    try { const n = await invoke<number>("export_clips", { video: cur.video, ranges: evs.map(e => ({ start: e.video_time, end: e.video_time })), pre: roll.pre, post: roll.post, dur: dur(), precise });
+      toast(`${n} clip${n > 1 ? "s" : ""} en file (tâche de fond)…`); } catch (e) { toast("Échec : " + String(e)); }
+  };
   document.querySelectorAll<HTMLElement>(".ev .go").forEach(b => (b.onclick = () => { v.currentTime = Math.max(0, evs[+b.dataset.i!].video_time - 3); v.play(); }));
   document.querySelectorAll<HTMLElement>(".ev .clipit").forEach(b => (b.onclick = () => selectAround(evs[+b.dataset.i!].video_time)));
 }
@@ -468,16 +527,17 @@ function renderClips() {
     r.onkeydown = e => { if (e.target !== r) return; if (e.key === "Enter") playClip(c); else if (e.key === "Delete") askDeleteClip(c); };
     r.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDeleteClip(c); };
     wireRename(r, () => renameClipUi(r, c));
-    r.oncontextmenu = e => contextMenu(e, [{ label: "Lire", run: () => playClip(c) }, { label: "Renommer", run: () => renameClipUi(r, c) }, { label: "Afficher le fichier", run: () => void invoke("reveal", { path: c.path }) }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
+    r.oncontextmenu = e => contextMenu(e, [{ label: "Lire", run: () => playClip(c) }, { label: "Renommer", run: () => renameClipUi(r, c) }, { label: `Préparer pour Discord (≤ ${prefs.share.limit_mb} Mo)`, run: () => playClip(c, true) }, { label: "Copier le lien", run: async () => { toast((await copyWithFeedback(null, linkFor(c.path, c.name, prefs.share))) ? "Lien copié dans le presse-papiers" : "Copie impossible"); } }, { label: "Afficher le fichier", run: () => void invoke("reveal", { path: c.path }) }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
   });
 }
-function playClip(c: ClipInfo) {
+function playClip(c: ClipInfo, share = false) {
   const m = document.createElement("div");
   m.className = "modal";
   m.innerHTML = `<div class="box"><div class="top"><b>${esc(c.name)}</b>
     <span><button class="btn" id="mr">Afficher le fichier</button> <button class="btn" id="mc">Fermer</button></span></div>
-    <video controls autoplay src="${convertFileSrc(c.path)}"></video></div>`;
-  const close = () => m.remove();
+    <video controls autoplay src="${convertFileSrc(c.path)}"></video><div id="shr"></div></div>`;
+  const stopShare = mountShare(m.querySelector<HTMLElement>("#shr")!, c, share);
+  const close = () => { stopShare(); m.remove(); };
   m.onclick = e => { if (e.target === m) close(); };
   document.body.appendChild(m);
   m.querySelector<HTMLElement>("#mc")!.onclick = close;
@@ -559,6 +619,36 @@ async function renderSettings() {
     <div class="card"><div class="set"><div><b>État de la capture</b>
       <small>Encodeur : ${st.encoder ? ENC[st.encoder] ?? st.encoder : "détection en cours…"}<br>
       Capture de la fenêtre du jeu : ${st.window_capture === null ? "vérification…" : st.window_capture ? "disponible" : "indisponible (l'écran entier sera utilisé)"}</small></div></div></div>
+    <div class="card" id="uic">
+      <div class="set"><div><b>Thème</b><small>Sombre, clair, ou « Auto » (suit Windows). L'éditeur reste sombre.</small></div>
+        <div class="seg" data-u="theme">${[["dark", "Sombre"], ["light", "Clair"], ["auto", "Auto"]].map(([v2, l]) => `<button data-v="${v2}" class="${prefs.theme === v2 ? "on" : ""}">${l}</button>`).join("")}</div></div>
+      <div class="set"><div><b>Mode épuré</b><small>Masque les astuces et textes secondaires.</small></div>
+        <button class="switch ${prefs.clean ? "on" : ""}" id="uclean" aria-pressed="${prefs.clean}" aria-label="Mode épuré"></button></div>
+      <div class="set col"><div><b>Menu latéral</b><small>Réordonne ou masque les entrées. « Réglages » reste toujours visible pour pouvoir tout rouvrir.</small></div>
+        <div class="orow">${prefs.nav.order.map((k, i) => `<div class="oi"><span>${NAVS.find(n => n[0] === k)?.[1] ?? k}</span>
+          <button class="btn s" data-mv="${k}:-1" ${i === 0 ? "disabled" : ""} title="Monter" aria-label="Monter">▲</button><button class="btn s" data-mv="${k}:1" ${i === prefs.nav.order.length - 1 ? "disabled" : ""} title="Descendre" aria-label="Descendre">▼</button>
+          <label class="chk"><input type="checkbox" data-vis="${k}" ${prefs.nav.hidden.includes(k) ? "" : "checked"} ${k === "settings" ? "disabled" : ""}> Afficher</label></div>`).join("")}</div></div>
+      <div class="set col"><div><b>Panneaux de la page Partie</b><small>Aussi accessibles par le bouton « Panneaux » en haut de la partie.</small></div>
+        <div class="orow">${PANELS.map(([k, l]) => `<label class="chk"><input type="checkbox" data-pn="${k}" ${prefs.panels[k] ? "checked" : ""}> ${l}</label>`).join("")}</div></div>
+      <div class="set"><div><b>Partage Discord</b><small>Taille maximale visée par « Préparer pour Discord » (vérifie la limite actuelle de ton compte).</small></div>
+        <span><input type="number" id="slim" min="1" max="500" step="1" value="${prefs.share.limit_mb}" style="width:72px"> Mo</span></div>
+      <div class="set"><div><b>« Copier le lien »</b><small>Chemin local, adresse file://, ou modèle perso (ex. https://exemple.fr/clips/{name}).</small></div>
+        <span><select id="slm">${[["path", "Chemin local"], ["uri", "Adresse file://"], ["template", "Modèle perso"]].map(([v2, l]) => `<option value="${v2}" ${prefs.share.link_mode === v2 ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <input type="text" id="slt" placeholder="https://…/{name}" value="${esc(prefs.share.template)}" ${prefs.share.link_mode === "template" ? "" : "hidden"} style="width:220px"></span></div>
+      <div class="set"><div><b>Réinitialiser le layout</b><small>Rétablit menu, panneaux et tailles (l'accessibilité et le partage ne changent pas).</small></div><button class="btn danger" id="urst">Réinitialiser</button></div>
+    </div>
+    <div class="card" id="a11y">
+      <div class="set"><div><b>Échelle de l'interface</b><small>Agrandit ou réduit tout (texte compris) : ${prefs.a11y.scale} %.</small></div>
+        <input type="range" id="asc" min="80" max="160" step="10" value="${prefs.a11y.scale}" aria-label="Échelle de l'interface" style="width:180px"></div>
+      <div class="set"><div><b>Contraste</b><small>« Élevé » : fond noir/blanc pur, bordures nettes.</small></div>
+        <div class="seg" data-a="contrast">${[["normal", "Normal"], ["high", "Élevé"]].map(([v2, l]) => `<button data-v="${v2}" class="${prefs.a11y.contrast === v2 ? "on" : ""}">${l}</button>`).join("")}</div></div>
+      <div class="set"><div><b>Couleur d'accent</b><small>Boutons, sélection, focus.</small></div>
+        <span><input type="color" id="aac" value="${prefs.a11y.accent || "#5b8cff"}" aria-label="Couleur d'accent" style="width:44px;height:32px;padding:2px"> <button class="btn s" id="aacr">Par défaut</button></span></div>
+      ${[["big_targets", "Grandes cibles cliquables", "Boutons et lignes de 44 px minimum."], ["thick_focus", "Focus clavier renforcé", "Contour épais et très visible."], ["reduce_motion", "Réduire les animations", "Supprime transitions et animations."], ["autosave", "Sauvegarde automatique", "Brouillon du montage, repris après un plantage."]]
+        .map(([k, l, d]) => `<div class="set"><div><b>${l}</b><small>${d}</small></div><button class="switch ${(prefs.a11y as any)[k] ? "on" : ""}" data-ak="${k}" aria-pressed="${(prefs.a11y as any)[k]}" aria-label="${l}"></button></div>`).join("")}
+      <div class="set"><div><b>Raccourcis clavier</b><small>Alt+1 à 4 : pages · ? : liste des raccourcis · flèches : menu et séparateurs.</small></div><button class="btn" id="akeys">Voir la liste</button></div>
+      <div class="set"><div><b>Tout réinitialiser</b><small>Rétablit aussi thème, accessibilité et partage.</small></div><button class="btn danger" id="uall">Tout réinitialiser</button></div>
+    </div>
     <ul class="tips">
       <li>Dans League of Legends, règle Vidéo → Mode fenêtre sur « Sans bordure ».</li>
       <li>Fermer cette fenêtre ne coupe pas l'enregistrement : l'app reste dans la barre des tâches.</li>
@@ -566,6 +656,30 @@ async function renderSettings() {
     </ul>`;
   $("#sw").onclick = async () => { auto = !auto; await invoke("set_auto", { on: auto }); go("settings"); };
   $("#fold").onclick = () => invoke("reveal", { path: "" });
+  const ui = $("#uic"), persist = async (msg = "Préférence enregistrée") => { if (await savePrefs()) toast(msg); else toast("Enregistrement impossible"); renderSettings(); };
+  ui.querySelectorAll<HTMLElement>(".seg[data-u] button").forEach(b => b.onclick = () => { prefs.theme = b.dataset.v === "light" ? "light" : b.dataset.v === "auto" ? "auto" : "dark"; void persist(); });
+  $("#uclean").onclick = () => { prefs.clean = !prefs.clean; void persist(); };
+  ui.querySelectorAll<HTMLElement>("[data-mv]").forEach(b => b.onclick = () => {
+    const [k, d] = b.dataset.mv!.split(":"), o = prefs.nav.order, i = o.indexOf(k), j = i + Number(d); if (i < 0 || j < 0 || j >= o.length) return;
+    [o[i], o[j]] = [o[j], o[i]]; void persist("Ordre enregistré");
+  });
+  ui.querySelectorAll<HTMLInputElement>("[data-vis]").forEach(i => i.onchange = () => {
+    const k = i.dataset.vis!; prefs.nav.hidden = prefs.nav.hidden.filter(x => x !== k); if (!i.checked && k !== "settings") prefs.nav.hidden.push(k); void persist();
+  });
+  ui.querySelectorAll<HTMLInputElement>("[data-pn]").forEach(i => i.onchange = () => { prefs.panels[i.dataset.pn as keyof typeof prefs.panels] = i.checked; void persist(); });
+  $<HTMLInputElement>("#slim").onchange = e => { const n = Number((e.target as HTMLInputElement).value); prefs.share.limit_mb = Number.isFinite(n) ? Math.min(500, Math.max(1, n)) : 10; void persist(); };
+  $<HTMLSelectElement>("#slm").onchange = e => { prefs.share.link_mode = (e.target as HTMLSelectElement).value as typeof prefs.share.link_mode; void persist(); };
+  $<HTMLInputElement>("#slt").onchange = e => { prefs.share.template = (e.target as HTMLInputElement).value.trim(); void persist(); };
+  $("#urst").onclick = async () => { const d = defaults(); prefs.nav = d.nav; prefs.panels = d.panels; prefs.sizes = d.sizes; await savePrefs(); toast("Layout réinitialisé"); renderSettings(); };
+  $("#uall").onclick = async () => { await resetPrefs(); toast("Préférences réinitialisées"); renderSettings(); };
+  const A = prefs.a11y, ac = $<HTMLInputElement>("#asc");
+  ac.oninput = () => { A.scale = Number(ac.value); applyPrefs(); };
+  ac.onchange = () => void persist("Échelle enregistrée");
+  document.querySelectorAll<HTMLElement>("#a11y .seg[data-a] button").forEach(b => b.onclick = () => { A.contrast = b.dataset.v === "high" ? "high" : "normal"; void persist(); });
+  $<HTMLInputElement>("#aac").onchange = e => { A.accent = (e.target as HTMLInputElement).value; void persist(); };
+  $("#aacr").onclick = () => { A.accent = ""; void persist(); };
+  document.querySelectorAll<HTMLElement>("[data-ak]").forEach(b => b.onclick = () => { const k = b.dataset.ak as "big_targets" | "thick_focus" | "reduce_motion" | "autosave"; A[k] = !A[k]; void persist(); });
+  $("#akeys").onclick = showKeys;
   document.querySelectorAll<HTMLElement>(".seg button").forEach(b => (b.onclick = async () => {
     const k = (b.parentElement as HTMLElement).dataset.k as keyof Settings;
     (settings as any)[k] = b.dataset.v;
@@ -612,6 +726,38 @@ function toast(msg: string, path?: string) {
   tt = window.setTimeout(() => el.classList.remove("show"), 5000);
 }
 
+/* ---- Accessibilite : navigation clavier ---- */
+const KEYS: [string, string][] = [["Alt + 1 à 4", "Aller à Parties / Clips / Éditeur / Réglages"], ["Tab / Maj+Tab", "Parcourir les contrôles"], ["↑ ↓ dans le menu", "Changer de page"], ["← → sur un séparateur", "Redimensionner un panneau (Maj : plus grand)"],
+  ["Espace · K", "Lecture / pause"], ["← →  (Maj)", "±5 s (image par image)"], ["I · O · P · E", "Début · fin · aperçu · créer le clip"], ["Ctrl+Z · Ctrl+Y", "Annuler · rétablir (éditeur)"], ["?", "Cette liste"], ["Échap", "Fermer une fenêtre"]];
+function showKeys() { void confirmDialog({ title: "Raccourcis clavier", body: `<table class="keys">${KEYS.map(([k, d]) => `<tr><td><kbd>${esc(k)}</kbd></td><td>${esc(d)}</td></tr>`).join("")}</table>`, confirm: "Fermer" }); }
+document.addEventListener("keydown", e => {
+  const tg = e.target as HTMLElement, typing = ["INPUT", "SELECT", "TEXTAREA"].includes(tg.tagName) || tg.isContentEditable;
+  if (e.altKey && /^[1-4]$/.test(e.key)) { const k = prefs.nav.order.filter(x => x === "settings" || !prefs.nav.hidden.includes(x))[Number(e.key) - 1]; if (k) { e.preventDefault(); go(k as Page); } }
+  else if (e.key === "?" && !typing && !e.ctrlKey && !e.altKey) { e.preventDefault(); showKeys(); }
+});
+document.querySelector<HTMLElement>(".side")!.addEventListener("keydown", e => {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  const items = [...document.querySelectorAll<HTMLElement>(".nav:not([hidden])")], i = items.indexOf(document.activeElement as HTMLElement); if (i < 0) return;
+  e.preventDefault(); items[(i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length].focus();
+});
+document.addEventListener("click", e => { if ((e.target as HTMLElement).id === "skip") { e.preventDefault(); $("#page").focus(); } });
+window.addEventListener("pagehide", () => endDraft());
+
+/* ---- Reprise apres plantage : brouillon d'une session non fermee proprement ---- */
+async function recover() {
+  try {
+    for (const d of await invoke<{ video: string; saved_at: number }[]>("draft_list")) {
+      const g = games.find(x => x.video === d.video);
+      if (!g) { await invoke("draft_clear", { video: d.video }); continue; }
+      const r = await confirmDialog({ title: "Reprendre ton montage ?", body: `La session précédente ne s'est pas fermée correctement. Un brouillon de <b>${esc(gname(g))}</b> a été retrouvé (${esc(new Date(d.saved_at).toLocaleString())}).`,
+        note: "« Ignorer » supprime ce brouillon.", confirm: "Restaurer le brouillon" });
+      const json = r.ok ? await invoke<string | null>("draft_load", { video: d.video }) : null;
+      if (!r.ok || !json) { await invoke("draft_clear", { video: d.video }); if (r.ok) toast("Brouillon introuvable"); continue; }
+      openEditor(g as EdGame, { toast, back: () => openGame(g), changed: () => { refresh(); } }, 0, json); break;
+    }
+  } catch (e) { console.error(e); }
+}
+
 /* ---- Demarrage ---- */
 async function refresh() {
   [games, clips] = await Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
@@ -619,8 +765,16 @@ async function refresh() {
 }
 auto = await invoke<boolean>("get_auto");
 settings = await invoke<Settings>("get_settings");
+await loadPrefs();
 await refresh();
+void recover();
 await listen("game-saved", refresh);
+await listen<{ done: number; total: number; path?: string; error?: string }>("clip-batch", e => {
+  const d = e.payload; if (d.error) toast(`Clip ${d.done}/${d.total} : ${d.error}`); else if (d.done === d.total) toast(`${d.total} clip${d.total > 1 ? "s" : ""} créé${d.total > 1 ? "s" : ""}`); else toast(`Clip ${d.done}/${d.total} créé…`);
+  if (d.done === d.total) refresh();
+});
+// lecteur hors de vue (fenetre reduite / onglet masque) : pause, la boucle d'animation s'arrete d'elle-meme
+document.addEventListener("visibilitychange", () => { if (document.hidden && v && !v.paused) v.pause(); });
 await listen("audio-fallback", () => toast("Audio du jeu isolé indisponible : l'audio global a été enregistré."));
 fetch("https://ddragon.leagueoflegends.com/api/versions.json").then(r => r.json())
   .then((vs: string[]) => { ddv = vs[0]; if (!cur && page === "games") renderGames(); }).catch(() => {});

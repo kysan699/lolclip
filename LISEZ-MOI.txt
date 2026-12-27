@@ -89,3 +89,30 @@ ZOOM DYNAMIQUE ET SPOTLIGHT (étape 4)
 - Clic droit sur une séquence : Ajouter / Supprimer un zoom dynamique, Ajouter / Supprimer un spotlight (annulable avec Ctrl+Z).
 - Réglages précis dans l'onglet Séquences : zoom début/fin, point focal, easing ; position, rayon, assombrissement et bords du spotlight.
 - Badges ⌕ (zoom) et ◉ (spotlight) sur le clip. La vue reste toujours dans l'image, même zoom 4× avec le point focal au bord.
+
+DECOUPE, FRISE ET LECTEURS (étape 5)
+- Onglet Parties : réglage "Avant / Après" (marge ajoutée autour d'un moment fort) et bouton "Tout clipper" : un clip par moment, plages
+  fusionnées, découpe en tâche de fond. Mode rapide : si la coupe tombe trop loin (plus de 2,5 s) ou échoue, re-encodage précis automatique.
+- Frise d'actions : auto-attaques en épée, regroupées quand on dézoome ; une même action répétée en 0,3 s = 1 marqueur ×N (détails au survol).
+  Clic droit sur une action : centrer la timeline, découper ±3 s autour.
+- Lecteurs : un seul seek en cours (le plus récent remplace les autres), scrub rapide puis seek exact au relâchement, pause quand la fenêtre est masquée.
+
+LECTEUR REPLAY ET INTERFACE (étape 6)
+- Lecteur : gros bouton lecture sur la vidéo, boutons ±5 s et image par image, vitesse, volume, plein écran, temps courant / total.
+- Barre de progression : l'info-bulle au survol donne l'heure et le moment fort proche ; zones de clic des marqueurs élargies.
+- Chargement (roue), erreur de lecture (message clair + « Réessayer »), et filtre de texte dans « Moments forts » avec message si rien ne correspond.
+
+PARTAGE RAPIDE ET LAYOUT PERSONNALISABLE (étape 7)
+- Clips : ouvre un clip → « Préparer pour Discord » (compression locale sous la limite choisie, barre de progression, bouton Annuler) et « Copier le lien ».
+  Si le clip est déjà assez léger il n'est pas touché. Si c'est impossible (clip trop long), un message explique quoi faire. Fichiers dans le dossier Partages.
+- Réglages → Interface : thème sombre/clair, mode épuré, ordre et visibilité du menu, panneaux de la page Partie, limite de taille, type de lien,
+  et « Réinitialiser le layout ». « Réglages » ne peut jamais être masqué. Les préférences sont dans prefs.json (dossier des vidéos).
+
+FIABILITE, VERSIONS, ACCESSIBILITE (étape 8)
+- Sauvegarde auto du montage (brouillon) quelques secondes après chaque changement ; état affiché en bas du menu et dans la barre de l'éditeur
+  (Enregistré / Sauvegarde en cours / Erreur / Hors-ligne). Si l'app s'est mal fermée, elle propose de restaurer au démarrage.
+- Éditeur → « Versions » : points de sauvegarde nommés, versions automatiques (toutes les 5 min), aperçu sans engagement, restauration avec
+  copie de sécurité (et Ctrl+Z). Fichiers dans Projets\ du dossier des vidéos.
+- Réglages : thème Sombre / Clair / Auto, échelle 80-160 %, contraste élevé, couleur d'accent, grandes cibles, focus renforcé, animations réduites.
+- Panneaux redimensionnables (souris ou flèches du clavier, double-clic = taille par défaut), « Moments forts » à gauche ou à droite.
+- Clavier : Alt+1 à 4 pour les pages, ? pour la liste des raccourcis.

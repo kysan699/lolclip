@@ -39,42 +39,129 @@ fn clip_meta_for(src: &std::path::Path, root: &std::path::Path, clip: &std::path
     Some(m)
 }
 
-#[tauri::command]
-pub async fn export_clip(state: State<'_, AppState>, video: String, start: f64, end: f64, precise: Option<bool>) -> Result<String, String> {
-    if !(end > start && start >= 0.0) { return Err("Plage invalide".into()); }
-    let root = state.dir.canonicalize().map_err(|e| e.to_string())?;
-    let src = PathBuf::from(video).canonicalize().map_err(|e| e.to_string())?;
-    if !src.starts_with(&root) { return Err("Chemin refuse".into()); }
+/// Plage elargie du pre/post-roll (s), bornee a [0 ; dur] et a MAX_CLIP. None si vide ou non finie.
+pub fn roll_range(t0: f64, t1: f64, pre: f64, post: f64, dur: Option<f64>) -> Option<(f64, f64)> {
+    if !(t0.is_finite() && t1.is_finite()) { return None; }
+    let r = |v: f64| if v.is_finite() { v.clamp(0.0, 120.0) } else { 0.0 };
+    let a = (t0.min(t1) - r(pre)).max(0.0);
+    let mut b = t0.max(t1) + r(post);
+    if let Some(d) = dur.filter(|d| d.is_finite() && *d > 0.0) { b = b.min(d); }
+    let b = b.min(a + MAX_CLIP);
+    (b - a >= 0.2).then_some((a, b))
+}
+/// Fusionne les plages qui se chevauchent (ou separees de moins de `gap` s) : evite les clips en double. Une fusion ne depasse jamais MAX_CLIP.
+pub fn merge_ranges(mut v: Vec<(f64, f64)>, gap: f64) -> Vec<(f64, f64)> {
+    v.retain(|r| r.0.is_finite() && r.1.is_finite() && r.1 > r.0);
+    v.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for r in v {
+        match out.last_mut() {
+            Some(l) if r.0 <= l.1 + gap && r.1.max(l.1) - l.0 <= MAX_CLIP => l.1 = l.1.max(r.1),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+const MAX_CLIP: f64 = 300.0;
+/// Ecart maximal tolere entre le debut voulu et l'image-cle reelle en mode rapide ; au-dela : re-encodage precis (repli automatique).
+const MAX_KF_GAP: f64 = 2.5;
 
+/// Coupe `src` -> `out`. Rapide = `-c copy` sur image-cle ; precis = re-encodage materiel.
+async fn run_cut(src: &std::path::Path, out: &std::path::Path, start: f64, end: f64, precise: bool) -> bool {
+    let mut c = ffmpeg_cmd();
+    c.args(["-y", "-v", "error", "-ss", &format!("{start:.3}"), "-i"]).arg(src).args(["-t", &format!("{:.3}", end - start)]);
+    if precise {
+        c.args(export_encoder()).args(["-b:v", "14000k", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                                       "-color_range", "tv", "-c:a", "copy", "-movflags", "+faststart"]);
+    } else {
+        c.args(["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
+    }
+    let ok = c.arg(out).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().await.map(|s| s.success()).unwrap_or(false);
+    ok && std::fs::metadata(out).map(|m| m.len() > 1024).unwrap_or(false)
+}
+
+/// Un clip : mode rapide, avec repli automatique en mode precis si la coupe echoue ou tombe trop loin du debut voulu.
+async fn cut_one(root: &std::path::Path, src: &std::path::Path, start: f64, end: f64, precise: bool, tag: usize) -> Result<String, String> {
+    if !(end > start && start >= 0.0) { return Err("Plage invalide".into()); }
     let out_dir = root.join("Clips");
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let out = out_dir.join(format!("clip_{ts}.mp4"));
-
-    let mut c = ffmpeg_cmd();
-    if precise.unwrap_or(false) {
-        // Mode precis : re-encodage materiel, coupe exacte a l'image pres.
-        c.args(["-y", "-v", "error", "-ss", &format!("{start:.3}"), "-i"]).arg(&src)
-            .args(["-t", &format!("{:.3}", end - start)])
-            .args(export_encoder())
-            .args(["-b:v", "14000k", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                   "-color_range", "tv", "-c:a", "copy", "-movflags", "+faststart"]);
-    } else {
-        // Mode rapide : -c copy, instantane (coupe sur image-cle, ~0,5 s).
-        c.args(["-y", "-v", "error", "-ss", &format!("{start:.3}"), "-i"]).arg(&src)
-            .args(["-t", &format!("{:.3}", end - start), "-c", "copy",
-                   "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]);
-    }
-    let st = c.arg(&out).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().await.map_err(|e| e.to_string())?;
-    if st.success() {
-        // les donnees d'actions suivent le clip : l'editeur peut ainsi afficher la frise des sorts des l'ouverture
-        let off = if precise.unwrap_or(false) { start } else { copy_offset(&src, start).await };
-        if let Some(m) = clip_meta_for(&src, &root, &out, off, (end - off).max(0.1)) {
-            if let Ok(b) = serde_json::to_vec(&m) { let _ = std::fs::write(out.with_extension("json"), b); }
+    let out = out_dir.join(format!("clip_{ts}_{tag}.mp4"));
+    let (mut off, mut done) = (start, false);
+    if !precise {
+        if run_cut(src, &out, start, end, false).await {
+            off = copy_offset(src, start).await;
+            done = start - off <= MAX_KF_GAP;
         }
-        Ok(out.to_string_lossy().into_owned())
-    } else { Err(format!("ffmpeg a echoue ({st})")) }
+        if !done { let _ = std::fs::remove_file(&out); }
+    }
+    if !done {
+        off = start;
+        if !run_cut(src, &out, start, end, true).await { let _ = std::fs::remove_file(&out); return Err("ffmpeg a echoue".into()); }
+    }
+    // les donnees d'actions suivent le clip : l'editeur peut ainsi afficher la frise des sorts des l'ouverture
+    if let Some(m) = clip_meta_for(src, root, &out, off, (end - off).max(0.1)) {
+        if let Ok(b) = serde_json::to_vec(&m) { let _ = std::fs::write(out.with_extension("json"), b); }
+    }
+    Ok(out.to_string_lossy().into_owned())
+}
+fn checked_src(state: &AppState, video: &str) -> Result<(PathBuf, PathBuf), String> {
+    let root = state.dir.canonicalize().map_err(|e| e.to_string())?;
+    let src = PathBuf::from(video).canonicalize().map_err(|e| e.to_string())?;
+    if !src.starts_with(&root) { return Err("Chemin refuse".into()); }
+    Ok((root, src))
+}
+
+#[tauri::command]
+pub async fn export_clip(state: State<'_, AppState>, video: String, start: f64, end: f64, precise: Option<bool>) -> Result<String, String> {
+    let (root, src) = checked_src(&state, &video)?;
+    cut_one(&root, &src, start, end, precise.unwrap_or(false), 0).await
+}
+
+#[derive(serde::Deserialize)]
+pub struct Rng { pub start: f64, pub end: f64 }
+#[derive(serde::Serialize, Clone)]
+struct BatchEv { done: usize, total: usize, path: Option<String>, error: Option<String> }
+
+/// Lot de clips : plages elargies (pre/post-roll), fusionnees, puis coupees l'une apres l'autre en tache de fond (l'interface reste libre).
+/// Progression : evenement `clip-batch` { done, total, path?, error? }. Retourne le nombre de clips en file.
+#[tauri::command]
+pub async fn export_clips(app: tauri::AppHandle, state: State<'_, AppState>, video: String, ranges: Vec<Rng>, pre: f64, post: f64,
+                          dur: Option<f64>, precise: Option<bool>) -> Result<usize, String> {
+    use tauri::Emitter;
+    let (root, src) = checked_src(&state, &video)?;
+    let list = merge_ranges(ranges.iter().filter_map(|r| roll_range(r.start, r.end, pre, post, dur)).collect(), 1.0);
+    if list.is_empty() { return Err("Aucune plage valide".into()); }
+    if list.len() > 40 { return Err("Trop de clips d'un coup (40 maximum)".into()); }
+    let (n, precise) = (list.len(), precise.unwrap_or(false));
+    tauri::async_runtime::spawn(async move {
+        for (i, (a, b)) in list.into_iter().enumerate() {
+            let r = cut_one(&root, &src, a, b, precise, i).await;
+            let ev = match r { Ok(p) => BatchEv { done: i + 1, total: n, path: Some(p), error: None }, Err(e) => BatchEv { done: i + 1, total: n, path: None, error: Some(e) } };
+            let _ = app.emit("clip-batch", ev);
+        }
+    });
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests_cut {
+    use super::*;
+    #[test]
+    fn roll_bornes() {
+        assert_eq!(roll_range(10.0, 12.0, 8.0, 4.0, Some(100.0)), Some((2.0, 16.0)));
+        assert_eq!(roll_range(1.0, 2.0, 8.0, 4.0, None), Some((0.0, 6.0)));        // pas de temps negatif
+        assert_eq!(roll_range(98.0, 99.0, 8.0, 4.0, Some(100.0)), Some((90.0, 100.0)));
+        assert_eq!(roll_range(f64::NAN, 2.0, 1.0, 1.0, None), None);
+        assert_eq!(roll_range(5.0, 5.0, 0.0, 0.0, None), None);                     // plage vide
+        assert_eq!(roll_range(5.0, 6.0, f64::NAN, -3.0, None), Some((5.0, 6.0)));
+    }
+    #[test]
+    fn fusion() {
+        assert_eq!(merge_ranges(vec![(10.0, 20.0), (0.0, 5.0), (19.0, 30.0)], 1.0), vec![(0.0, 5.0), (10.0, 30.0)]);
+        assert_eq!(merge_ranges(vec![(0.0, 200.0), (150.0, 400.0)], 1.0), vec![(0.0, 200.0), (150.0, 400.0)]);   // plafond MAX_CLIP
+        assert!(merge_ranges(vec![(f64::NAN, 1.0), (5.0, 4.0)], 1.0).is_empty());
+    }
 }
 
 /// Forme d'onde de l'audio de la partie : pic d'amplitude (0..1) par tranche de 1/`per_sec` seconde, pour la piste « Son du jeu ».
