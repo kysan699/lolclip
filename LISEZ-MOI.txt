@@ -116,3 +116,55 @@ FIABILITE, VERSIONS, ACCESSIBILITE (étape 8)
 - Réglages : thème Sombre / Clair / Auto, échelle 80-160 %, contraste élevé, couleur d'accent, grandes cibles, focus renforcé, animations réduites.
 - Panneaux redimensionnables (souris ou flèches du clavier, double-clic = taille par défaut), « Moments forts » à gauche ou à droite.
 - Clavier : Alt+1 à 4 pour les pages, ? pour la liste des raccourcis.
+
+CORRECTIFS ET CRÉATION DE CLIPS (étape 9)
+- Replay : le plein écran affiche de nouveau la vidéo (contrôles en surimpression).
+- Éditeur : la barre blanche de la timeline se saisit et se fait glisser (défilement automatique aux bords) ; les deux moniteurs suivent.
+- Création de clips : glisse la poignée du milieu pour déplacer toute la sélection, tape l'heure de début/fin au clavier, durées rapides (10/15/30/60 s)
+  autour du curseur, boutons Moment précédent/suivant, et une FILE (touche Q, ou Maj+clic sur « Clip ») pour créer plusieurs clips d'un coup.
+
+======================================================================
+V2 : MISE A JOUR MAJEURE (tout l'existant est conservé)
+======================================================================
+Tes projets, préférences, raccourcis et clips existants fonctionnent sans migration.
+
+RAPIDITÉ ET ROBUSTESSE (moteur Rust)
+- Liste des parties « légère » : l'interface ne reçoit plus les touches, la vie et les objets de toutes les parties, seulement ce qu'elle affiche.
+  Le détail complet n'est lu qu'à l'ouverture de l'éditeur. Un cache évite de relire les parties qui n'ont pas changé.
+  Mesure sur 150 parties (version de test non optimisée) : 29,6 Mo -> 1,4 Mo envoyés à l'interface ; liste en 3,1 s -> 1,2 s à froid et 0,07 s ensuite.
+- Plus aucune lecture ou écriture de fichier ne bloque la fenêtre. Les fichiers JSON sont écrits « atomiquement » (fichier temporaire puis renommage) :
+  une coupure pendant l'enregistrement ne peut plus laisser un fichier à moitié écrit.
+- Création de clips : un seul chargement des données de la partie pour tout un lot, fichiers sans écrasement (« nom (2).mp4 »), noms de fichiers nettoyés.
+- Plus de blocage « export déjà en cours » après une erreur (verrou libéré automatiquement) ; « Préparer pour Discord » ne peut plus être lancé deux fois.
+- Au démarrage, les demandes indépendantes partent en même temps.
+
+CRÉATION DE CLIPS (page Partie)
+- « Marge » : Manuel (tes champs Avant / Après, comme avant), Court (4 s / 2 s), Standard (8 s / 4 s), Long (15 s / 8 s) ou Auto (marge adaptée au moment :
+  un kill est court, un multikill remonte à son premier kill, un Baron / Dragon laisse plus de contexte). Si tu avais déjà réglé Avant / Après, tu restes en Manuel ;
+  sinon le mode par défaut est Auto. Pour retrouver exactement l'ancien comportement : Standard.
+- Clic droit sur « Clip » : créer tout de suite, créer et éditer, ajouter à la file, ou aperçu avec une autre marge pour CE moment seulement.
+- Noms automatiques : « Ahri - Triple kill - 0m31 » (plus besoin de renommer).
+- « Tout clipper » fusionne les plages qui se touchent ; « Tout -> file » met les plages dans la file pour les relire / corriger avant de créer
+  (bouton ⟲ : remplacer une plage par la sélection actuelle).
+- « Créer et éditer » (Maj+E) : crée le clip puis l'ouvre directement dans l'éditeur. « Retour » ramène à la partie.
+- Après un clip : boutons « Éditer » et « Afficher » dans la notification.
+
+ACTIVITÉ ET NOTIFICATIONS
+- Bouton « Activité » dans le menu : tâches en cours avec progression et bouton Annuler (clips), et historique des dernières notifications.
+- Notifications colorées (succès / erreur / info), avec boutons d'action et croix ; elles restent tant que la souris est dessus. Les erreurs restent plus longtemps.
+- On peut annuler la création de clips en cours (le fichier partiel est supprimé).
+
+PALETTE DE COMMANDES ET RACCOURCIS
+- Ctrl+Maj+P : tape quelques lettres (« couper », « ralenti », « format 1:1 », « thème clair »...) et Entrée. Elle connaît toutes les actions du lecteur,
+  de l'éditeur (dont tous les presets d'effets) et de l'application, et affiche leur raccourci.
+- « ? » : la liste des raccourcis est maintenant lue dans le code (elle ne peut plus être fausse) et dépend de la page ouverte.
+- Lecteur : Ctrl+← / Ctrl+→ = ±30 s ; Maj+E = créer et éditer. Les combinaisons Ctrl / Alt + lettre ne déclenchent plus les raccourcis du lecteur.
+- Éditeur (en plus des raccourcis existants) : Début / Fin = début / fin du montage, ↑ / ↓ = coupe précédente / suivante, K = lecture, J / L = ∓5 s,
+  Maj+← / → = une image (comme dans le Replay), Ctrl+← / → = 5 s, Maj+Z = tout voir, Échap = désélectionner, Ctrl+S = enregistrer une version, Ctrl+E = exporter.
+- Alt+1 à 4 fonctionne enfin sur clavier AZERTY (la touche physique est utilisée).
+- Les flèches d'un séparateur sélectionné ne déplacent plus aussi la lecture.
+
+CORRECTIFS
+- Erreur « Cannot set properties of null » en quittant un replay (page Partie -> Éditeur / autre onglet) : corrigée.
+- Marge à 0 s : elle était remplacée par 8 s au redémarrage ; elle est désormais conservée.
+- Notifications lisibles aussi en thème clair.

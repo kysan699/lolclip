@@ -2,6 +2,7 @@
 
 mod clip;
 mod ffmpeg;
+mod fsutil;
 mod library;
 mod lol;
 mod models;
@@ -28,9 +29,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::open_window(app)))
         .invoke_handler(tauri::generate_handler![
-            library::list_games, library::list_clips, library::get_auto, library::set_auto,
+            library::list_games, library::get_game, library::list_clips, library::get_auto, library::set_auto,
             library::delete_game, library::delete_clip, library::rename_game, library::rename_clip, library::delete_media, shorts::render_vertical, shorts::cancel_export, shorts::detect_peaks, project::draft_save, project::draft_clear, project::draft_list, project::draft_load, project::snap_save, project::snap_list, project::snap_load, project::snap_delete, prefs::get_prefs, prefs::set_prefs, prefs::reset_prefs, share::share_prepare, share::share_cancel, library::get_settings, library::set_settings, library::get_status,
-            clip::export_clip, clip::export_clips, clip::reveal, clip::waveform, library::clip_meta
+            clip::export_clip, clip::export_clips, clip::clip_cancel, clip::reveal, clip::waveform, library::clip_meta
         ])
         .setup(|app| {
             let dir = app.path().video_dir()?.join("LoLClip");

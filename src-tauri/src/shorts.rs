@@ -6,7 +6,7 @@ use serde::Deserialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-use crate::{recorder::{export_encoder, ffmpeg_cmd}, AppState};
+use crate::{fsutil::{checked_in, Gate}, recorder::{export_encoder, ffmpeg_cmd}, AppState};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -64,6 +64,7 @@ impl Zf {
         Zf { z0: z(self.z0, 1.0), z1: z(self.z1, 1.0), fx: fin01(self.fx, 0.5), fy: fin01(self.fy, 0.5), ease: if self.ease == "lin" { "lin".into() } else { "io".into() } }
     }
     /// Fenetre source normalisee (x, y, w) a l'avancement u (0..1) : toujours incluse dans l'image. Miroir de `zoomRect` (focus.ts).
+    #[cfg(test)]   // reference de calcul pour les tests (le rendu reel passe par les filtres ffmpeg)
     pub fn rect(&self, u: f64) -> (f64, f64, f64) {
         let c = self.clamped(); let u = fin01(u, 0.0);
         let e = if c.ease == "lin" { u } else { u * u * (3.0 - 2.0 * u) };
@@ -330,13 +331,6 @@ fn fx_chain(fx: &[FxSpec], ow: f64, oh: f64, total: f64, input: String, parts: &
     vl
 }
 
-fn checked(dir: &PathBuf, video: &str) -> Result<(PathBuf, PathBuf), String> {
-    let root = dir.canonicalize().map_err(|e| e.to_string())?;
-    let src = PathBuf::from(video).canonicalize().map_err(|e| e.to_string())?;
-    if !src.starts_with(&root) { return Err("Chemin refuse".into()); }
-    Ok((root, src))
-}
-
 /// Telecharge (et met en cache) une icone Data Dragon. Seul ddragon.leagueoflegends.com est autorise.
 async fn fetch_icon(root: &Path, url: &str) -> Option<PathBuf> {
     if !url.starts_with("https://ddragon.leagueoflegends.com/") { return None; }
@@ -350,26 +344,21 @@ async fn fetch_icon(root: &Path, url: &str) -> Option<PathBuf> {
     Some(p)
 }
 
-async fn has_audio(src: &Path) -> bool {
-    ffmpeg_cmd().args(["-hide_banner", "-i"]).arg(src).stdin(Stdio::null()).output().await
-        .map(|o| String::from_utf8_lossy(&o.stderr).contains("Audio:")).unwrap_or(false)
-}
+async fn has_audio(src: &Path) -> bool { crate::ffmpeg::info(src).await.is_some_and(|t| t.contains("Audio:")) }
 
 #[tauri::command]
 pub async fn render_vertical(app: AppHandle, state: State<'_, AppState>, spec: ShortSpec) -> Result<String, String> {
-    if BUSY.swap(true, Ordering::SeqCst) { return Err("Un export est deja en cours".into()); }
+    // verrou libere automatiquement (meme si l'export est interrompu ou echoue) : plus jamais de « export deja en cours » fantome
+    let Some(_gate) = Gate::enter(&BUSY) else { return Err("Un export est deja en cours".into()) };
     CANCEL.store(false, Ordering::SeqCst);
-    let dir = state.dir.clone();
-    let r = render(&app, dir, spec).await;
-    BUSY.store(false, Ordering::SeqCst);
-    r
+    render(&app, state.dir.clone(), spec).await
 }
 
 #[tauri::command]
 pub fn cancel_export() { CANCEL.store(true, Ordering::SeqCst); }
 
 async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String, String> {
-    let (root, src) = checked(&dir, &spec.video)?;
+    let (root, src) = checked_in(&dir, &spec.video)?;
     if !matches!((spec.out_w, spec.out_h), (1080, 1920) | (1920, 1080) | (1080, 1080) | (1080, 1350)) { return Err("Format de sortie non pris en charge".into()); }
     let (ow, oh) = (spec.out_w as f64, spec.out_h as f64);
     let n = spec.segs.len();
@@ -604,7 +593,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
 /// Moments forts audio : on decode la piste en mono 8 kHz et on cherche les pics d'energie (fenetres de 0,5 s).
 #[tauri::command]
 pub async fn detect_peaks(state: State<'_, AppState>, video: String) -> Result<Vec<f64>, String> {
-    let (_, src) = checked(&state.dir, &video)?;
+    let (_, src) = checked_in(&state.dir, &video)?;
     let mut child = ffmpeg_cmd()
         .args(["-v", "error", "-i"]).arg(&src)
         .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])

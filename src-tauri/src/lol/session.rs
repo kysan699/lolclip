@@ -121,7 +121,7 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
         champion: snap.champion, kills: snap.kills, deaths: snap.deaths, assists: snap.assists,
         result, events, players, my_team, inputs, loadout, hp_log,
     };
-    std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec_pretty(&meta)?)?;
+    crate::fsutil::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_vec_pretty(&meta)?)?;   // atomique : jamais de JSON tronque
     let _ = app.emit("game-saved", &id);
     Ok(())
 }

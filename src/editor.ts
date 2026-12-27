@@ -10,6 +10,7 @@ import { queueDraft, stopDraft, indicator } from "./autosave";
 import { prefs, setSize } from "./prefs";
 import { Zf, Sp, clampZf, clampSp, zoomRect, spotRadii } from "./focus";
 import { clampTrd, canTransition, trState, TR_ESSENTIAL, TR_MAX } from "./transition";
+import { registerCmds, unregisterCmds, type Cmd } from "./cmd";
 
 export interface EdGame extends LGame {
   title?: string | null;
@@ -623,8 +624,6 @@ function dupTargets(t = selTargets()) {
   for (const x of t.filter(x => x.k !== "seg")) dupItem(x.k, x.i);
   drawMaster(); renderPanel(); dirty = true; ctx.toast("Dupliqué");
 }
-/** Piste d'un type d'element (txt et stk partagent la piste Textes). */
-const trackKinds = (k: string): Kind[] => (KIND_TRK[k] === "txt" ? ["txt", "stk"] : [k as Kind]);
 /** Decale (ripple) les elements des types `kinds` situes apres chaque intervalle supprime. Complexite O(n x m) (n elements, m intervalles). */
 function shiftAfter(cuts: [number, number][], kinds: Kind[]) {
   for (const k of kinds) for (let i = 0; i < itemsOf(k).length; i++) {
@@ -1280,6 +1279,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   }).then(u => { if (alive) unl = u; else u(); });
 
   layoutMonitor(); renderPanel(); update(); ensureKbData();
+  registerEditorCmds();
   raf = requestAnimationFrame(tick);
 }
 const SWORD = `<svg class="swd" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 17.5 3 6V3h3l11.5 11.5"/><path d="m13 19 6-6"/><path d="m16 16 4 4"/><path d="m19 21 2-2"/></svg>`;
@@ -1291,6 +1291,7 @@ document.addEventListener("visibilitychange", () => { if (alive && document.hidd
 export function endDraft() { if (alive) stopDraft(g.video); }
 export function closeEditor() {
   if (!alive) return;
+  unregisterCmds("editor");
   cancelPreview(); document.querySelector(".vdrawer")?.remove(); clearInterval(autoSnapT); stopDraft(g.video);
   alive = false; cancelAnimationFrame(raf);
   auds.forEach(a => { a.el.pause(); a.el.removeAttribute("src"); }); ovls.forEach(o => { o.el.pause(); o.el.removeAttribute("src"); });
@@ -1418,6 +1419,7 @@ function nudge(k: string) {
 function onKey(e: KeyboardEvent) {
   const tg = e.target as HTMLElement;
   if (["INPUT", "TEXTAREA", "SELECT"].includes(tg.tagName) || tg.isContentEditable) return;   // pas de raccourci pendant une saisie (renommage, champs)
+  if (tg.getAttribute("role") === "separator" && e.key.startsWith("Arrow")) return;   // les fleches d'un separateur le deplacent : elles ne doivent pas aussi bouger la tete de lecture
   const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
   if (mod && k === "z") { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
   if (mod && k === "y") { e.preventDefault(); redo(); return; }
@@ -1434,13 +1436,69 @@ function onKey(e: KeyboardEvent) {
   else if (k === "-" || k === "_") { e.preventDefault(); zoomKey(0.8); }
   else if (k === "delete" || k === "backspace") { e.preventDefault(); deleteSel(e.shiftKey); }
   else if (k === "a" && (e.ctrlKey || e.metaKey) && tab === "kb") { e.preventDefault(); actSel = new Set(kbActions(false).map(a => a.id)); drawMaster(); renderPanel(); }
-  else if (k === "i") { if (setSeg(sel, { s: segs[ci].s + (v.currentTime - segs[ci].s) })) update(); }
-  else if (k === "o") { if (setSeg(sel, { e: v.currentTime })) update(); }
+  else if (k === "i") trimIn();
+  else if (k === "o") trimOut();
   else if (k === "m") addMarker();
-  else if (k === "arrowleft") { e.preventDefault(); seekOut(cursor - 1); }
-  else if (k === "arrowright") { e.preventDefault(); seekOut(cursor + 1); }
+  else if (k === "arrowleft") { e.preventDefault(); if (mod) seekOut(cursor - 5); else if (e.shiftKey) { v.pause(); seekOut(cursor - 1 / 60); } else seekOut(cursor - 1); }   // Ctrl : 5 s · Maj : 1 image (comme le Replay)
+  else if (k === "arrowright") { e.preventDefault(); if (mod) seekOut(cursor + 5); else if (e.shiftKey) { v.pause(); seekOut(cursor + 1 / 60); } else seekOut(cursor + 1); }
   else if (k === ",") { v.pause(); seekOut(cursor - 1 / 60); }
   else if (k === ";" || k === ".") { v.pause(); seekOut(cursor + 1 / 60); }
+  // ---- V2 : touches ajoutees (aucune des precedentes n'est modifiee) ----
+  else if (k === "k" && !mod) togglePlay();
+  else if (k === "j" && !mod) seekOut(cursor - 5);
+  else if (k === "l" && !mod) seekOut(cursor + 5);
+  else if (k === "home") { e.preventDefault(); seekOut(0); }
+  else if (k === "end") { e.preventDefault(); seekOut(total); }
+  else if (k === "arrowup") { e.preventDefault(); jumpCut(-1); }
+  else if (k === "arrowdown") { e.preventDefault(); jumpCut(1); }
+  else if (k === "z" && e.shiftKey && !mod) setTz(1);
+  else if (k === "s" && mod) { e.preventDefault(); void quickVersion(); }
+  else if (k === "e" && mod && !e.shiftKey) { e.preventDefault(); void exportNow(); }
+  else if (k === "escape" && (selItem || msel.size || actSel.size)) { selItem = null; msel = new Set(); actSel = new Set(); drawMaster(); renderPanel(); dirty = true; }
+}
+const trimIn = () => { if (setSeg(sel, { s: segs[ci].s + (v.currentTime - segs[ci].s) })) update(); };
+const trimOut = () => { if (setSeg(sel, { e: v.currentTime })) update(); };
+/** Coupe precedente / suivante : debut des sequences de la timeline de sortie (debut et fin du montage en bornes). */
+function jumpCut(dir: 1 | -1) {
+  const pts = [...starts.slice(0, segs.length), total], t = dir > 0 ? pts.find(x => x > cursor + 0.05) : [...pts].reverse().find(x => x < cursor - 0.05);
+  seekOut(t ?? (dir > 0 ? total : 0));
+}
+/** Ctrl+S : enregistre tout de suite une version a l'heure, sans ouvrir le tiroir des versions. */
+async function quickVersion() {
+  try { await snapNow("manual", "Version " + new Date().toLocaleTimeString()); ctx.toast("Version enregistrée (Ctrl+S)"); } catch (e) { ctx.toast("Échec de l'enregistrement : " + String(e)); }
+}
+/** Palette de commandes (Ctrl+Maj+P) : tout ce que l'editeur sait faire, retrouvable par son nom. Les raccourcis affiches sont ceux de `onKey`. */
+function registerEditorCmds() {
+  const M = "Montage", N = "Navigation", P = "Projet", click = (q: string) => () => document.querySelector<HTMLElement>(q)?.click();
+  const seek = (d: number) => () => seekOut(cursor + d), frame = (d: number) => () => { v.pause(); seekOut(cursor + d / 60); };
+  const list: Cmd[] = [
+    { id: "e.cut", group: M, label: "Couper à la tête de lecture", keys: "C · Ctrl+K", kw: "scinder diviser rasoir", run: () => cutTargets(!msel.size && !selItem) },
+    { id: "e.sel", group: M, label: "Outil Sélection", keys: "V", run: () => setTool("sel") }, { id: "e.rz", group: M, label: "Outil Rasoir", keys: "Maj+C", run: () => setTool("razor") },
+    { id: "e.del", group: M, label: "Supprimer la sélection", keys: "Suppr", run: () => deleteSel() }, { id: "e.rip", group: M, label: "Supprimer et fermer le trou (ripple)", keys: "Maj+Suppr", run: () => deleteSel(true) },
+    { id: "e.dup", group: M, label: "Dupliquer la sélection", keys: "Ctrl+D", run: () => dupTargets() }, { id: "e.off", group: M, label: "Activer / désactiver la sélection", keys: "Maj+E", run: () => toggleOff(selTargets()) },
+    { id: "e.desel", group: M, label: "Désélectionner", keys: "Échap", run: () => { selItem = null; msel = new Set(); actSel = new Set(); drawMaster(); renderPanel(); dirty = true; } },
+    { id: "e.in", group: M, label: "Début de la séquence ici", keys: "I", run: trimIn }, { id: "e.out", group: M, label: "Fin de la séquence ici", keys: "O", run: trimOut },
+    { id: "e.mark", group: M, label: "Poser un marqueur", keys: "M", run: addMarker }, { id: "e.seg", group: M, label: "Ajouter une séquence (10 s)", run: addSeg },
+    { id: "e.undo", group: M, label: "Annuler", keys: "Ctrl+Z", run: undo }, { id: "e.redo", group: M, label: "Rétablir", keys: "Ctrl+Y · Ctrl+Maj+Z", run: redo },
+    { id: "e.punch", group: M, label: "Zoom punch sur tous mes kills", kw: "impact", run: punchKills }, { id: "e.snap", group: M, label: "Magnétisme : activer / couper", keys: "S", kw: "aimant snapping", run: toggleSnap },
+    { id: "n.play", group: N, label: "Lecture / pause", keys: "Espace · K", run: togglePlay },
+    { id: "n.home", group: N, label: "Aller au début du montage", keys: "Home", run: () => seekOut(0) }, { id: "n.end", group: N, label: "Aller à la fin du montage", keys: "End", run: () => seekOut(total) },
+    { id: "n.pc", group: N, label: "Coupe précédente", keys: "↑", run: () => jumpCut(-1) }, { id: "n.nc", group: N, label: "Coupe suivante", keys: "↓", run: () => jumpCut(1) },
+    { id: "n.b1", group: N, label: "Reculer de 1 s", keys: "←", run: seek(-1) }, { id: "n.f1", group: N, label: "Avancer de 1 s", keys: "→", run: seek(1) },
+    { id: "n.b5", group: N, label: "Reculer de 5 s", keys: "Ctrl+← · J", run: seek(-5) }, { id: "n.f5", group: N, label: "Avancer de 5 s", keys: "Ctrl+→ · L", run: seek(5) },
+    { id: "n.fb", group: N, label: "Image précédente", keys: "Maj+← · ,", run: frame(-1) }, { id: "n.ff", group: N, label: "Image suivante", keys: "Maj+→ · ; · .", run: frame(1) },
+    { id: "n.zi", group: N, label: "Zoom de la timeline : avant", keys: "+ · =", run: () => zoomKey(1.25) }, { id: "n.zo", group: N, label: "Zoom de la timeline : arrière", keys: "-", run: () => zoomKey(0.8) },
+    { id: "n.zf", group: N, label: "Zoom de la timeline : tout voir", keys: "Maj+Z", run: () => setTz(1) },
+    { id: "n.fs", group: N, label: "Plein écran de l'aperçu", keys: "F", run: togglePreviewFs }, { id: "n.safe", group: N, label: "Zones de sécurité TikTok / Shorts", run: click("#safeb") },
+    { id: "n.mfit", group: N, label: "Moniteur : ajuster à la fenêtre", run: () => setMonitorZoom("fit") }, { id: "n.m100", group: N, label: "Moniteur : taille réelle 100 %", run: () => setMonitorZoom("100") },
+    { id: "p.exp", group: P, label: "Exporter le short", keys: "Ctrl+E", kw: "rendu video mp4", run: () => void exportNow() }, { id: "p.can", group: P, label: "Annuler l'export en cours", run: () => void invoke("cancel_export") },
+    { id: "p.ver", group: P, label: "Enregistrer une version maintenant", keys: "Ctrl+S", kw: "sauvegarde snapshot", run: () => void quickVersion() }, { id: "p.vers", group: P, label: "Ouvrir les versions du montage", kw: "historique restaurer", run: () => void versionsDrawer() },
+    { id: "p.pk", group: P, label: "Détecter les moments forts audio", kw: "pics suggestions", run: () => void detect() }, { id: "p.back", group: P, label: "Fermer l'éditeur", run: click("#eback") },
+    ...Object.keys(ASP).map((a): Cmd => ({ id: "f." + a, group: "Format", label: `Format de sortie ${a}`, kw: "ratio aspect", run: () => { const sl = document.querySelector<HTMLSelectElement>("#asp"); if (sl) sl.value = a; setAspect(a); } })),
+    ...TABS.map(([k, l]): Cmd => ({ id: "t." + k, group: "Panneau", label: `Panneau : ${l}`, run: click(`#tabs [data-t="${k}"]`) })),
+    ...PRESET_GROUPS.flatMap(([, gn, items]) => items.map((it): Cmd => ({ id: "x." + it.id, group: gn, label: it.name, kw: `${it.sub} effet preset`, run: () => applyFxPreset(it.id) }))),
+  ];
+  registerCmds("editor", list);
 }
 
 /* ================= apercu vertical (canvas) ================= */
@@ -1884,6 +1942,7 @@ function bindMaster() {
       if (tg.classList.contains("trh") && !isLocked("seg")) drag = "trd"; else { drag = ""; seekOut(starts[i]); }
       drawMaster(); renderPanel(); dirty = true; return;
     }
+    if (tg.closest("#mph")) { drag = "scrub"; scrubbing = true; gpts = snapSorted({ noCursor: true }); return; }   // la barre blanche se saisit directement (sans saut)
     const multi = e.shiftKey || e.ctrlKey || e.metaKey, k0 = b?.dataset.k, row = tg.closest<HTMLElement>("[data-trk]")?.dataset.trk as TrkId | undefined;
     if (b && k0 && isLocked(k0)) { drag = "scrub"; scrubbing = true; gpts = snapSorted({ noCursor: true }); seekOut(tAt(e.clientX)); return; }   // piste verrouillee : seule la tete de lecture bouge
     if (b?.dataset.k === "act" && tool !== "razor") {

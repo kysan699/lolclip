@@ -14,8 +14,9 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&open, &auto, &sep, &quit])?;
     let _ = app.state::<AppState>().auto_item.set(auto.clone());
 
-    TrayIconBuilder::new()
-        .icon(app.default_window_icon().cloned().expect("icone manquante"))
+    let mut tray = TrayIconBuilder::new();
+    if let Some(icon) = app.default_window_icon().cloned() { tray = tray.icon(icon); }   // sans icone : l'app demarre quand meme
+    tray
         .tooltip("LoL Clip")
         .menu(&menu)
         .show_menu_on_left_click(false)

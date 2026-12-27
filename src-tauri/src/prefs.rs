@@ -2,7 +2,7 @@
 //! Tout ce qui est lu sur disque ou recu du front passe par `sanitize()` : valeurs bornees, jamais de panique.
 use serde::{Deserialize, Serialize};
 use tauri::State;
-use crate::AppState;
+use crate::{fsutil::{blocking, io_msg, write_atomic}, AppState};
 
 pub const NAV: [&str; 4] = ["games", "clips", "editor", "settings"];
 
@@ -57,25 +57,28 @@ impl UiPrefs {
 }
 
 fn file(state: &AppState) -> std::path::PathBuf { state.dir.join("prefs.json") }
-pub fn load(state: &AppState) -> UiPrefs {
-    std::fs::read(file(state)).ok().and_then(|b| serde_json::from_slice::<UiPrefs>(&b).ok()).unwrap_or_default().sanitize()
+fn read(f: &std::path::Path) -> UiPrefs {
+    std::fs::read(f).ok().and_then(|b| serde_json::from_slice::<UiPrefs>(&b).ok()).unwrap_or_default().sanitize()
 }
 
 #[tauri::command]
-pub fn get_prefs(state: State<AppState>) -> UiPrefs { load(&state) }
+pub async fn get_prefs(state: State<'_, AppState>) -> Result<UiPrefs, String> {
+    let f = file(&state);
+    blocking(move || Ok(read(&f))).await
+}
 
-/// Ecriture atomique (fichier temporaire puis renommage) : un arret brutal ne laisse jamais un JSON tronque.
+/// Ecriture atomique (fichier temporaire, flush, renommage) : un arret brutal ne laisse jamais un JSON tronque. Hors du fil UI.
 #[tauri::command]
-pub fn set_prefs(state: State<AppState>, prefs: UiPrefs) -> Result<UiPrefs, String> {
+pub async fn set_prefs(state: State<'_, AppState>, prefs: UiPrefs) -> Result<UiPrefs, String> {
     let p = prefs.sanitize();
-    let (f, tmp) = (file(&state), state.dir.join("prefs.json.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &f).map_err(|e| e.to_string())?;
+    let (f, json) = (file(&state), serde_json::to_vec_pretty(&p).map_err(|e| e.to_string())?);
+    blocking(move || write_atomic(&f, &json).map_err(|e| io_msg(&e))).await?;
     Ok(p)
 }
 #[tauri::command]
-pub fn reset_prefs(state: State<AppState>) -> Result<UiPrefs, String> {
-    match std::fs::remove_file(file(&state)) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.to_string()) }
+pub async fn reset_prefs(state: State<'_, AppState>) -> Result<UiPrefs, String> {
+    let f = file(&state);
+    blocking(move || match std::fs::remove_file(&f) { Ok(()) => Ok(()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), Err(e) => Err(e.to_string()) }).await?;
     Ok(UiPrefs::default())
 }
 

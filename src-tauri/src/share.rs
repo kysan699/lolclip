@@ -1,11 +1,12 @@
 //! Partage rapide : compression locale (ffmpeg) sous une limite de taille, sans service externe.
-use std::{path::{Path, PathBuf}, process::Stdio, sync::atomic::{AtomicBool, Ordering}};
+use std::{path::Path, process::Stdio, sync::atomic::{AtomicBool, Ordering}};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use crate::{recorder::{export_encoder, ffmpeg_cmd}, AppState};
+use crate::{fsutil::{checked_in, Gate}, recorder::{export_encoder, ffmpeg_cmd}, AppState};
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
 const AUDIO_KBPS: f64 = 96.0;
 const MARGIN: f64 = 0.93;   // marge pour le conteneur et les ecarts du debit reel
 /// (hauteur max, fps max, debit video minimal acceptable en kb/s) : du plus beau au plus leger.
@@ -52,16 +53,9 @@ pub fn plan_compress(dur: f64, limit_bytes: f64, src_h: u32, src_fps: f64) -> Re
 
 #[derive(Serialize)] pub struct ShareOut { path: String, size: u64, skipped: bool, note: String }
 
-fn checked(dir: &Path, video: &str) -> Result<(PathBuf, PathBuf), String> {
-    let root = dir.canonicalize().map_err(|e| e.to_string())?;
-    let src = PathBuf::from(video).canonicalize().map_err(|e| e.to_string())?;
-    if !src.starts_with(&root) { return Err("Chemin refuse".into()); }
-    Ok((root, src))
-}
-
 async fn probe(src: &Path) -> Result<Probe, String> {
-    let o = ffmpeg_cmd().args(["-hide_banner", "-i"]).arg(src).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output().await.map_err(|e| e.to_string())?;
-    parse_probe(&String::from_utf8_lossy(&o.stderr)).ok_or_else(|| "Impossible de lire la duree de la video".to_string())
+    let txt = crate::ffmpeg::info(src).await.ok_or_else(|| "ffmpeg est introuvable".to_string())?;
+    parse_probe(&txt).ok_or_else(|| "Impossible de lire la duree de la video".to_string())
 }
 
 /// Un encodage : x264 si disponible (debit le plus previsible), sinon l'encodeur materiel de l'app. Progression 0..1, annulable.
@@ -99,9 +93,10 @@ pub fn share_cancel() { CANCEL.store(true, Ordering::SeqCst); }
 pub async fn share_prepare(app: AppHandle, state: State<'_, AppState>, video: String, limit_mb: f64) -> Result<ShareOut, String> {
     if !(limit_mb.is_finite() && (1.0..=500.0).contains(&limit_mb)) { return Err("Limite de taille invalide (1 a 500 Mo)".into()); }
     let limit = (limit_mb * 1024.0 * 1024.0).floor();
-    let (root, src) = checked(&state.dir, &video)?;
+    let (root, src) = checked_in(&state.dir, &video)?;
     let size = std::fs::metadata(&src).map_err(|e| e.to_string())?.len();
     if (size as f64) <= limit { return Ok(ShareOut { path: src.to_string_lossy().into(), size, skipped: true, note: "Déjà sous la limite : fichier inchangé.".into() }); }
+    let Some(_gate) = Gate::enter(&BUSY) else { return Err("Une préparation est déjà en cours".into()) };   // libere automatiquement
     CANCEL.store(false, Ordering::SeqCst);
     let pr = probe(&src).await?;
     let plan0 = plan_compress(pr.dur, limit, pr.h, pr.fps).map_err(|e| match e {

@@ -1,36 +1,79 @@
-use std::{sync::atomic::Ordering, time::UNIX_EPOCH};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{atomic::Ordering, Mutex, MutexGuard, OnceLock}, time::{SystemTime, UNIX_EPOCH}};
 use tauri::State;
 use serde::Serialize;
-use crate::{models::{ClipInfo, GameMeta, Settings}, recorder, AppState};
+use crate::{fsutil::{blocking, check_stem, io_msg, lib_clip, write_atomic}, models::{ClipInfo, GameLite, GameMeta, Settings}, recorder, AppState};
 
-#[tauri::command]
-pub fn list_games(state: State<AppState>) -> Vec<GameMeta> {
-    let mut v: Vec<GameMeta> = std::fs::read_dir(&state.dir).into_iter().flatten().flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
-        .collect();
-    v.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-    v
+/// Cache des parties lues : (date de modification, taille) -> vue legere. Un fichier inchange n'est ni relu ni reparse.
+type Stamp = (SystemTime, u64);
+static LITE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, GameLite)>>> = OnceLock::new();
+fn cache() -> MutexGuard<'static, HashMap<PathBuf, (Stamp, GameLite)>> { LITE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()) }
+/// Invalide l'entree d'un fichier modifie par l'app (renommage, suppression).
+fn forget(p: &Path) { cache().remove(p); }
+
+fn is_game_json(p: &Path) -> bool {
+    p.extension().is_some_and(|x| x == "json") && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("game_"))
+}
+
+/// Parties du dossier, de la plus recente a la plus ancienne. Les gros tableaux (touches, vie, objets) ne sont pas lus : voir `get_game`.
+pub fn scan_games(dir: &Path) -> Vec<GameLite> {
+    let mut old = cache();
+    let mut next: HashMap<PathBuf, (Stamp, GameLite)> = HashMap::with_capacity(old.len());
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if !is_game_json(&p) { continue; }
+        let Ok(m) = e.metadata() else { continue };
+        let stamp = (m.modified().unwrap_or(UNIX_EPOCH), m.len());
+        let entry = match old.remove(&p) {
+            Some((s, g)) if s == stamp => (s, g),
+            _ => match std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<GameLite>(&b).ok()) { Some(g) => (stamp, g), None => continue },
+        };
+        next.insert(p, entry);
+    }
+    let mut out: Vec<GameLite> = next.values().map(|(_, g)| g.clone()).collect();
+    *old = next;
+    out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+    out
 }
 
 #[tauri::command]
-pub fn list_clips(state: State<AppState>) -> Vec<ClipInfo> {
-    let mut v: Vec<ClipInfo> = Vec::new();
-    for (sub, short) in [("Clips", false), ("Shorts", true)] {
-        v.extend(std::fs::read_dir(state.dir.join(sub)).into_iter().flatten().flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
-            .filter_map(|e| {
-                let m = e.metadata().ok()?;
-                let created = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-                Some(ClipInfo {
-                    path: e.path().to_string_lossy().into_owned(),
-                    name: e.file_name().to_string_lossy().into_owned(),
-                    created, size: m.len(), short,
-                })
-            }));
-    }
-    v.sort_by(|a, b| b.created.cmp(&a.created));
-    v
+pub async fn list_games(state: State<'_, AppState>) -> Result<Vec<GameLite>, String> {
+    let dir = state.dir.clone();
+    blocking(move || Ok(scan_games(&dir))).await
+}
+
+/// Detail complet d'une partie (touches, objets, vie) pour l'editeur. `None` si le fichier n'existe plus ou est illisible.
+#[tauri::command]
+pub async fn get_game(state: State<'_, AppState>, id: String) -> Result<Option<GameMeta>, String> {
+    if !valid_game_id(&id) { return Err("Identifiant invalide".into()); }
+    let p = state.dir.join(format!("{id}.json"));
+    blocking(move || match std::fs::read(&p) {
+        Ok(b) => Ok(serde_json::from_slice::<GameMeta>(&b).ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }).await
+}
+
+#[tauri::command]
+pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipInfo>, String> {
+    let dir = state.dir.clone();
+    blocking(move || {
+        let mut v: Vec<ClipInfo> = Vec::new();
+        for (sub, short) in [("Clips", false), ("Shorts", true)] {
+            v.extend(std::fs::read_dir(dir.join(sub)).into_iter().flatten().flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+                .filter_map(|e| {
+                    let m = e.metadata().ok()?;
+                    let created = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+                    Some(ClipInfo {
+                        path: e.path().to_string_lossy().into_owned(),
+                        name: e.file_name().to_string_lossy().into_owned(),
+                        created, size: m.len(), short,
+                    })
+                }));
+        }
+        v.sort_by(|a, b| b.created.cmp(&a.created));
+        Ok(v)
+    }).await
 }
 
 #[tauri::command]
@@ -47,10 +90,11 @@ pub fn get_settings(state: State<AppState>) -> Settings { Settings::snapshot(&st
 
 /// Pris en compte des le prochain enregistrement, sans redemarrer l'app.
 #[tauri::command]
-pub fn set_settings(state: State<AppState>, settings: Settings) -> Result<(), String> {
+pub async fn set_settings(state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
     if let Ok(mut w) = state.settings.write() { *w = settings.clone(); }
     let json = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
-    std::fs::write(state.dir.join("settings.cfg"), json).map_err(|e| e.to_string())
+    let f = state.dir.join("settings.cfg");
+    blocking(move || write_atomic(&f, &json).map_err(|e| io_msg(&e))).await
 }
 
 #[derive(Serialize)]
@@ -62,7 +106,7 @@ pub fn get_status() -> Status {
     Status { encoder, window_capture }
 }
 
-fn rm(p: &std::path::Path) -> Result<(), String> {
+fn rm(p: &Path) -> Result<(), String> {
     match std::fs::remove_file(p) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -75,105 +119,132 @@ fn valid_game_id(id: &str) -> bool { id.starts_with("game_") && id.len() > 5 && 
 /// Renomme une partie : le nom est une metadonnee (`title` dans le JSON). La video garde son identifiant
 /// `game_<n>.mp4` : les liens, retouches et suppressions continuent de fonctionner. Nom vide = nom d'origine.
 #[tauri::command]
-pub fn rename_game(state: State<AppState>, id: String, title: String) -> Result<(), String> {
+pub async fn rename_game(state: State<'_, AppState>, id: String, title: String) -> Result<(), String> {
     if !valid_game_id(&id) { return Err("Identifiant invalide".into()); }
-    let t = title.trim();
+    let t = title.trim().to_string();
     if t.chars().count() > 80 { return Err("Le nom est trop long (80 caractères maximum)".into()); }
     if t.chars().any(|c| c.is_control()) { return Err("Le nom contient des caractères invalides".into()); }
     let path = state.dir.join(format!("{id}.json"));
-    let raw = std::fs::read(&path).map_err(|e| format!("Partie introuvable : {e}"))?;
-    let mut meta: GameMeta = serde_json::from_slice(&raw).map_err(|e| format!("Métadonnées illisibles : {e}"))?;
-    meta.title = if t.is_empty() { None } else { Some(t.to_string()) };
-    let tmp = path.with_extension("json.tmp");   // ecriture atomique : jamais de JSON a moitie ecrit
-    std::fs::write(&tmp, serde_json::to_vec(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    blocking(move || {
+        let raw = std::fs::read(&path).map_err(|e| format!("Partie introuvable : {e}"))?;
+        let mut meta: GameMeta = serde_json::from_slice(&raw).map_err(|e| format!("Métadonnées illisibles : {e}"))?;
+        meta.title = if t.is_empty() { None } else { Some(t) };
+        let r = write_atomic(&path, &serde_json::to_vec(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string());   // jamais de JSON a moitie ecrit
+        forget(&path);
+        r
+    }).await
 }
 
 /// Renomme le fichier d'un clip ou d'un short (meme dossier, extension .mp4). Renvoie le nouveau chemin.
 /// Refuse : chemin hors `Clips\` / `Shorts\`, nom vide, caracteres interdits sous Windows, noms reserves, nom deja pris.
 #[tauri::command]
-pub fn rename_clip(state: State<AppState>, path: String, new_name: String) -> Result<String, String> {
-    let p = std::path::PathBuf::from(&path);
-    let canon = std::fs::canonicalize(&p).map_err(|_| "Ce clip est introuvable".to_string())?;
-    let in_lib = ["Clips", "Shorts"].iter().any(|sub| {
-        std::fs::canonicalize(state.dir.join(sub)).map_or(false, |d| canon.parent() == Some(d.as_path()))
-    });
-    let is_mp4 = canon.extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("mp4"));
-    if !in_lib || !is_mp4 { return Err("Ce fichier n'est pas un clip de la bibliothèque".into()); }
-    let mut stem = new_name.trim().to_string();
-    if stem.to_lowercase().ends_with(".mp4") { stem.truncate(stem.len() - 4); }
-    let stem = stem.trim().to_string();
-    if stem.is_empty() { return Err("Le nom ne peut pas être vide".into()); }
-    if stem.chars().count() > 100 { return Err("Le nom est trop long (100 caractères maximum)".into()); }
-    if stem.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c)) { return Err("Le nom ne peut pas contenir  < > : \" / \\ | ? *".into()); }
-    if stem.ends_with('.') || stem.ends_with(' ') { return Err("Le nom ne peut pas finir par un point ou un espace".into()); }
-    let up = stem.split('.').next().unwrap_or("").to_uppercase();
-    let reserved = matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((up.starts_with("COM") || up.starts_with("LPT")) && up.len() == 4 && up.as_bytes()[3].is_ascii_digit() && up.as_bytes()[3] != b'0');
-    if reserved { return Err("Ce nom est réservé par Windows".into()); }
-    let file = format!("{stem}.mp4");
-    let target = canon.with_file_name(&file);
-    let same_file = target.to_string_lossy().to_lowercase() == canon.to_string_lossy().to_lowercase();   // simple changement de casse
-    if target.exists() && !same_file { return Err("Un clip porte déjà ce nom".into()); }
-    std::fs::rename(&canon, &target).map_err(|e| format!("Renommage impossible : {e}"))?;
-    let side = canon.with_extension("json");   // les donnees d'actions suivent le clip
-    if side.exists() { let _ = std::fs::rename(&side, target.with_extension("json")); }
-    Ok(p.with_file_name(&file).to_string_lossy().into_owned())
+pub async fn rename_clip(state: State<'_, AppState>, path: String, new_name: String) -> Result<String, String> {
+    let dir = state.dir.clone();
+    blocking(move || {
+        let p = PathBuf::from(&path);
+        let canon = lib_clip(&dir, &path)?;
+        let stem = check_stem(&new_name)?;
+        let file = format!("{stem}.mp4");
+        let target = canon.with_file_name(&file);
+        let same_file = target.to_string_lossy().to_lowercase() == canon.to_string_lossy().to_lowercase();   // simple changement de casse
+        if target.exists() && !same_file { return Err("Un clip porte déjà ce nom".into()); }
+        std::fs::rename(&canon, &target).map_err(|e| format!("Renommage impossible : {e}"))?;
+        let side = canon.with_extension("json");   // les donnees d'actions suivent le clip
+        if side.exists() { let _ = std::fs::rename(&side, target.with_extension("json")); }
+        Ok(p.with_file_name(&file).to_string_lossy().into_owned())
+    }).await
 }
 
 /// Donnees d'actions d'un clip (touches, objets, vie, evenements recales sur le clip), si elles existent.
 #[tauri::command]
-pub fn clip_meta(state: State<AppState>, path: String) -> Option<GameMeta> {
-    let canon = std::fs::canonicalize(std::path::PathBuf::from(&path)).ok()?;
-    let in_lib = ["Clips", "Shorts"].iter().any(|sub| {
-        std::fs::canonicalize(state.dir.join(sub)).map_or(false, |d| canon.parent() == Some(d.as_path()))
-    });
-    if !in_lib { return None; }
-    serde_json::from_slice(&std::fs::read(canon.with_extension("json")).ok()?).ok()
+pub async fn clip_meta(state: State<'_, AppState>, path: String) -> Result<Option<GameMeta>, String> {
+    let dir = state.dir.clone();
+    blocking(move || {
+        let Ok(canon) = lib_clip(&dir, &path) else { return Ok(None) };
+        Ok(std::fs::read(canon.with_extension("json")).ok().and_then(|b| serde_json::from_slice(&b).ok()))
+    }).await
 }
 
 /// Supprime un clip ou un short de la bibliotheque. Securite : uniquement un .mp4 situe directement dans
 /// `Clips\` ou `Shorts\` du dossier de l'application (aucun autre chemin n'est accepte).
 #[tauri::command]
-pub fn delete_clip(state: State<AppState>, path: String) -> Result<(), String> {
-    let p = std::path::PathBuf::from(&path);
-    if !p.exists() { return Ok(()); }   // deja supprime : rien a faire
-    let canon = std::fs::canonicalize(&p).map_err(|e| format!("{path} : {e}"))?;
-    let in_lib = ["Clips", "Shorts"].iter().any(|sub| {
-        std::fs::canonicalize(state.dir.join(sub)).map_or(false, |d| canon.parent() == Some(d.as_path()))
-    });
-    let is_mp4 = canon.extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("mp4"));
-    if !in_lib || !is_mp4 { return Err("Ce fichier n'est pas un clip de la bibliothèque".into()); }
-    rm(&canon)?;
-    rm(&canon.with_extension("json"))   // donnees d'actions du clip
+pub async fn delete_clip(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let dir = state.dir.clone();
+    blocking(move || {
+        if !Path::new(&path).exists() { return Ok(()); }   // deja supprime : rien a faire
+        let canon = lib_clip(&dir, &path)?;
+        rm(&canon)?;
+        rm(&canon.with_extension("json"))   // donnees d'actions du clip
+    }).await
 }
 
 /// Supprime du disque un media importe dans l'editeur (MP4, MOV, WebM, MP3, WAV uniquement).
 /// Les fichiers de l'application (parties, clips) sont refuses : ils ont leurs propres commandes.
 #[tauri::command]
-pub fn delete_media(state: State<AppState>, path: String) -> Result<(), String> {
-    let p = std::path::PathBuf::from(&path);
-    if !p.exists() { return Ok(()); }
-    let canon = std::fs::canonicalize(&p).map_err(|e| format!("{path} : {e}"))?;
-    let ext_ok = canon.extension().and_then(|x| x.to_str())
-        .map_or(false, |x| matches!(x.to_ascii_lowercase().as_str(), "mp4" | "mov" | "webm" | "mp3" | "wav"));
-    if !canon.is_file() || !ext_ok { return Err("Seuls les médias importés (vidéo ou audio) peuvent être supprimés".into()); }
-    if std::fs::canonicalize(&state.dir).map_or(false, |d| canon.starts_with(d)) {
-        return Err("Ce fichier appartient à la bibliothèque de l'application : supprime-le depuis les onglets Replays ou Clips".into());
-    }
-    rm(&canon)
+pub async fn delete_media(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let dir = state.dir.clone();
+    blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.exists() { return Ok(()); }
+        let canon = std::fs::canonicalize(&p).map_err(|e| format!("{path} : {e}"))?;
+        let ext_ok = canon.extension().and_then(|x| x.to_str())
+            .map_or(false, |x| matches!(x.to_ascii_lowercase().as_str(), "mp4" | "mov" | "webm" | "mp3" | "wav"));
+        if !canon.is_file() || !ext_ok { return Err("Seuls les médias importés (vidéo ou audio) peuvent être supprimés".into()); }
+        if std::fs::canonicalize(&dir).map_or(false, |d| canon.starts_with(d)) {
+            return Err("Ce fichier appartient à la bibliothèque de l'application : supprime-le depuis les onglets Replays ou Clips".into());
+        }
+        rm(&canon)
+    }).await
 }
 
 /// Supprime la video ET ses metadonnees. Si la video ne peut pas etre effacee (fichier utilise),
 /// le JSON est conserve : la partie reste visible et rien ne devient orphelin.
 #[tauri::command]
-pub fn delete_game(state: State<AppState>, id: String) -> Result<(), String> {
+pub async fn delete_game(state: State<'_, AppState>, id: String) -> Result<(), String> {
     // L'id vient de l'interface : on n'accepte que "game_<chiffres>" (aucun chemin possible).
-    if !id.starts_with("game_") || id.len() < 6 || !id[5..].chars().all(|c| c.is_ascii_digit()) {
-        return Err("Identifiant invalide".into());
+    if !valid_game_id(&id) { return Err("Identifiant invalide".into()); }
+    let dir = state.dir.clone();
+    blocking(move || {
+        rm(&dir.join(format!("{id}.mp4")))?;
+        let _ = rm(&dir.join(format!("{id}.tmp.mp4")));
+        let _ = rm(&dir.join(format!("{id}.log")));
+        let json = dir.join(format!("{id}.json"));
+        let r = rm(&json);
+        forget(&json);
+        r
+    }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ids_et_fichiers() {
+        assert!(valid_game_id("game_1766800000") && !valid_game_id("game_") && !valid_game_id("game_12a") && !valid_game_id("../x"));
+        assert!(is_game_json(Path::new("D:/v/game_12.json")) && !is_game_json(Path::new("prefs.json")) && !is_game_json(Path::new("game_12.mp4")));
     }
-    rm(&state.dir.join(format!("{id}.mp4")))?;
-    let _ = rm(&state.dir.join(format!("{id}.tmp.mp4")));
-    let _ = rm(&state.dir.join(format!("{id}.log")));
-    rm(&state.dir.join(format!("{id}.json")))
+    #[test]
+    fn liste_legere_et_cache() {
+        let d = std::env::temp_dir().join(format!("lolclip_lib_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let one = |id: &str, t: u64, big: bool| format!(r#"{{"id":"{id}","video":"x.mp4","started_at":{t},"duration":60.0,"champion":"Ahri","kills":1,"deaths":0,"assists":2,"result":"Win",
+            "events":[{{"kind":"kill","game_time":1.0,"video_time":1.0,"mine":true}}],"inputs":[{}],"hp_log":[{{"t":1.0,"hp":0.5}}],"loadout":{{"champion_id":"Ahri","spell_d":"","spell_f":"","item_log":[]}}}}"#,
+            if big { (0..500).map(|i| format!(r#"{{"t":{i}.0,"k":"Q"}}"#)).collect::<Vec<_>>().join(",") } else { String::new() });
+        std::fs::write(d.join("game_10.json"), one("game_10", 10, true)).unwrap();
+        std::fs::write(d.join("game_20.json"), one("game_20", 20, false)).unwrap();
+        std::fs::write(d.join("prefs.json"), b"{}").unwrap();          // ignore
+        std::fs::write(d.join("game_30.json"), b"{pas du json").unwrap();   // illisible : ignore, jamais bloquant
+        let a = scan_games(&d);
+        assert_eq!(a.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["game_20", "game_10"]);   // tri : plus recente d'abord
+        assert_eq!(a[0].events.len(), 1);
+        assert_eq!(cache().keys().filter(|k| k.starts_with(&d)).count(), 2);
+        // fichier modifie (taille differente) -> relu ; supprime -> retire du cache
+        std::fs::write(d.join("game_10.json"), one("game_10", 11, false)).unwrap();
+        std::fs::remove_file(d.join("game_20.json")).unwrap();
+        let b = scan_games(&d);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].started_at, 11);
+        assert_eq!(cache().keys().filter(|k| k.starts_with(&d)).count(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

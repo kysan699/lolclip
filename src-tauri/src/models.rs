@@ -48,6 +48,28 @@ pub struct GameMeta {
     pub hp_log: Vec<HpSample>,
 }
 
+/// Vue legere d'une partie pour les listes : les gros tableaux (touches, vie, objets) sont ignores a la lecture sans etre alloues.
+/// Le detail complet (editeur) vient de `get_game`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GameLite {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub video: String,
+    pub started_at: u64,
+    pub duration: f64,
+    pub champion: String,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    pub result: Option<String>,
+    pub events: Vec<GameEvent>,
+    #[serde(default)]
+    pub players: Vec<PlayerInfo>,
+    #[serde(default)]
+    pub my_team: Option<String>,
+}
+
 /// Touche de jeu pressee (Q W E R D F A 1-7, clic droit "RC"), temps = temps video.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct InputEv { pub t: f64, pub k: String }
