@@ -119,7 +119,7 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
     // 4. Finalisation
     if ended { sleep(TAIL).await; }
     let inputs: Vec<InputEv> = input_log.map(|l| l.finish()).unwrap_or_default().into_iter()
-        .map(|e| InputEv { t: (e.t - STARTUP_LATENCY).max(0.0), k: e.k }).collect();
+        .map(|e| InputEv { t: (e.t - STARTUP_LATENCY).max(0.0), ..e }).collect();
     let duration = rec.stop().await?;
     recorder::finalize(&video).await;
     let meta = GameMeta {

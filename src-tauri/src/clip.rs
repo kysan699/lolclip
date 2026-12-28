@@ -214,7 +214,7 @@ mod tests_cut {
         let ev = |t: f64| GameEvent { kind: EventKind::Kill, game_time: t, video_time: t, mine: true, detail: None, killer: None, victim: None };
         GameMeta { id: "game_1".into(), title: Some("t".into()), video: "game_1.mp4".into(), started_at: 5, duration: 100.0, champion: "Ahri".into(), kills: 2, deaths: 0, assists: 1,
             result: Some("Win".into()), events: vec![ev(5.0), ev(20.0), ev(40.0)], players: vec![], my_team: None,
-            inputs: (0..60).map(|i| InputEv { t: i as f64, k: "Q".into() }).collect(), hp_log: (0..60).map(|i| HpSample { t: i as f64, hp: 1.0 }).collect(),
+            inputs: (0..60).map(|i| InputEv { t: i as f64, k: "Q".into(), x: 0 }).collect(), hp_log: (0..60).map(|i| HpSample { t: i as f64, hp: 1.0 }).collect(),
             skill_log: vec![SkillSnap { t: 2.0, q: 1, w: 0, e: 0, r: 0, haste: 0.0 }, SkillSnap { t: 12.0, q: 1, w: 1, e: 0, r: 0, haste: 0.0 }, SkillSnap { t: 20.0, q: 2, w: 1, e: 1, r: 0, haste: 10.0 }, SkillSnap { t: 90.0, q: 5, w: 5, e: 5, r: 3, haste: 20.0 }],
             loadout: Loadout { champion_id: "Ahri".into(), spell_d: "D".into(), spell_f: "F".into(),
                 item_log: vec![ItemSnap { t: 0.0, items: vec![ItemSlot { slot: 0, id: 1 }] }, ItemSnap { t: 15.0, items: vec![ItemSlot { slot: 0, id: 2 }] }, ItemSnap { t: 35.0, items: vec![ItemSlot { slot: 0, id: 3 }] }] } }

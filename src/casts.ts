@@ -6,13 +6,23 @@
    - appui pendant la recharge : delai ecoule depuis le dernier lancer < recharge du sort.
    La recharge vient de Data Dragon. Avec les rangs et la hate de competence enregistres (parties recentes) le calcul est exact ;
    sinon on prend la plus courte recharge du sort avec une grande marge (on prefere garder un doute que supprimer un vrai lancer).
-   Les reactivations (Sylas E2, Lee Sin Q2…) restent des phases du meme lancer, comme dans spells.ts. */
+   Les reactivations (Sylas E2, Lee Sin Q2…) restent des phases du meme lancer, comme dans spells.ts.
+   Trois sources supplementaires, de la plus sure a la moins sure :
+   - les circonstances notees par le recorder (Ctrl enfonce = montee de niveau du sort ; chat ouvert = texte tape) ;
+   - l'etat du joueur : mort (vie a 0 confirmee par un evenement de mort) ;
+   - la LECTURE DES ICONES DE SORTS a l'ecran (hud.ts), quand l'utilisateur l'a calibree : icone assombrie = sort en recharge (appui ecarte),
+     assombrissement juste apres l'appui = lancer confirme (et heure exacte du lancer). */
 import { recastOf } from "./spells";
 
 /** 0 = tout afficher, 1 = equilibre (conseille), 2 = strict. */
 export type CastMode = 0 | 1 | 2;
 /** Rangs des sorts (0 = pas appris) et hate de competence releves pendant la partie (`haste` < 0 : hate non fournie par le jeu). */
 export interface SkillSnap { t: number; q: number; w: number; e: number; r: number; haste: number }
+/** Bits de `InputEv.x` (voir models.rs). */
+export const IN_CTRL = 1, IN_CHAT = 2;
+/** Verdict de la lecture des icones pour un appui : `cast` = l'icone s'est assombrie (lancer confirme), `cooldown` = l'icone etait deja assombrie,
+ *  `none` = icone prete et rien ne s'est passe (mana, etourdissement, sort a charges…). `at` = instant du lancer lu a l'ecran. */
+export interface HudVerdict { kind: "cast" | "cooldown" | "none"; at?: number; why?: string }
 export interface CastEnv {
   /** Champion (id Data Dragon). */
   champ: string;
@@ -22,6 +32,10 @@ export interface CastEnv {
   summ?: { D?: string; F?: string };
   /** Rangs releves (tries par temps) : parties enregistrees avec cette version ou plus recente. */
   skills?: readonly SkillSnap[];
+  /** Periodes pendant lesquelles le joueur est mort (`deadSpans`). */
+  dead?: readonly (readonly [number, number])[];
+  /** Verdicts de la lecture des icones, indices alignes sur `inputs` (absent : touche non verifiable a l'ecran). */
+  hud?: readonly (HudVerdict | undefined)[];
 }
 export interface CastRes {
   /** Vrai lancer (ou appui non concerne par le filtre : A, clic droit, objets). */
@@ -30,6 +44,8 @@ export interface CastRes {
   ph: number;
   /** Motif quand l'appui est ecarte. */
   why?: string;
+  /** Instant reel du lancer quand l'ecran l'a donne (peut suivre l'appui de quelques dixiemes : lancer avec clic). */
+  at?: number;
 }
 export interface CastOpts { mode: CastMode; /** Appuis que l'utilisateur a decide de garder malgre le filtre (indice dans `inputs`). */ force?: (i: number) => boolean }
 
@@ -39,6 +55,22 @@ export const SUMM_CD: Record<string, number> = {
   SummonerBoost: 210, SummonerTeleport: 360, SummonerSmite: 4, SummonerMana: 240, SummonerSnowball: 80,
 };
 export const DOUBLE_TAP = 0.25;
+
+/** Periodes de mort du joueur [debut, fin] : vie ~0 pendant au moins 2 echantillons ET un evenement de mort tout proche (l'Ange gardien met aussi la vie a 0 sans mort). */
+export function deadSpans(hp: readonly { t: number; hp: number }[] | undefined, deaths: readonly number[]): [number, number][] {
+  const out: [number, number][] = [];
+  if (!hp || hp.length < 2) return out;
+  let i = 0;
+  while (i < hp.length) {
+    if (!(hp[i].hp <= 0.02)) { i++; continue; }
+    let j = i; while (j + 1 < hp.length && hp[j + 1].hp <= 0.02) j++;
+    const a = hp[i].t, end = j + 1 < hp.length ? hp[j + 1].t : hp[j].t + 1;
+    if (j > i && deaths.some(d => d >= a - 4 && d <= a + 4)) out.push([Math.max(0, a - 0.6), end + 0.3]);
+    i = j + 1;
+  }
+  return out;
+}
+const isDead = (spans: CastEnv["dead"], t: number) => !!spans?.some(([a, b]) => t >= a && t <= b);
 /** Part de la recharge que l'on exige entre deux lancers selon le mode, quand les rangs sont connus (calcul exact). */
 const KNOWN = [0, 0.8, 0.95] as const;
 /** Idem quand les rangs sont inconnus : la plus courte recharge du sort (hate de competence maximale supposee). */
@@ -79,7 +111,7 @@ export function requiredGap(key: string, t: number, env: CastEnv, mode: CastMode
 }
 
 /** Pour chaque appui : est-ce un vrai lancer, et quelle phase du sort. Ne modifie pas `inputs`. */
-export function resolveCasts(inputs: readonly { t: number; k: string }[], env: CastEnv, opts: CastOpts): CastRes[] {
+export function resolveCasts(inputs: readonly { t: number; k: string; x?: number }[], env: CastEnv, opts: CastOpts): CastRes[] {
   const out: CastRes[] = inputs.map(() => ({ keep: true, ph: 0 }));
   const order = inputs.map((_, i) => i).filter(i => Number.isFinite(inputs[i].t)).sort((a, b) => inputs[a].t - inputs[b].t || a - b);
   const st = new Map<string, { last: number; ph: number }>();
@@ -87,6 +119,16 @@ export function resolveCasts(inputs: readonly { t: number; k: string }[], env: C
     const { t, k } = inputs[i];
     if (k.length !== 1 || !"QWERDF".includes(k)) continue;
     const s = st.get(k) ?? { last: -Infinity, ph: 0 }, rc = "QWER".includes(k) ? recastOf(env.champ, k) : undefined, gap = t - s.last, forced = !!opts.force?.(i);
+    if (opts.mode > 0 && !forced) {   // circonstances sures : jamais un lancer, quel que soit le reste
+      const x = inputs[i].x ?? 0;
+      if (x & IN_CTRL) { out[i] = { keep: false, ph: 0, why: "montée de niveau du sort (Ctrl)" }; continue; }
+      if (x & IN_CHAT) { out[i] = { keep: false, ph: 0, why: "chat ouvert (texte tapé)" }; continue; }
+      if (isDead(env.dead, t)) { out[i] = { keep: false, ph: 0, why: "tu étais mort" }; continue; }
+      const hv = env.hud?.[i];
+      if (hv?.kind === "cooldown") { out[i] = { keep: false, ph: 0, why: hv.why ?? "sort en recharge (vu à l'écran)" }; continue; }
+      if (hv?.kind === "none" && opts.mode === 2) { out[i] = { keep: false, ph: 0, why: "aucun effet à l'écran" }; continue; }
+      if (hv?.kind === "cast") { out[i] = { keep: true, ph: 0, at: hv.at }; st.set(k, { last: t, ph: 0 }); continue; }
+    }
     // reactivation du meme sort (phase suivante), uniquement si le lancer precedent a ete retenu
     if (rc && s.last > -Infinity && s.ph < rc.icons.length && gap >= 0 && gap <= rc.win && (opts.mode === 0 || gap >= DOUBLE_TAP || forced)) {
       out[i] = { keep: true, ph: s.ph + 1 }; st.set(k, { last: t, ph: s.ph + 1 }); continue;

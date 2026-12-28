@@ -12,7 +12,9 @@ import { Zf, Sp, clampZf, clampSp, zoomRect, spotRadii } from "./focus";
 import { clampTrd, canTransition, trState, TR_ESSENTIAL, TR_MAX } from "./transition";
 import { registerCmds, unregisterCmds, type Cmd } from "./cmd";
 import swordUrl from "./assets/sword.png";
-import { resolveCasts, type CastEnv, type CastMode, type SkillSnap } from "./casts";
+import { resolveCasts, deadSpans, type CastEnv, type CastMode, type SkillSnap } from "./casts";
+import { HUD_KEYS } from "./hud";
+import { calText, cancelScan, loadCal, loadResult, openCalibration, runScan, saveCal, saveResult, scan as hudScan, statLine, type HudResult, type SavedCal } from "./hudui";
 import { iconCandidates, phaseCount, phaseLabel, recastOf } from "./spells";
 import { allPresets, applyMontage, captureStyle, getAuto, TR_MIXED, type MEnv, type MEvent, type MontagePreset, type MState } from "./montage";
 import { panelMontage, resetMontageUi, type MHost } from "./montageui";
@@ -21,7 +23,7 @@ export interface EdGame extends LGame {
   title?: string | null;
   id: string; video: string; duration: number; champion: string; events: (LEv & { video_time: number })[];
   hp_log?: { t: number; hp: number }[]; skill_log?: SkillSnap[];
-  inputs?: { t: number; k: string }[]; loadout?: { champion_id: string; spell_d: string; spell_f: string; item_log: { t: number; items: { slot: number; id: number }[] }[] };
+  inputs?: { t: number; k: string; x?: number }[]; loadout?: { champion_id: string; spell_d: string; spell_f: string; item_log: { t: number; items: { slot: number; id: number }[] }[] };
 }
 export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
 interface Box { x: number; y: number; w: number; h: number }
@@ -33,7 +35,9 @@ interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number
 /** Overlay d'actions (sorts, objets, touches) : reglages memorises. */
 interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean; cats: Record<ActCat, boolean>; v?: number;
   /** Sorts retenus : 0 = tous les appuis, 1 = lancers reels (conseille), 2 = strict. `ghost` : montrer les appuis ecartes (grises) dans la frise. */
-  cast: CastMode; ghost: boolean }
+  cast: CastMode; ghost: boolean;
+  /** Utiliser la lecture des icones de sorts a l'ecran (apres calibrage et analyse de la partie). */
+  hud?: boolean }
 /** Categories de la frise d'actions (filtres). */
 type ActCat = "spell" | "aa" | "item" | "clutch" | "event";
 /** Une action de la partie (temps = temps VIDEO source). */
@@ -102,7 +106,7 @@ let bgCrop: Box = { x: 0, y: 0, w: 1, h: 1 };                     // zone de la 
 let blurSigma = 5, cropMode = false, selectedLayer: LayerKey | null = "gameplay";
 let layerLock: Record<LayerKey, boolean> = { gameplay: true, background: true };
 const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 30, opacity: 1, dur: 4, hist: 5, rc: false, v: 2, cast: 1, ghost: false, cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
-let kb: Kb = { ...DEFKB, cats: { ...DEFKB.cats } }, actsCache: Act[] | null = null, actEd: Record<string, ActEdit> = {}, actSel = new Set<string>(), itemNames: Record<number, string> = {}, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [], champCd: number[][] = [], castIgnored = 0;
+let kb: Kb = { ...DEFKB, cats: { ...DEFKB.cats } }, actsCache: Act[] | null = null, actEd: Record<string, ActEdit> = {}, actSel = new Set<string>(), itemNames: Record<number, string> = {}, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [], champCd: number[][] = [], castIgnored = 0, castWhy: Record<string, number> = {}, hudCal: SavedCal | null = null, hudRes: HudResult | null = null;
 const imgs = new Map<string, HTMLImageElement>();
 let tipEl: HTMLElement | null = null, fsFn: (() => void) | null = null;
 let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
@@ -250,18 +254,20 @@ function detectClutch(): Act[] {
 function castEnv(): CastEnv {
   const cd: NonNullable<CastEnv["cd"]> = {};
   (["Q", "W", "E", "R"] as const).forEach((k, i) => { if (champCd[i]?.length) cd[k] = champCd[i]; });
-  return { champ: champId0(), cd, summ: { D: g.loadout?.spell_d, F: g.loadout?.spell_f }, skills: g.skill_log };
+  const deaths = g.events.filter(e => e.mine && e.kind === "death").map(e => e.video_time);
+  return { champ: champId0(), cd, summ: { D: g.loadout?.spell_d, F: g.loadout?.spell_f }, skills: g.skill_log, dead: deadSpans(g.hp_log, deaths), hud: kb.hud && hudRes ? hudRes.verdicts : undefined };
 }
 function getActs(): Act[] {
   if (actsCache) return actsCache;
   const out: Act[] = [], inputs = g.inputs ?? [], cid = champId0();
   const rc = resolveCasts(inputs, castEnv(), { mode: kb.cast, force: i => !!actEd[`spell:${inputs[i].k}:${inputs[i].t.toFixed(2)}`]?.force });
-  castIgnored = 0;
+  castIgnored = 0; castWhy = {};
   for (let n = 0; n < inputs.length; n++) {
     const e = inputs[n], ic = kbIcon(e.k, e.t); if (ic.skip) continue;
-    const mk = (cat: ActCat, label: string, name: string): Act => ({ id: `${cat}:${e.k}:${e.t.toFixed(2)}`, cat, key: e.k, label, name, icon: ic.url, glyph: ic.glyph, t: e.t });
+    // instant du lancer lu a l'ecran (icone assombrie) quand il est connu ; l'identifiant reste celui de l'appui (retouches conservees)
+    const mk = (cat: ActCat, label: string, name: string): Act => ({ id: `${cat}:${e.k}:${e.t.toFixed(2)}`, cat, key: e.k, label, name, icon: ic.url, glyph: ic.glyph, t: cat === "spell" ? rc[n].at ?? e.t : e.t });
     if (e.k.length === 1 && "QWERDF".includes(e.k) && !rc[n].keep) {   // appui sans effet (recharge, sort pas appris, double appui)
-      castIgnored++; if (kb.ghost) out.push({ ...mk("spell", e.k, `Appui ignoré — ${rc[n].why ?? "sans effet"}`), ghost: true, why: rc[n].why });
+      castIgnored++; { const w = rc[n].why ?? "sans effet"; castWhy[w] = (castWhy[w] ?? 0) + 1; } if (kb.ghost) out.push({ ...mk("spell", e.k, `Appui ignoré — ${rc[n].why ?? "sans effet"}`), ghost: true, why: rc[n].why });
       continue;
     }
     if (e.k.length === 1 && "QWER".includes(e.k) && recastOf(cid, e.k)) {   // sort a phases : une icone par phase, la phase est deduite des touches
@@ -291,6 +297,31 @@ function kbActions(overlay = true): KAct[] {
   return out.sort((x, y) => x.T - y.T);
 }
 function loadActEd() { try { actEd = JSON.parse(localStorage.getItem(`vacts:${g.id}`) ?? "{}") ?? {}; } catch { actEd = {}; } actSel = new Set(); actsCache = null; }
+/** Lecture des icones de sorts : calibrage memorise + resultat de CETTE partie (s'il correspond encore au calibrage et aux touches). */
+function loadHud() { hudCal = loadCal(); hudRes = loadResult(g.id, hudCal?.cal ?? null, g.inputs ?? []); if (!hudRes && kb.hud) kb.hud = false; actsCache = null; }
+function hudRefresh() {
+  const el = document.getElementById("hudprog");
+  if (hudScan.running && el) el.textContent = `Analyse… ${hudScan.done} / ${hudScan.total}`;
+  else if (alive && tab === "kb") renderPanel();
+}
+/** Analyse la partie ouverte : lit les icones dans la video, garde le resultat et l'applique au filtre de sorts. */
+async function hudRun() {
+  const hc = hudCal; if (!hc || hudScan.running) return;
+  const gid = g.id, inputs = g.inputs ?? [];
+  const out = await runScan(g, inputs, hc.cal, hudRefresh);
+  if (!out.ok) { if (alive && !out.cancelled) ctx.toast(out.msg); return; }
+  saveResult(gid, hc.cal, inputs, out.res);
+  if (!alive || g.id !== gid) return;
+  const nOk = Object.values(out.res.stats).filter(x => x.reliable).length;
+  hudRes = out.res; kb.hud = nOk > 0; saveKb(); actsCache = null; kbCache = null; actSel = new Set(); drawMaster(); dirty = true; if (tab === "kb") renderPanel();
+  ctx.toast(nOk ? `Sorts lus à l'écran : ${nOk} touche${nOk > 1 ? "s" : ""} fiable${nOk > 1 ? "s" : ""}.` : "Lecture impossible : le calibrage ne semble pas bon. Refais-le en cliquant le centre de chaque icône (icônes claires).");
+}
+async function hudCalibrate() {
+  const r = await openCalibration({ video: g.video, duration: g.duration, at: g.duration * 0.25, prev: hudCal });
+  if (!r || !alive) return;
+  hudCal = r; saveCal(r); hudRes = loadResult(g.id, r.cal, g.inputs ?? []); kb.hud = !!hudRes; saveKb(); actsCache = null; kbCache = null; renderPanel();
+  void hudRun();
+}
 function saveActEd() { try { localStorage.setItem(`vacts:${g.id}`, JSON.stringify(actEd)); } catch { /* stockage local indisponible */ } }
 const actsTouched = () => { kbCache = null; saveActEd(); drawMaster(); if (tab === "kb") renderPanel(); dirty = true; };
 function deleteActs() {
@@ -1226,7 +1257,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
   try { const sv = JSON.parse(localStorage.getItem("vkb") ?? "{}"); if ((sv.v ?? 1) < 2) { delete sv.gap; delete sv.dur; delete sv.hist; }   /* nouveau design : espacement, duree et nombre d'actions par defaut */
     kb = { ...DEFKB, ...sv, cats: { ...DEFKB.cats, ...(sv.cats ?? {}) }, v: 2 }; } catch { kb = { ...DEFKB, cats: { ...DEFKB.cats } }; }
-  kbSel = false; dragKb = false; kbCache = null; champSp = [];
+  kbSel = false; dragKb = false; kbCache = null; champSp = []; loadHud();
   setAspect(localStorage.getItem("vasp") ?? "9:16", true); mz = localStorage.getItem("vmz") ?? "fit";
   const s0 = Math.max(0, g.duration ? Math.min(at, g.duration - 3) : at);
   segs = [{ s: s0, e: g.duration ? Math.min(g.duration, s0 + 30) : s0 + 30, speed: 1, zoom: 1, anim: false, tr: "fade", trd: 0.4 }];
@@ -2498,9 +2529,16 @@ function panelKb(pn: HTMLElement) {
     <p class="hint">${n ? `${n} touches enregistrées. Riot ne fournit ni les sorts réellement lancés ni les auto-attaques : sorts, attaque-déplacement et objets activables viennent des touches pressées ; les objets clutch sont estimés d'après ta vie.` : "Aucune touche enregistrée pour cette partie (les nouvelles parties les enregistrent). L'aperçu grisé sert à placer et dimensionner l'overlay : sa position et sa taille sont mémorisées pour tes prochaines parties."}</p></div>
     ${n ? `<div class="grp"><div class="lbl">Sorts retenus</div>
       <div class="seg" id="kcast">${([[0, "Tous les appuis"], [1, "Lancers réels"], [2, "Strict"]] as [CastMode, string][]).map(([c, l]) => `<button data-c="${c}" class="${kb.cast === c ? "on" : ""}">${l}</button>`).join("")}</div>
-      <div class="mu castinfo">${kb.cast === 0 ? "Chaque appui sur Q W E R D F est affiché." : `<b>${castIgnored}</b> appui${castIgnored > 1 ? "s" : ""} sans effet écarté${castIgnored > 1 ? "s" : ""} (recharge, sort pas appris, double appui).`} ${g.skill_log?.length ? "Recharge exacte (rangs enregistrés)." : "Recharge estimée avec prudence."}</div>
+      <div class="mu castinfo">${kb.cast === 0 ? "Chaque appui sur Q W E R D F est affiché." : `<b>${castIgnored}</b> appui${castIgnored > 1 ? "s" : ""} sans effet écarté${castIgnored > 1 ? "s" : ""}${castIgnored ? ` — ${esc(Object.entries(castWhy).sort((a, b) => b[1] - a[1]).map(([w, c]) => `${c} × ${w}`).join(" · "))}` : ""}.`} ${g.skill_log?.length ? "Recharge exacte (rangs enregistrés)." : "Recharge estimée avec prudence."}</div>
       <label class="chk"><input type="checkbox" id="kghost"${kb.ghost ? " checked" : ""}><span>Montrer les appuis écartés (grisés)</span></label>
-      <p class="hint">Riot n'indique pas si une touche a vraiment lancé le sort. « Lancers réels » écarte les appuis faits pendant la recharge, sur un sort pas encore appris, ou en double ; « Strict » est plus sévère. Un appui écarté à tort : clic droit dessus dans la frise, « Compter comme un lancer ».</p></div>` : ""}
+      <p class="hint">Riot n'indique pas si une touche a vraiment lancé le sort. « Lancers réels » écarte les appuis en recharge, sur un sort pas appris, en double, avec Ctrl (montée de niveau), pendant que le chat est ouvert ou quand tu es mort ; « Strict » est plus sévère. Un appui écarté à tort : clic droit dessus dans la frise, « Compter comme un lancer ».</p>
+      <div class="hudbox"><div class="lbl">Lecture des sorts à l'écran <span class="beta">bêta</span></div>
+      <div class="mu">${esc(calText(hudCal, SH ? SW / SH : 0))} ${hudCal ? (hudRes ? "Partie analysée." : "Cette partie n'est pas encore analysée.") : ""}</div>
+      ${hudScan.running ? `<div class="mu" id="hudprog">Analyse… ${hudScan.done} / ${hudScan.total}</div><div class="edrow"><button class="btn s" id="hudcx">Annuler</button></div>`
+        : `<div class="edrow"><button class="btn s" id="hudcal">${hudCal ? "Recalibrer" : "Calibrer"}</button>${hudCal ? `<button class="btn s" id="hudgo">${hudRes ? "Relancer l'analyse" : "Analyser cette partie"}</button>` : ""}</div>`}
+      ${hudRes ? `<label class="chk"><input type="checkbox" id="hudtg"${kb.hud ? " checked" : ""}><span>Utiliser la lecture à l'écran</span></label>
+        <ul class="hudst">${HUD_KEYS.filter(k => hudRes!.stats[k]?.presses).map(k => { const l = statLine(k, hudRes!.stats[k]); return `<li class="${l.ok ? "ok" : "no"}">${esc(l.txt)}</li>`; }).join("")}</ul>` : ""}
+      <p class="hint">Facultatif. Lit la barre de sorts de ta vidéo : une icône qui s'assombrit = sort vraiment lancé ; une icône déjà sombre = appui pendant la recharge. Calibrage une seule fois (tu cliques tes icônes). Une touche mal lue n'est jamais utilisée : elle retombe sur le calcul de recharge.</p></div></div>` : ""}
     <div class="grp"><div class="lbl">Afficher dans la frise et l'overlay</div>
     ${KCATS.map(([c, l, d]) => `<label class="chk kc" title="${esc(d)}"><input type="checkbox" data-cat="${c}"${kb.cats[c] ? " checked" : ""}><span class="kdot c-${c}"></span><span>${l} <b class="mu">${cnt(c)}</b></span></label>`).join("")}
     ${row("Inclure les clics droits (RC)", `<input type="checkbox" id="kbrc"${kb.rc ? " checked" : ""}>`)}</div>
@@ -2521,6 +2559,9 @@ function panelKb(pn: HTMLElement) {
   const touch = () => { kbCache = null; saveKb(); drawMaster(); dirty = true; };
   pn.querySelectorAll<HTMLElement>("#kcast button").forEach(b => (b.onclick = () => { kb.cast = Number(b.dataset.c) as CastMode; actsCache = null; actSel = new Set(); touch(); renderPanel(); }));
   const kg = pn.querySelector<HTMLInputElement>("#kghost"); if (kg) kg.onchange = () => { kb.ghost = kg.checked; actsCache = null; touch(); renderPanel(); };
+  const hb = (id: string, f: () => void) => { const b = pn.querySelector<HTMLElement>(id); if (b) b.onclick = f; };
+  hb("#hudcal", () => void hudCalibrate()); hb("#hudgo", () => void hudRun()); hb("#hudcx", cancelScan);
+  const ht = pn.querySelector<HTMLInputElement>("#hudtg"); if (ht) ht.onchange = () => { kb.hud = ht.checked; actsCache = null; actSel = new Set(); touch(); renderPanel(); };
   $("#kbon").onchange = () => { kb.on = ($("#kbon") as HTMLInputElement).checked; if (!kb.on) kbSel = false; touch(); };
   $("#kbrc").onchange = () => { kb.rc = ($("#kbrc") as HTMLInputElement).checked; touch(); };
   pn.querySelectorAll<HTMLInputElement>("input[data-cat]").forEach(c => (c.onchange = () => { kb.cats[c.dataset.cat as ActCat] = c.checked; actSel = new Set([...actSel].filter(id => kbActions(false).some(a => a.id === id))); touch(); renderPanel(); }));
@@ -2546,7 +2587,7 @@ function panelKb(pn: HTMLElement) {
     touch();
   }));
   $("#kbc").onclick = () => { kb.x = 0.5; touch(); };
-  $("#kbr").onclick = () => { kb = { ...DEFKB, on: kb.on, cast: kb.cast, ghost: kb.ghost, cats: { ...kb.cats } }; touch(); renderPanel(); };
+  $("#kbr").onclick = () => { kb = { ...DEFKB, on: kb.on, cast: kb.cast, ghost: kb.ghost, hud: kb.hud, cats: { ...kb.cats } }; touch(); renderPanel(); };
 }
 function panelText(pn: HTMLElement) {
   pn.innerHTML = `<div class="grp"><div class="lbl">Texte libre</div>

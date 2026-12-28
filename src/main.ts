@@ -9,6 +9,7 @@ import { mountShare, copyWithFeedback, linkFor } from "./share";
 import { notify, jobStart, jobUpdate, jobEnd, jobRunning, bindActivity, openActivity, ACTIVITY_BTN, type Level, type NoteAct } from "./jobs";
 import { registerCmds, unregisterCmds, allCmds, wirePalette, type Cmd } from "./cmd";
 import { ROLL_MODES, MAX_ROLL, rollFor, spanOf, mergeSpans, bestEvent, clipName, type RollMode, type Roll } from "./clipplan";
+import { type View, zoomView, panView, centerView, outsideCore, fitView, scrubTime, snapTo, snapThreshold, rulerTicks, rulerLabel, groupMarks, timeAt, fracOf, viewLen } from "./scrub";
 import "@fontsource-variable/cinzel/wght.css";
 import "./style.css";
 
@@ -222,7 +223,16 @@ const I = {
 };
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
 let volume = Number(localStorage.getItem("vol") ?? 1), muted = localStorage.getItem("muted") === "1";
-let vw = { a: 0, b: 1 };                    // fenetre visible de la timeline (zoom)
+let vw: View = { a: 0, b: 1 };              // fenetre visible de la timeline (zoom)
+/** Barre de lecture precise : « vue de precision » (loupe) sous la barre, aimant optionnel. */
+const lsGet = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k: string, x: string) => { try { localStorage.setItem(k, x); } catch { /* stockage indisponible */ } };
+const LP_SIZES = [6, 20, 60];               // largeur totale de la loupe, en secondes (±3 s, ±10 s, ±30 s)
+let lv: View = { a: 0, b: 20 };             // fenetre de la loupe
+let loupeOn = lsGet("loupe") !== "0", loupeLen = LP_SIZES.includes(Number(lsGet("lpw"))) ? Number(lsGet("lpw")) : 20, magnet = lsGet("mag") === "1";
+/** Une barre sur laquelle on glisse : la barre principale ou la loupe. */
+interface Lane { el: HTMLElement; hov: HTMLElement; view: () => View; pan: (dt: number) => void; loupe: boolean }
+let dragLane: Lane | null = null, anchor = { x: 0, t: 0 }, lastT = 0, lastX = 0, fineOn = false, lastPE: PointerEvent | null = null, panRaf = 0, panAt = 0, loupeQ = 0;
 let queue: QItem[] = [], mvOff = 0, mvLen = 0;   // file de clips a creer en une fois
 /** Lit « 1:23.45 », « 1:02:03 » ou « 83.5 » (secondes) ; null si illisible. */
 const parseT = (s: string) => { const p = s.trim().replace(",", ".").split(":"); if (!p.length || p.length > 3 || p.some(x => x === "" || !/^\d+(\.\d+)?$/.test(x))) return null; return p.reduce((acc, x) => acc * 60 + Number(x), 0); };
@@ -231,16 +241,29 @@ let precise = localStorage.getItem("precise") === "1", loopPrev = localStorage.g
 const px = (t: number) => (t - vw.a) / Math.max(0.001, vw.b - vw.a);
 const fmtp = (t: number) => { const c = Math.round(Math.max(0, t) * 100); return `${Math.floor(c / 6000)}:${String(Math.floor((c % 6000) / 100)).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`; };
 
-let uiTxt = "", uiW = "";   // le DOM n'est touche que si la valeur a change (pas de reflow inutile pendant la lecture)
+let uiTxt = "", uiW = "", uiL = "", uiP = "";   // le DOM n'est touche que si la valeur a change (pas de reflow inutile pendant la lecture)
 const ui = (t = v.currentTime) => {
   const tx = `${fmt(t)} / ${fmt(dur())}`, w = `${clamp(px(t), 0, 1) * 100}%`;
   if (tx !== uiTxt) { uiTxt = tx; const el = document.querySelector("#time"); if (el) el.textContent = tx; }
-  if (w !== uiW) { uiW = w; const el = document.querySelector<HTMLElement>("#prog"); if (el) el.style.width = w; }
+  if (w !== uiW) { uiW = w; const el = document.querySelector<HTMLElement>("#prog"), ph = document.querySelector<HTMLElement>("#rph"); if (el) el.style.width = w; if (ph) ph.style.left = w; }
+  if (loupeOn) loupeUi(t);
 };
-const redraw = () => { drawMarks(); drawTrim(); ui(); };
+const redraw = () => { drawMarks(); drawTrim(); drawRuler(); drawZov(); ui(); };
+/** Curseur de la loupe ; la fenetre suit le curseur : toujours centree quand on glisse la barre principale, recentree quand il sort de la partie centrale sinon. */
+function loupeUi(t: number) {
+  const ph = document.querySelector<HTMLElement>("#lph"); if (!ph) return;
+  if (!(dragging && dragLane?.loupe)) {
+    const mainDrag = dragging && !!dragLane && !dragLane.loupe;
+    if (mainDrag ? Math.abs(t - (lv.a + lv.b) / 2) > 0.001 : outsideCore(lv, t)) { lv = centerView(t, loupeLen, dur()); schedLoupe(); }
+  }
+  const l = `${clamp(fracOf(lv, t), -0.05, 1.05) * 100}%`, tx = fmtp(t);
+  if (l !== uiL) { uiL = l; ph.style.left = l; }
+  if (tx !== uiP) { uiP = tx; const el = document.querySelector("#lptime"); if (el) el.textContent = tx; }
+}
+const schedLoupe = () => { if (!loupeQ) loupeQ = requestAnimationFrame(() => { loupeQ = 0; drawLoupe(); }); };
 
 function openGame(g: Game) {
-  cur = g; tIn = tOut = null; previewing = false; queue = []; vw = { a: 0, b: g.duration || 1 }; uiTxt = uiW = "";
+  cur = g; tIn = tOut = null; previewing = false; queue = []; vw = { a: 0, b: g.duration || 1 }; uiTxt = uiW = uiL = uiP = ""; lv = centerView(0, loupeLen, g.duration || 1);
   const pg = $("#page");
   const nudgeRow = (w: "in" | "out", name: string) => `
     <div class="trow"><b>${name}</b><input class="tv tvi" id="t${w}" type="text" inputmode="decimal" placeholder="—" aria-label="${name} (m:ss.cc)" title="Tape une heure (1:23.5) puis Entrée">
@@ -261,7 +284,15 @@ function openGame(g: Game) {
             <div class="verr" id="verr" hidden><b>Lecture impossible</b><span id="verrt"></span><button class="btn pri" id="vretry">Réessayer</button></div>
           </div>
           <div class="ctl">
-            <div id="tl"><div id="trim"><span class="th l" title="Début du clip"></span><span class="tmv" title="Glisse pour déplacer toute la sélection"></span><span class="th r" title="Fin du clip"></span></div><div id="prog"></div><div id="marks"></div><div id="hov" hidden></div></div>
+            <div class="mlane" id="mlane" role="group" aria-label="Moments forts : clique pour t'y rendre"><div id="marks"></div></div>
+            <div id="tl" role="group" aria-label="Barre de lecture : clique ou glisse pour te placer où tu veux"><div id="trim"><span class="th l" title="Début du clip"></span><span class="tmv" title="Glisse pour déplacer toute la sélection"></span><span class="th r" title="Fin du clip"></span></div><div id="prog"></div><div id="rul"></div><div id="rph"><i></i></div><div id="hov" hidden></div></div>
+            <div id="zov" hidden title="Partie zoomée : glisse pour te déplacer"><i></i></div>
+            <div class="lp" id="lp"${loupeOn ? "" : " hidden"}>
+              <div class="lpb"><b>Vue précise</b><span id="lptime">0:00.00</span><span class="sp"></span>
+                <select id="lpw" title="Largeur de la vue précise (molette dessus pour changer)" aria-label="Largeur de la vue précise">${LP_SIZES.map(n => `<option value="${n}"${n === loupeLen ? " selected" : ""}>± ${n / 2} s</option>`).join("")}</select>
+                <button class="ib2" id="lpx" title="Masquer la vue précise (V)" aria-label="Masquer la vue précise">✕</button></div>
+              <div id="lpl" role="group" aria-label="Vue précise : clique ou glisse pour viser l'image exacte"><div id="ltrim"><span class="th l" title="Début du clip"></span><span class="tmv" title="Glisse pour déplacer toute la sélection"></span><span class="th r" title="Fin du clip"></span></div><div id="lrul"></div><div id="lmk"></div><div id="lph"><i></i></div><div id="lhov" hidden></div></div>
+            </div>
             <div class="crow">
               <button class="ib" id="play" title="Lecture / Pause (Espace)" aria-label="Lecture / Pause"></button>
               <button class="ib" id="b5" title="Reculer de 5 s (←)" aria-label="Reculer de 5 secondes">${I.b5}</button>
@@ -274,11 +305,19 @@ function openGame(g: Game) {
               <input id="vol" type="range" min="0" max="1" step="0.01" aria-label="Volume">
               <button class="ib" id="fs" title="Plein écran (F)" aria-label="Plein écran">${I.fs}</button>
             </div>
+            <div class="crow cclip">
+              <button class="btn s" id="ci" title="Début du clip ici (I)">Début (I)</button><button class="btn s" id="co" title="Fin du clip ici (O)">Fin (O)</button>
+              <span id="csel" class="mu">Pas de sélection : place un début (I) et une fin (O)</span><span class="sp"></span>
+              <div class="seg" title="Rapide : instantané, coupe sur image-clé (~0,5 s). Précis : ré-encodage, coupe à l'image près."><button data-pm="0">Rapide</button><button data-pm="1">Précis</button></div>
+              <button class="btn s" id="cprev" title="Aperçu de la sélection (P)">Aperçu</button><button class="btn pri s" id="cexp" title="Créer le clip (E)">Créer le clip</button>
+            </div>
           </div>
         </div>
         <div class="zrow"><span class="mu">Zoom de la timeline</span>
           <button class="btn s" id="zout">−</button><button class="btn s" id="zin">+</button>
           <button class="btn s" id="zall">Tout</button><button class="btn s" id="zsel">Sur le clip</button>
+          <button class="btn s${loupeOn ? " on" : ""}" id="lpon" title="Vue précise sous la barre (V) : une loupe autour du curseur pour viser l'image exacte">Vue précise</button>
+          <button class="btn s${magnet ? " on" : ""}" id="mag" title="Aimant : le curseur se cale sur les moments forts et les points début / fin. Désactivé par défaut. Alt inverse temporairement.">Aimant</button>
           <span class="sp"></span><div class="ctrl" style="margin:0">${CHIPS.map(([c, l]) => `<button class="chip ${shown.has(c) ? "on" : ""}" data-c="${c}">${l}</button>`).join("")}</div></div>
         <div class="trim">
           ${nudgeRow("in", "Début")}${nudgeRow("out", "Fin")}
@@ -296,7 +335,7 @@ function openGame(g: Game) {
             <button class="btn" id="expedit" title="Crée le clip puis l'ouvre directement dans l'éditeur (Maj+E)">Créer et éditer</button></div>
           <div id="queue"></div>
         </div>
-        <p class="hint">Molette sur la timeline = zoom · glisse les poignées bleues · I / O début / fin · P aperçu · E créer · Espace lecture · ← → ±5 s · Maj+← → image par image · ↑ ↓ volume · F plein écran · N B moment suivant / précédent · Maj+E créer et éditer · Ctrl+← → ±30 s · Ctrl+Maj+P toutes les commandes</p>
+        <p class="hint">Clique ou glisse sur la barre : elle est libre (les moments forts sont dans la rangée du dessus) · Maj en glissant = précis ÷10 · molette = zoom · Maj+molette = défiler · « Vue précise » = loupe à l'image près · glisse les poignées bleues · I / O début / fin · P aperçu · E créer · Espace lecture · ← → ±5 s · Maj+← → image par image · ↑ ↓ volume · F plein écran · N B moment suivant / précédent · Maj+E créer et éditer · Ctrl+← → ±30 s · Ctrl+Maj+P toutes les commandes</p>
       </section>
       <div class="spl x" id="evspl" role="separator" aria-orientation="vertical" tabindex="0" title="Glisse (ou flèches) pour redimensionner · double-clic : taille par défaut"></div>
       <aside class="evs" id="evs"></aside>
@@ -357,34 +396,95 @@ function openGame(g: Game) {
   $("#mute").onclick = toggleMute; applyVolume();
   spd.onchange = () => { v.playbackRate = Number(spd.value); spd.blur(); };
 
-  /* timeline : scrubbing fluide, poignees de debut / fin, zoom molette */
-  const tAtX = (x: number) => { const r = tl.getBoundingClientRect(); return vw.a + clamp((x - r.left) / r.width, 0, 1) * (vw.b - vw.a); };
+  /* timeline : glisse libre (aucun repere ne bloque la barre), poignees debut / fin, zoom et defilement, vue de precision */
+  const geom = (el: HTMLElement) => {   // position et largeur utiles de la voie, en pixels ecran (robuste au zoom d'interface)
+    const r = el.getBoundingClientRect(), k = el.offsetWidth > 0 ? r.width / el.offsetWidth : 1;
+    return { left: r.left + el.clientLeft * k, width: Math.max(1, el.clientWidth * k) };
+  };
+  const mainLane: Lane = { el: tl, hov: $("#hov"), view: () => vw, pan: dt => { vw = panView(vw, dt, dur()); redraw(); }, loupe: false };
+  const loupeLane: Lane = { el: $("#lpl"), hov: $("#lhov"), view: () => lv, pan: dt => { lv = panView(lv, dt, dur()); schedLoupe(); }, loupe: true };
+  const tAtXIn = (ln: Lane, x: number) => { const g = geom(ln.el); return timeAt(ln.view(), (x - g.left) / g.width); };
+  const targets = (skip?: "in" | "out") => [...visible().map(e => e.video_time), ...(skip !== "in" && tIn !== null ? [tIn] : []), ...(skip !== "out" && tOut !== null ? [tOut] : []), ...(dragMode === "scrub" ? [] : [v.currentTime])];
+  /** Un mouvement de souris pendant la glisse : temps vise (precis si Maj, aimante si l'aimant est actif), puis debut / fin / deplacement / lecture. */
   const mv = (e: PointerEvent) => {
-    const t = tAtX(e.clientX);
-    if (dragMode === "in") { tIn = clamp(t, 0, (tOut ?? dur()) - 0.05); pend = tIn; drawTrim(); }
-    else if (dragMode === "out") { tOut = clamp(t, (tIn ?? 0) + 0.05, dur()); pend = Math.max(0, tOut - 1 / FPS); drawTrim(); }
-    else if (dragMode === "move") { const a = clamp(t - mvOff, 0, Math.max(0, dur() - mvLen)); tIn = a; tOut = a + mvLen; pend = a; drawTrim(); }
-    else pend = t;
-    ui(pend ?? t); requestAnimationFrame(pump);
+    const ln = dragLane; if (!ln) return;
+    const g = geom(ln.el), view = ln.view(), fine = e.shiftKey;
+    if (fine !== fineOn) { fineOn = fine; anchor = { x: lastX, t: lastT }; }   // on (de)passe en mode precis : la glisse repart d'ou en est le curseur, ce mouvement compte deja a la nouvelle vitesse
+    lastT = scrubTime(view, g.width, anchor, e.clientX, fine, dur()); lastX = e.clientX;
+    let t = lastT;
+    if (dragMode === "in" || dragMode === "out") t -= mvOff;   // la poignee garde son decalage sous le curseur : elle ne saute pas (jusqu'a 6 px d'erreur avant)
+    if (!fine && dragMode !== "move" && magnet !== e.altKey) t = clamp(snapTo(t, targets(dragMode === "in" ? "in" : dragMode === "out" ? "out" : undefined), snapThreshold(view, g.width)), 0, dur());
+    let st = t;
+    if (dragMode === "in") { tIn = clamp(t, 0, (tOut ?? dur()) - 0.05); st = tIn; drawTrim(); }
+    else if (dragMode === "out") { tOut = clamp(t, (tIn ?? 0) + 0.05, dur()); st = Math.max(0, tOut - 1 / FPS); drawTrim(); }
+    else if (dragMode === "move") { const a = clamp(t - mvOff, 0, Math.max(0, dur() - mvLen)); tIn = a; tOut = a + mvLen; st = a; drawTrim(); }
+    pend = st; ui(st); requestAnimationFrame(pump);
+    hoverAt(ln, e, st);
   };
-  tl.onpointerdown = e => {
-    const tg = e.target as HTMLElement; if (tg.closest(".mk")) return;
-    dragging = true; previewing = false;
-    dragMode = tg.classList.contains("th") ? (tg.classList.contains("l") ? "in" : "out") : tg.classList.contains("tmv") && tIn !== null && tOut !== null ? "move" : "scrub";
-    if (dragMode === "move") { mvOff = tAtX(e.clientX) - tIn!; mvLen = tOut! - tIn!; }
-    tl.setPointerCapture(e.pointerId); mv(e);
+  /** Bulle de temps au-dessus du curseur (avec le moment fort proche, s'il y en a un). */
+  const hoverAt = (ln: Lane, e: PointerEvent, t?: number) => {
+    const g = geom(ln.el), view = ln.view(), at = t ?? tAtXIn(ln, e.clientX), near = visible().find(x => Math.abs(fracOf(view, x.video_time) - fracOf(view, at)) * g.width < 6);
+    ln.hov.hidden = false; ln.hov.style.left = `${clamp(e.clientX - g.left, 28, g.width - 28)}px`;
+    ln.hov.textContent = `${fmtp(at)}${e.shiftKey ? " · précis ÷10" : ""}${near ? " · " + label(cur!, near).title : ""}`;
   };
-  const hov = $("#hov");
-  tl.onpointermove = e => {
-    if (dragging) mv(e);
-    const t = tAtX(e.clientX), r = tl.getBoundingClientRect(), near = visible().find(x => Math.abs(px(x.video_time) - px(t)) * r.width < 6);
-    hov.hidden = false; hov.style.left = `${clamp(e.clientX - r.left, 24, r.width - 24)}px`; hov.textContent = `${fmt(t)}${near ? " · " + label(cur!, near).title : ""}`;
+  /** Defilement automatique quand on glisse contre le bord d'une barre zoomee. */
+  const panTick = (now: number) => {
+    const ln = dragLane;
+    if (!dragging || !ln || !lastPE) { panRaf = 0; return; }
+    const g = geom(ln.el), view = ln.view(), dt = Math.min(0.05, (now - panAt) / 1000), x = lastPE.clientX, edge = 32; panAt = now;
+    const k = x < g.left + edge ? -(1 - (x - g.left) / edge) : x > g.left + g.width - edge ? 1 - (g.left + g.width - x) / edge : 0;
+    if (k && viewLen(view) < dur() - 0.01) {
+      const before = ln.view().a; ln.pan(clamp(k, -1.6, 1.6) * viewLen(view) * 0.5 * dt);
+      const moved = ln.view().a - before; if (moved) { anchor = { x: anchor.x, t: anchor.t + moved }; mv(lastPE); }
+    }
+    panRaf = requestAnimationFrame(panTick);
   };
-  tl.onpointerleave = () => { hov.hidden = true; };
-  tl.onpointerup = tl.onpointercancel = () => { dragging = false; dragMode = ""; };
-  tl.onwheel = e => { e.preventDefault(); zoomBy(e.deltaY < 0 ? 0.8 : 1.25, tAtX(e.clientX)); };
+  const bind = (ln: Lane) => {
+    const el = ln.el;
+    el.onpointerdown = e => {
+      if (e.button !== 0) return;
+      const tg = e.target as HTMLElement;
+      dragging = true; previewing = false; dragLane = ln; lastPE = e;
+      dragMode = tg.classList.contains("th") ? (tg.classList.contains("l") ? "in" : "out") : tg.classList.contains("tmv") && tIn !== null && tOut !== null ? "move" : "scrub";
+      const t0 = tAtXIn(ln, e.clientX);
+      if (dragMode === "move") { mvOff = t0 - tIn!; mvLen = tOut! - tIn!; } else if (dragMode === "in") mvOff = t0 - (tIn ?? 0); else if (dragMode === "out") mvOff = t0 - (tOut ?? dur());
+      fineOn = e.shiftKey && dragMode === "scrub";   // Maj au clic : on part du curseur actuel et on avance tout doucement
+      anchor = fineOn ? { x: e.clientX, t: v.currentTime } : { x: e.clientX, t: t0 }; lastT = anchor.t; lastX = e.clientX;
+      el.setPointerCapture(e.pointerId); el.classList.add("drag"); mv(e);
+      if (!panRaf) { panAt = performance.now(); panRaf = requestAnimationFrame(panTick); }
+    };
+    el.onpointermove = e => { if (dragging && dragLane === ln) { lastPE = e; mv(e); } else hoverAt(ln, e); };
+    el.onpointerleave = () => { if (!(dragging && dragLane === ln)) ln.hov.hidden = true; };
+    el.onpointerup = el.onpointercancel = () => {
+      if (dragLane !== ln) return;
+      dragging = false; dragMode = ""; dragLane = null; el.classList.remove("drag"); ln.hov.hidden = true; ui(pend ?? v.currentTime); schedLoupe();
+    };
+  };
+  bind(mainLane); bind(loupeLane);
+  const wheelNav = (e: WheelEvent) => { e.preventDefault(); const d = e.deltaX || e.deltaY; vw = panView(vw, (d / 600) * viewLen(vw), dur()); redraw(); };
+  tl.onwheel = e => { if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) wheelNav(e); else { e.preventDefault(); zoomBy(e.deltaY < 0 ? 0.8 : 1.25, tAtXIn(mainLane, e.clientX)); } };
+  const setLoupe = (n: number) => { loupeLen = n; lsSet("lpw", String(n)); $<HTMLSelectElement>("#lpw").value = String(n); lv = centerView(v.currentTime, n, dur()); schedLoupe(); };
+  loupeLane.el.onwheel = e => { e.preventDefault(); const i = LP_SIZES.indexOf(loupeLen); setLoupe(LP_SIZES[clamp(i + (e.deltaY < 0 ? -1 : 1), 0, LP_SIZES.length - 1)]); };
+  $<HTMLSelectElement>("#lpw").onchange = e => { setLoupe(Number((e.target as HTMLSelectElement).value)); (e.target as HTMLElement).blur(); };
   $("#zin").onclick = () => zoomBy(0.6, v.currentTime); $("#zout").onclick = () => zoomBy(1.6, v.currentTime);
   $("#zall").onclick = () => { vw = { a: 0, b: dur() }; redraw(); }; $("#zsel").onclick = zoomSel;
+  /* petite barre de defilement quand la timeline est zoomee */
+  {
+    const zov = $("#zov"); let zd = false, zoff = 0;
+    const at = (x: number) => { const g = geom(zov); return clamp((x - g.left) / g.width, 0, 1) * dur(); };
+    const to = (c: number) => { const l = viewLen(vw); vw = panView({ a: c - l / 2, b: c + l / 2 }, 0, dur()); redraw(); };
+    zov.onpointerdown = e => { zd = true; zov.setPointerCapture(e.pointerId); const t = at(e.clientX); zoff = t >= vw.a && t <= vw.b ? t - (vw.a + vw.b) / 2 : 0; to(t - zoff); };
+    zov.onpointermove = e => { if (zd) to(at(e.clientX) - zoff); };
+    zov.onpointerup = zov.onpointercancel = () => { zd = false; };
+  }
+  /* vue de precision et aimant */
+  const showLoupe = (on: boolean) => {
+    loupeOn = on; lsSet("loupe", on ? "1" : "0"); $("#lp").hidden = !on; $("#lpon").classList.toggle("on", on);
+    if (on) { lv = centerView(v.currentTime, loupeLen, dur()); uiL = ""; ui(); schedLoupe(); }
+  };
+  $("#lpon").onclick = () => showLoupe(!loupeOn); $("#lpx").onclick = () => showLoupe(false);
+  $("#mag").onclick = () => setMagnet(!magnet);
+  { const ro = new ResizeObserver(() => { if (cur) { redraw(); schedLoupe(); } }); ro.observe(tl); ro.observe(loupeLane.el); }   // fenetre, plein ecran ou panneau redimensionne : regle et reperes regroupes suivent la largeur
 
   /* plein ecran : controles masques apres 2,5 s d'inactivite */
   let idle = 0;
@@ -403,6 +503,7 @@ function openGame(g: Game) {
     nudge(w as "in" | "out", d === "f" ? 1 / FPS : d === "-f" ? -1 / FPS : Number(d));
   }));
   $("#setin").onclick = setIn; $("#setout").onclick = setOut;
+  $("#ci").onclick = setIn; $("#co").onclick = setOut; $("#cprev").onclick = startPreview; $("#cexp").onclick = () => void doExport();
   $("#goin").onclick = () => { if (tIn !== null) { v.pause(); v.currentTime = tIn; } };
   $("#goout").onclick = () => { if (tOut !== null) { v.pause(); v.currentTime = Math.max(0, tOut - 1 / FPS); } };
   $("#prev").onclick = startPreview;
@@ -431,7 +532,7 @@ function openGame(g: Game) {
     leaveReplay();
     openEditor(eg, { toast, back: () => openGame(g), changed: () => { refresh(); } }, at);
   };
-  drawMarks(); drawEvents(); drawTrim(); registerReplay();
+  drawMarks(); drawEvents(); drawTrim(); drawRuler(); drawZov(); registerReplay();
 }
 
 function pump() {
@@ -459,21 +560,15 @@ function jump(dir: 1 | -1) {
 }
 
 /* zoom de la timeline */
-function zoomBy(f: number, pivot: number) {
-  const len = vw.b - vw.a, nl = clamp(len * f, Math.min(5, dur()), dur());
-  const a = clamp(pivot - (pivot - vw.a) * (nl / len), 0, dur() - nl);
-  vw = { a, b: a + nl }; redraw();
-}
+function zoomBy(f: number, pivot: number) { vw = zoomView(vw, f, pivot, dur()); redraw(); }
 function zoomSel() {
   if (tIn === null || tOut === null) return toast("Place d'abord un début et une fin.");
-  const pad = Math.max(2, (tOut - tIn) * 0.25);
-  const a = clamp(tIn - pad, 0, dur()), b = clamp(tOut + pad, 0, dur());
-  vw = { a, b: Math.max(b, a + 1) }; redraw();
+  vw = fitView(tIn, tOut, dur(), 1); redraw();
 }
 function follow() {
   if (v.paused || vw.b - vw.a >= dur() - 0.01) return;
   const t = v.currentTime;
-  if (t < vw.a || t > vw.b) { const len = vw.b - vw.a, a = clamp(t - len * 0.15, 0, dur() - len); vw = { a, b: a + len }; redraw(); }
+  if (t < vw.a || t > vw.b) { vw = panView({ a: t - viewLen(vw) * 0.15, b: t - viewLen(vw) * 0.15 + viewLen(vw) }, 0, dur()); redraw(); }
 }
 
 /* points d'entree / sortie */
@@ -485,6 +580,9 @@ function nudge(w: "in" | "out", d: number) {
   else { tOut = clamp((tOut ?? v.currentTime) + d, (tIn ?? 0) + 0.05, dur()); v.currentTime = Math.max(0, tOut - 1 / FPS); }
   drawTrim();
 }
+function setMagnet(on: boolean) { magnet = on; lsSet("mag", on ? "1" : "0"); document.querySelector("#mag")?.classList.toggle("on", on); toast(on ? "Aimant activé : le curseur se cale sur les moments forts et les points début / fin" : "Aimant coupé : la barre est entièrement libre"); }
+function clearSel() { tIn = tOut = null; previewing = false; drawTrim(); }
+function togglePrecise() { document.querySelector<HTMLElement>(`[data-pm="${precise ? 0 : 1}"]`)?.click(); }
 /* ---- file de clips : plusieurs plages creees en une seule fois (tache de fond) ---- */
 const BATCH = "batch", CLIP = "clip";
 function addQueue() {
@@ -571,10 +669,50 @@ function selectAround(t: number, ev?: Ev, mode: RollMode = rollMode) {   // bout
 
 const tip = (e: Ev) => { const l = label(cur!, e); return `${l.title}${l.sub ? " · " + l.sub : ""} · ${fmt(e.video_time)}`; };
 
+/** Rangee des moments forts (au-dessus de la barre, qui reste libre) : les reperes trop proches sont regroupes (clic = zoom dessus). */
 function drawMarks() {
-  $("#marks").innerHTML = visible().filter(e => px(e.video_time) >= -0.01 && px(e.video_time) <= 1.01).map(e =>
-    `<button class="mk ${cat(e.kind)}${e.mine ? "" : " dim"}" style="left:${px(e.video_time) * 100}%" data-t="${e.video_time}" title="${esc(tip(e))}"></button>`).join("");
-  document.querySelectorAll<HTMLElement>(".mk").forEach(m => (m.onclick = () => { v.currentTime = Math.max(0, Number(m.dataset.t) - 3); }));
+  const tl = document.querySelector<HTMLElement>("#tl"), el = document.querySelector<HTMLElement>("#marks"); if (!tl || !el || !cur) return;
+  const evs = visible(), gs = groupMarks(evs.map(e => ({ t: e.video_time, mine: e.mine })), vw, tl.clientWidth || 800);
+  el.innerHTML = gs.map(g => {
+    const e0 = evs[g.idx[0]];
+    if (g.n === 1) return `<button class="mk ${cat(e0.kind)}${e0.mine ? "" : " dim"}" style="left:${g.frac * 100}%" data-t="${e0.video_time}" title="${esc(tip(e0))}"></button>`;
+    const first = g.idx.map(i => evs[i]).find(e => e.mine) ?? e0;
+    return `<button class="mk cl ${cat(first.kind)}${g.mine ? "" : " dim"}" style="left:${g.frac * 100}%" data-a="${g.t0}" data-b="${g.t1}" title="${g.n} moments (${fmt(g.t0)} → ${fmt(g.t1)}) · clique pour zoomer dessus">${g.n}</button>`;
+  }).join("");
+  el.querySelectorAll<HTMLElement>(".mk").forEach(m => (m.onclick = () => {
+    if (m.dataset.a && viewLen(vw) > 8.5) { vw = fitView(Number(m.dataset.a) - 3, Number(m.dataset.b) + 1, dur(), 8); redraw(); }
+    else v.currentTime = Math.max(0, Number(m.dataset.t ?? m.dataset.a) - 3);
+  }));
+}
+/** Graduations de la barre principale (temps lisible sans survoler). */
+function drawRuler() {
+  const el = document.querySelector<HTMLElement>("#rul"), tl = document.querySelector<HTMLElement>("#tl"); if (!el || !tl) return;
+  const { step, ticks } = rulerTicks(vw, tl.clientWidth || 800);
+  el.innerHTML = ticks.map(k => `<i${k.major ? ` class="M"` : ""} style="left:${fracOf(vw, k.t) * 100}%">${k.major ? `<b>${rulerLabel(k.t, step)}</b>` : ""}</i>`).join("");
+}
+/** Barre de defilement : visible seulement quand la timeline est zoomee. */
+function drawZov() {
+  const z = document.querySelector<HTMLElement>("#zov"); if (!z) return;
+  const full = viewLen(vw) >= dur() - 0.01; z.hidden = full; if (full) return;
+  const i = z.firstElementChild as HTMLElement; i.style.left = `${(vw.a / dur()) * 100}%`; i.style.width = `${(viewLen(vw) / dur()) * 100}%`;
+}
+/** Vue de precision : regle a l'image pres, moments forts, selection, autour du curseur. */
+function drawLoupe() {
+  const lpl = document.querySelector<HTMLElement>("#lpl"); if (!lpl || !cur || !loupeOn) return;
+  const { step, ticks } = rulerTicks(lv, lpl.clientWidth || 800, 70);
+  $("#lrul").innerHTML = ticks.map(k => `<i${k.major ? ` class="M"` : ""} style="left:${fracOf(lv, k.t) * 100}%">${k.major ? `<b>${rulerLabel(k.t, step)}</b>` : ""}</i>`).join("");
+  $("#lmk").innerHTML = visible().filter(e => e.video_time >= lv.a && e.video_time <= lv.b).map(e => `<i class="lm ${cat(e.kind)}${e.mine ? "" : " dim"}" style="left:${fracOf(lv, e.video_time) * 100}%" title="${esc(tip(e))}"></i>`).join("");
+  placeTrim($("#ltrim"), lv, lpl.clientWidth || 800);
+}
+/** Place la zone de selection (debut / fin) dans une barre ; les poignees s'adaptent a la largeur et disparaissent si leur bord est hors fenetre. */
+function placeTrim(el: HTMLElement, view: View, w: number) {
+  if (tIn === null && tOut === null) { el.style.display = "none"; return; }
+  const a = fracOf(view, tIn ?? 0), b = fracOf(view, tOut ?? dur());
+  if (b < 0 || a > 1) { el.style.display = "none"; return; }
+  const ca = clamp(a, 0, 1), cb = clamp(b, 0, 1);
+  el.style.display = "block"; el.style.left = `${ca * 100}%`; el.style.width = `${(cb - ca) * 100}%`;
+  el.style.setProperty("--hw", `${clamp(((cb - ca) * w) / 3, 4, 12)}px`);
+  el.classList.toggle("cut-l", a < 0); el.classList.toggle("cut-r", b > 1);
 }
 
 function drawEvents() {
@@ -621,15 +759,16 @@ function drawTrim() {
   if (document.activeElement !== fi) fi.value = tIn === null ? "" : fmtp(tIn);
   if (document.activeElement !== fo) fo.value = tOut === null ? "" : fmtp(tOut);
   $("#tdur").textContent = tIn !== null && tOut !== null ? `${(tOut - tIn).toFixed(2)} s` : "—";
-  if (tIn === null && tOut === null) { el.style.display = "none"; return; }
-  const a = px(tIn ?? 0), b = px(tOut ?? d);
-  el.style.display = "block"; el.style.left = `${a * 100}%`; el.style.width = `${(b - a) * 100}%`;
+  const cs = document.querySelector("#csel");
+  if (cs) cs.textContent = tIn !== null && tOut !== null && tOut > tIn ? `${fmtp(tIn)} → ${fmtp(tOut)} · ${(tOut - tIn).toFixed(2)} s` : tIn !== null ? `Début ${fmtp(tIn)} · place la fin (O)` : tOut !== null ? `Fin ${fmtp(tOut)} · place le début (I)` : "Pas de sélection : place un début (I) et une fin (O)";
+  placeTrim(el, vw, $("#tl").clientWidth || 800); void d;
+  schedLoupe();
 }
 
 async function doExport(a = tIn, b = tOut, edit = false) {
   if (!cur || a === null || b === null || b <= a) return toast("Place un début (I) et une fin (O) avant de créer le clip.");
   if (jobRunning(CLIP)) return;   // deja en cours : un clic de plus ne relance rien
-  const g = cur, name = autoName(a, b), btns = [...document.querySelectorAll<HTMLButtonElement>("#export, #expedit")];
+  const g = cur, name = autoName(a, b), btns = [...document.querySelectorAll<HTMLButtonElement>("#export, #expedit, #cexp")];
   btns.forEach(x => (x.disabled = true));
   jobStart(CLIP, precise ? "Clip précis en cours…" : "Clip en cours…", cancelClips);
   if (precise) toast("Export précis en cours…");
@@ -838,9 +977,11 @@ document.addEventListener("keydown", e => {
   if (e.altKey || ((e.ctrlKey || e.metaKey) && !e.key.startsWith("Arrow"))) return;   // Ctrl / Alt + lettre n'est jamais un raccourci du lecteur (Ctrl+Maj+P = palette)
   const k = e.key.toLowerCase();
   const setVol = (d: number) => { volume = clamp(volume + d, 0, 1); muted = false; save(); applyVolume(); };
+  const cs = e.ctrlKey || e.metaKey;
+  if (document.fullscreenElement) document.querySelector("#pc")?.dispatchEvent(new MouseEvent("mousemove"));   // plein ecran : une touche reaffiche les commandes
   if (k === " " || k === "k") { e.preventDefault(); togglePlay(); }
-  else if (k === "arrowleft") { e.preventDefault(); e.ctrlKey || e.metaKey ? seekBy(-30) : e.shiftKey ? step(-1) : seekBy(-5); }
-  else if (k === "arrowright") { e.preventDefault(); e.ctrlKey || e.metaKey ? seekBy(30) : e.shiftKey ? step(1) : seekBy(5); }
+  else if (k === "arrowleft") { e.preventDefault(); cs && e.shiftKey ? seekBy(-1) : cs ? seekBy(-30) : e.shiftKey ? step(-1) : seekBy(-5); }
+  else if (k === "arrowright") { e.preventDefault(); cs && e.shiftKey ? seekBy(1) : cs ? seekBy(30) : e.shiftKey ? step(1) : seekBy(5); }
   else if (k === "j") seekBy(-10);
   else if (k === "l") seekBy(10);
   else if (k === "arrowup") { e.preventDefault(); setVol(0.05); }
@@ -856,6 +997,8 @@ document.addEventListener("keydown", e => {
   else if (k === "p") startPreview();
   else if (k === "e") void doExport(tIn, tOut, e.shiftKey);
   else if (k === "q") addQueue();
+  else if (k === "v") document.querySelector<HTMLElement>("#lpon")?.click();
+  else if (k === "x") clearSel();
 });
 
 /* ---- Toast : delegue au centre d'activite (niveau, actions, historique). Signature d'origine conservee : toast(message, chemin?) ---- */
@@ -900,12 +1043,15 @@ function registerReplay() {
     { id: "r.b5", group: L, label: "Reculer de 5 s", keys: "←", run: () => seekBy(-5) }, { id: "r.f5", group: L, label: "Avancer de 5 s", keys: "→", run: () => seekBy(5) },
     { id: "r.b10", group: L, label: "Reculer de 10 s", keys: "J", run: () => seekBy(-10) }, { id: "r.f10", group: L, label: "Avancer de 10 s", keys: "L", run: () => seekBy(10) },
     { id: "r.b30", group: L, label: "Reculer de 30 s", keys: "Ctrl+←", run: () => seekBy(-30) }, { id: "r.f30", group: L, label: "Avancer de 30 s", keys: "Ctrl+→", run: () => seekBy(30) },
+    { id: "r.b1", group: L, label: "Reculer de 1 s", keys: "Ctrl+Maj+←", run: () => seekBy(-1) }, { id: "r.f1", group: L, label: "Avancer de 1 s", keys: "Ctrl+Maj+→", run: () => seekBy(1) },
     { id: "r.fb", group: L, label: "Image précédente", keys: "Maj+← · ,", run: () => step(-1) }, { id: "r.ff", group: L, label: "Image suivante", keys: "Maj+→ · ; · .", run: () => step(1) },
     { id: "r.vu", group: L, label: "Volume +", keys: "↑", run: () => { volume = clamp(volume + 0.05, 0, 1); muted = false; save(); applyVolume(); } },
     { id: "r.vd", group: L, label: "Volume −", keys: "↓", run: () => { volume = clamp(volume - 0.05, 0, 1); muted = false; save(); applyVolume(); } },
     { id: "r.mute", group: L, label: "Muet", keys: "M", run: toggleMute }, { id: "r.fs", group: L, label: "Plein écran", keys: "F", run: toggleFs },
     ...SPEEDS.map(speed),
     { id: "r.in", group: C, label: "Définir le début ici", keys: "I", run: setIn }, { id: "r.out", group: C, label: "Définir la fin ici", keys: "O", run: setOut },
+    { id: "r.clr", group: C, label: "Effacer le début et la fin", keys: "X", kw: "supprimer selection reinitialiser", when: () => tIn !== null || tOut !== null, run: clearSel },
+    { id: "r.goin", group: C, label: "Aller au début du clip", kw: "point entree", when: () => tIn !== null, run: click("#goin") }, { id: "r.goout", group: C, label: "Aller à la fin du clip", kw: "point sortie", when: () => tOut !== null, run: click("#goout") },
     { id: "r.prev", group: C, label: "Aperçu de la sélection", keys: "P", when: sel, run: startPreview },
     { id: "r.exp", group: C, label: "Créer le clip", keys: "E", kw: "exporter couper", when: sel, run: () => void doExport() },
     { id: "r.exped", group: C, label: "Créer le clip et l'éditer", keys: "Maj+E", kw: "exporter editeur 9:16 short", when: sel, run: () => void doExport(tIn, tOut, true) },
@@ -913,7 +1059,7 @@ function registerReplay() {
     { id: "r.qgo", group: C, label: "Créer les clips de la file", when: () => queue.length > 0, run: () => void runBatch(queue).then(ok => { if (ok) { queue = []; drawQueue(); } }) },
     { id: "r.qclr", group: C, label: "Vider la file de clips", when: () => queue.length > 0, run: () => { queue = []; drawQueue(); } },
     ...[10, 15, 30, 60].map((n): Cmd => ({ id: "r.len" + n, group: C, label: `Sélectionner ${n} s autour du curseur`, kw: "duree rapide", run: click(`[data-len="${n}"]`) })),
-    { id: "r.prec", group: C, label: "Découpe : basculer précis / rapide", kw: "image-clé reencodage", run: () => click(`[data-pm="${precise ? 0 : 1}"]`)() },
+    { id: "r.prec", group: C, label: "Découpe : basculer précis / rapide", kw: "image-clé reencodage", run: togglePrecise },
     { id: "r.loop", group: C, label: "Boucle de l'aperçu : activer / couper", run: click("#loopc") },
     { id: "r.vert", group: C, label: "Ouvrir dans l'éditeur 9:16", kw: "montage short tiktok", run: click("#vert") },
     { id: "r.nx", group: M, label: "Moment fort suivant", keys: "N", run: () => jump(1) }, { id: "r.pv", group: M, label: "Moment fort précédent", keys: "B", run: () => jump(-1) },
@@ -922,6 +1068,9 @@ function registerReplay() {
     ...CHIPS.map(([c, l]): Cmd => ({ id: "r.chip." + c, group: M, label: `Afficher / masquer : ${l}`, kw: "filtre", run: click(`.chip[data-c="${c}"]`) })),
     { id: "r.zall", group: Z, label: "Zoom : voir toute la partie", run: click("#zall") }, { id: "r.zsel", group: Z, label: "Zoom : sur la sélection", run: click("#zsel") },
     { id: "r.zin", group: Z, label: "Zoom avant", run: click("#zin") }, { id: "r.zout", group: Z, label: "Zoom arrière", run: click("#zout") },
+    { id: "r.lp", group: Z, label: "Vue précise (loupe sous la barre) : afficher / masquer", keys: "V", kw: "loupe image precision", run: click("#lpon") },
+    ...LP_SIZES.map((n): Cmd => ({ id: "r.lp" + n, group: Z, label: `Vue précise : ± ${n / 2} s`, kw: "loupe largeur", run: () => { const e = document.querySelector<HTMLSelectElement>("#lpw"); if (e) { e.value = String(n); e.dispatchEvent(new Event("change")); } } })),
+    { id: "r.mag", group: Z, label: "Aimant sur les moments forts : activer / couper", kw: "magnetisme snap", run: () => setMagnet(!magnet) },
     { id: "r.back", group: "Aller à", label: "Retour aux parties", run: click("#back") },
   ]);
 }

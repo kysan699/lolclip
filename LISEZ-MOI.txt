@@ -230,3 +230,71 @@ EDITEUR PLUS LISIBLE (toutes les fonctions sont conservees)
 - Barre d'outils de la timeline sur une seule ligne : Annuler / Retablir en icones, « Marqueur (M) » et « Detecter les pics audio » dans le menu « ⋯ ».
 - Theme clair : la barre du haut de l'editeur est lisible.
 
+======================================================================
+ V3.2 : LECTEUR DE REPLAY PRECIS (barre libre, vue de precision)
+======================================================================
+
+CE QUI NE VA PLUS : la barre se « verrouillait » sur les moments forts.
+- Les reperes de moments forts ont leur propre rangee, AU-DESSUS de la barre. La barre elle-meme est entierement libre : clique ou glisse
+  n'importe ou, meme pile sous un repere. Un clic sur un repere (dans sa rangee) saute 3 s avant le moment, comme avant.
+- Reperes trop proches : regroupes en une pastille avec le nombre de moments ; un clic dessus zoome pour les separer.
+- Un curseur blanc est toujours visible, avec une regle graduee (temps lisible sans survoler).
+
+VISER L'IMAGE EXACTE
+- « Vue precise » (touche V, ou bouton sous la barre) : une loupe autour du curseur, reglable (± 3 s / ± 10 s / ± 30 s, molette dessus).
+  Clique ou glisse dedans : 1 pixel = une fraction d'image. Les poignees Debut / Fin du clip se tirent aussi dedans, sans sauter.
+- Maj enfonce pendant une glisse (barre ou loupe) : mode precis, le curseur avance 10 fois moins vite. Maj + clic : on part du curseur actuel.
+- Molette sur la barre = zoom, Maj + molette = defiler, petite barre de defilement quand c'est zoome, defilement automatique en glissant contre le bord.
+- Aimant (bouton « Aimant », coupe par defaut) : le curseur se cale sur les moments forts et les points Debut / Fin. Alt l'inverse un instant.
+- Ctrl+Maj+← / → : ±1 s. X : efface le debut et la fin. Les poignees ne sautent plus sous le curseur (erreur jusqu'a 6 pixels avant).
+
+PLEIN ECRAN
+- Une rangee « Debut (I) · Fin (O) · selection · Rapide / Precis · Apercu · Creer le clip » apparait sous la barre : on cree le clip
+  sans quitter le plein ecran. Une touche reaffiche les commandes masquees.
+- Pour couper a l'image pres, choisis « Precis » (Rapide coupe sur l'image-cle la plus proche, a ~0,5 s pres).
+
+
+======================================================================
+ V3.3 : SORTS MIEUX CAPTURES (touches parasites ecartees + lecture des icones a l'ecran)
+======================================================================
+
+LE PROBLEME : l'app enregistre les TOUCHES pressees, pas les sorts lances. Riot ne donne ni les lancers de sorts ni les recharges.
+Des appuis qui ne lancent rien se retrouvaient donc dans la frise : montee de niveau d'un sort (Ctrl + Q/W/E/R), texte tape dans le chat,
+appuis pendant que tu es mort, appuis pendant la recharge.
+
+1. CE QUI EST ENREGISTRE (a partir de ta PROCHAINE partie)
+- Chaque appui garde ses circonstances : Ctrl enfonce, chat probablement ouvert (Entree ouvre le chat, Entree ou Echap ou clic le ferme).
+  Rien n'est supprime a l'enregistrement : c'est l'editeur qui decide, donc une erreur de detection se rattrape toujours.
+- Les anciennes parties restent lisibles et utilisables (elles n'ont simplement pas ces circonstances).
+
+2. CE QUI EST ECARTE AUTOMATIQUEMENT (onglet Actions > « Lancers reels » ou « Strict »)
+- Ctrl + sort = montee de niveau (parties enregistrees avec cette version).
+- Touche pressee chat ouvert (parties enregistrees avec cette version).
+- Touche pressee pendant que tu es mort (deduit de l'historique de ta vie, qui tombe a 0, et de tes morts : parties qui ont cet historique ;
+  hypothese pas encore verifiee sur une vraie partie).
+- Appui pendant la recharge, double appui, sort pas encore appris (comme avant).
+Le panneau indique combien d'appuis ont ete ecartes et POURQUOI. « Tous les appuis » ne filtre rien. Un appui ecarte a tort :
+clic droit sur le bloc grise > « Compter comme un lancer » (ce choix passe toujours devant les filtres).
+
+3. LECTURE DES SORTS A L'ECRAN (BETA, facultative) : onglet Actions > « Lecture des sorts a l'ecran »
+Le jeu sait quand un sort part : son icone dans ta barre de sorts s'assombrit et reste sombre pendant la recharge. L'app peut lire ca dans
+ta video, pour savoir ce qui est vraiment parti.
+- UNE SEULE FOIS : « Calibrer ». Une image de ta video s'affiche, choisis un moment ou tes sorts sont disponibles (icones claires), puis clique le
+  CENTRE des icones Q, W, E, R (D et F facultatifs). Les carres turquoise doivent tomber DANS les icones. Valide : l'analyse de la partie demarre.
+- Pour les autres parties : « Analyser cette partie » (quelques secondes a quelques dizaines de secondes, bouton Annuler possible).
+  Le resultat est garde : pas besoin de recommencer a la reouverture.
+- Une icone qui s'assombrit juste apres l'appui = lancer confirme (et l'instant exact du lancer est utilise dans la frise).
+  Une icone deja sombre quand tu appuies = sort en recharge, appui ecarte.
+- Case « Utiliser la lecture a l'ecran » : coupe / remet sans refaire l'analyse. Le panneau liste, touche par touche, ce qui a ete lu.
+- SECURITE : une touche n'est utilisee que si sa lecture a l'air bonne (assez de lancers vus, icone qui reagit vraiment aux appuis). Sinon le
+  panneau dit « non lu » avec la raison, et cette touche retombe sur le calcul de recharge habituel. Un mauvais calibrage ne peut donc
+  pas degrader la frise : au pire il ne sert a rien.
+- Quand plusieurs icones s'assombrissent en meme temps (etourdissement, mort, silence), ce n'est jamais compte comme un lancer.
+- Sorts a reactivation (Sylas E, Lee Sin Q/W/E, Aatrox Q...) : ils gardent leur logique de phases, l'ecran n'est pas utilise pour eux.
+- La video n'est jamais modifiee. Si ton HUD est tres different (echelle, autre format de video), refais le calibrage.
+
+CE QUI A ETE TESTE (bac a sable Linux) : toute la logique (filtres, lecture des icones sur des images SIMULEES, interface, memoire, annulation,
+erreurs), l'extraction des icones avec le vrai ffmpeg sur une video de test, et les tests Rust du projet.
+CE QUI N'A PAS PU ETRE TESTE : une vraie partie sur Windows, la lecture sur de VRAIES images de League (la lecture des icones est donc une BETA :
+la precision depend de ton HUD, regarde le panneau qui dit ce qui a ete lu), l'enregistrement des touches Ctrl / chat sur Windows.
+Si une touche est mal lue : « Recalibrer », ou decoche « Utiliser la lecture a l'ecran » (retour exact au comportement precedent).

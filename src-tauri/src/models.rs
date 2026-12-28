@@ -74,8 +74,15 @@ pub struct GameLite {
 }
 
 /// Touche de jeu pressee (Q W E R D F A 1-7, clic droit "RC"), temps = temps video.
+/// `x` = circonstances de l'appui (bits, 0 = normal) : voir `INPUT_CTRL` et `INPUT_CHAT`. Absent des anciennes parties.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub struct InputEv { pub t: f64, pub k: String }
+pub struct InputEv { pub t: f64, pub k: String, #[serde(default, skip_serializing_if = "is_zero")] pub x: u8 }
+
+/// Ctrl enfonce : Ctrl+Q/W/E/R est la montee de niveau d'un sort, pas un lancer.
+pub const INPUT_CTRL: u8 = 1;
+/// Chat probablement ouvert (Entree) : la lettre est du texte tape, pas un sort.
+pub const INPUT_CHAT: u8 = 2;
+fn is_zero(x: &u8) -> bool { *x == 0 }
 
 /// Rangs des sorts (0 = pas encore appris) et hate de competence du joueur, releves quand ils changent : permet de savoir
 /// si une pression de touche a pu lancer un sort (recharge exacte) au lieu de la compter a tort.
