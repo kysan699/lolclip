@@ -11,6 +11,10 @@ import { prefs, setSize } from "./prefs";
 import { Zf, Sp, clampZf, clampSp, zoomRect, spotRadii } from "./focus";
 import { clampTrd, canTransition, trState, TR_ESSENTIAL, TR_MAX } from "./transition";
 import { registerCmds, unregisterCmds, type Cmd } from "./cmd";
+import swordUrl from "./assets/sword.png";
+import { assignPhases, iconCandidates, phaseCount, phaseLabel, recastOf } from "./spells";
+import { allPresets, applyMontage, captureStyle, getAuto, TR_MIXED, type MEnv, type MEvent, type MontagePreset, type MState } from "./montage";
+import { panelMontage, resetMontageUi, type MHost } from "./montageui";
 
 export interface EdGame extends LGame {
   title?: string | null;
@@ -30,15 +34,17 @@ interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "
 /** Categories de la frise d'actions (filtres). */
 type ActCat = "spell" | "aa" | "item" | "clutch" | "event";
 /** Une action de la partie (temps = temps VIDEO source). */
-interface Act { id: string; cat: ActCat; key: string; label: string; name: string; icon: string; glyph: string; t: number; est?: boolean }
+interface Act { id: string; cat: ActCat; key: string; label: string; name: string; icon: string; glyph: string; t: number; est?: boolean;
+  /** Sorts a phases (ex. Sylas E1 / E2) : phase deduite des touches (0 = lancement) et icone de chaque phase disponible. */
+  ph?: number; icons?: string[] }
 /** Retouches de l'utilisateur sur une action : decalage du debut (s), duree d'affichage (s), suppression. */
-interface ActEdit { ds?: number; len?: number; del?: boolean }
+interface ActEdit { ds?: number; len?: number; del?: boolean; ph?: number }
 /** Action placee sur la timeline de sortie (apres coupes, vitesse et retouches). */
 interface KAct extends Act { T: number; len: number }
 /** Une apparition d'icone : glisse de (x0,y0) vers (x1,y1) (centre de la carte, pixels de SORTIE). */
 interface KInst { col: string; chev: number; cs: number; key: string; icon: string; glyph: string; ts: number; te: number; slide: number; fi: number; fo: number; x0: number; y0: number; x1: number; y1: number; S: number; cardH: number }
 interface Preset { name: string; layout: Layout; A: Box; B: Box; pipTop: boolean; pipRatio: number; asp?: string; rects?: Record<"gameplay" | "background", { x: number; y: number; w: number; h: number }>; bgCrop?: Box; blurSigma?: number }
-interface Txt { off?: boolean; t: string; x: number; y: number; s: number; e: number; size: number; color: string }
+interface Txt { off?: boolean; tag?: string; t: string; x: number; y: number; s: number; e: number; size: number; color: string }
 interface Stk { off?: boolean; emoji: string; x: number; y: number; size: number; s: number; e: number }
 interface Style { font: string; size: number; color: string; hl: string; outline: string; outlineW: number; shadow: number; anim: "none" | "word" | "highlight"; pos: number }
 type Layout = "center" | "blur" | "split";
@@ -61,8 +67,8 @@ const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu enc
   ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
 const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
 const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
-const TABTIP: Record<string, string> = { seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", kb: "Actions : overlay des sorts, objets et touches", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
-const TABS: [string, string][] = [["seq", "Séquences"], ["layout", "Cadrage"], ["fx", "Effets"], ["media", "Médias"], ["text", "Texte"], ["kb", "Actions"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
+const TABTIP: Record<string, string> = { pre: "Presets : un clic applique toute une recette de montage (découpe, effets, transitions…)", seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", kb: "Actions : overlay des sorts, objets et touches", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
+const TABS: [string, string][] = [["pre", "⚡ Presets"], ["seq", "Séquences"], ["layout", "Cadrage"], ["fx", "Effets"], ["media", "Médias"], ["text", "Texte"], ["kb", "Actions"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
 const VEXT = ["mp4", "mov", "webm", "mkv", "m4v"], AEXT = ["mp3", "wav", "ogg", "m4a", "aac", "flac"];
 
 let cpFn: (() => void) | null = null, alive = false, g: EdGame, ctx: Ctx, v: HTMLVideoElement, cv: CanvasRenderingContext2D, tc: CanvasRenderingContext2D, fxc: CanvasRenderingContext2D, fxg: CanvasRenderingContext2D, bg: CanvasRenderingContext2D, cvEl: HTMLCanvasElement;
@@ -145,16 +151,40 @@ async function ensureKbData() {
     const j = await (await fetch(`https://ddragon.leagueoflegends.com/cdn/${ddv}/data/en_US/champion/${id}.json`)).json();
     champSp = (j.data?.[id]?.spells ?? []).map((sp: { image: { full: string } }) => sp.image.full);
   } catch { /* hors ligne : les cartes affichent la touche sans icone */ }
+  try {   // icones de reactivation (Sylas E2…) : on ne garde que celles qui existent vraiment
+    const base = ddv ? "https://ddragon.leagueoflegends.com/cdn/" + ddv : "", cid = champId0(), urls: string[] = [];
+    for (const k of "QWER") { const n = phaseCount(recastOf(cid, k)); for (let ph = 1; ph < n; ph++) urls.push(...iconCandidates(cid, k, ph, base)); }
+    await probeIcons(urls);
+  } catch { /* icone de base conservee */ }
   try {
     const j = await (await fetch(`https://ddragon.leagueoflegends.com/cdn/${ddv}/data/fr_FR/item.json`)).json();
     itemNames = Object.fromEntries(Object.entries(j.data ?? {}).map(([k, x]) => [Number(k), (x as { name: string }).name]));
   } catch { /* noms de secours integres */ }
   actsCache = null; kbCache = null; dirty = true; drawMaster(); if (tab === "kb") renderPanel();
 }
+/** Icone interne (embarquee dans l'application ET dans l'export) : l'epee des auto-attaques. Jamais telechargee. */
+const SWORD_ID = "lolclip://icon/sword";
+/** Adresse reelle d'une icone : les icones internes pointent vers le fichier embarque, les autres sont des adresses web. */
+const iconSrc = (url: string) => (url === SWORD_ID ? swordUrl : url);
 function getImg(url: string): HTMLImageElement {
   let im = imgs.get(url);
-  if (!im) { im = new Image(); im.onload = () => { dirty = true; }; im.src = url; imgs.set(url, im); }
+  if (!im) { im = new Image(); im.onload = () => { dirty = true; }; im.src = iconSrc(url); imgs.set(url, im); }
   return im;
+}
+/** Icones de reactivation verifiees (charge OK) : seules celles-ci sont utilisees, donc jamais d'image cassee ni a l'ecran ni dans l'export. */
+const iconOk = new Map<string, boolean>();
+function probeIcons(urls: string[]): Promise<void> {
+  const todo = [...new Set(urls)].filter(u => !iconOk.has(u));
+  return Promise.all(todo.map(u => new Promise<void>(res => {
+    const im = new Image(), done = (ok: boolean) => { iconOk.set(u, ok); res(); };
+    im.onload = () => done(im.naturalWidth > 0); im.onerror = () => done(false); window.setTimeout(() => { if (!iconOk.has(u)) done(false); }, 6000); im.src = u;
+  }))).then(() => undefined);
+}
+const champId0 = () => g.loadout?.champion_id || champKey(g.champion);
+/** Icone d'une phase de sort : la 1re adresse verifiee, sinon celle de base. */
+function phaseIcon(key: string, ph: number, base: string): string {
+  if (ph < 1) return base;
+  return iconCandidates(champId0(), key, ph, ddv ? "https://ddragon.leagueoflegends.com/cdn/" + ddv : "").find(u => iconOk.get(u)) ?? base;
 }
 /* ---- objets : activables (touche 1-7) et « clutch » (declenchement passif estime) ---- */
 /** Consommables et balises : pas des objets de combat, ignores dans la categorie « Objets activables ». */
@@ -180,7 +210,7 @@ function kbIcon(key: string, t: number): { url: string; glyph: string; skip?: bo
     if (!it || !it.id) return { url: "", glyph: key, skip: true };   // emplacement vide : la touche ne fait rien
     return { url: itemUrl(it.id), glyph: key, item: it.id };
   }
-  if (key === "A" || key === "RC") { const cid = lo?.champion_id || champKey(g.champion); return { url: ddv && cid ? `${base}/img/champion/${cid}.png` : "", glyph: key === "A" ? "AA" : "RC" }; }
+  if (key === "A" || key === "RC") return { url: SWORD_ID, glyph: key === "A" ? "AA" : "RC" };   // auto-attaque : l'epee de l'application
   return { url: "", glyph: key };
 }
 /** Declenchements d'objets « clutch » ESTIMES a partir de la vie du joueur (Riot n'expose pas ces procs) :
@@ -203,11 +233,14 @@ function detectClutch(): Act[] {
 /** Toutes les actions de la partie (sorts, auto-attaques, objets activables, objets clutch, evenements), temps video. */
 function getActs(): Act[] {
   if (actsCache) return actsCache;
-  const out: Act[] = [];
-  for (const e of g.inputs ?? []) {
-    const ic = kbIcon(e.k, e.t); if (ic.skip) continue;
+  const out: Act[] = [], inputs = g.inputs ?? [], phs = assignPhases(inputs, champId0());
+  for (let n = 0; n < inputs.length; n++) {
+    const e = inputs[n], ic = kbIcon(e.k, e.t); if (ic.skip) continue;
     const mk = (cat: ActCat, label: string, name: string): Act => ({ id: `${cat}:${e.k}:${e.t.toFixed(2)}`, cat, key: e.k, label, name, icon: ic.url, glyph: ic.glyph, t: e.t });
-    if (e.k.length === 1 && "QWERDF".includes(e.k)) out.push(mk("spell", e.k, e.k === "D" || e.k === "F" ? `Sort d'invocateur (${e.k})` : `Sort ${e.k}`));
+    if (e.k.length === 1 && "QWER".includes(e.k) && recastOf(champId0(), e.k)) {   // sort a phases : une icone par phase, la phase est deduite des touches
+      const np = phaseCount(recastOf(champId0(), e.k)), icons = Array.from({ length: np }, (_, ph) => phaseIcon(e.k, ph, ic.url)), ph = Math.min(phs[n], np - 1);
+      out.push({ ...mk("spell", phaseLabel(e.k, ph), ph ? `Sort ${e.k} (réactivation ${ph + 1})` : `Sort ${e.k}`), icon: icons[ph], ph, icons });
+    } else if (e.k.length === 1 && "QWERDF".includes(e.k)) out.push(mk("spell", e.k, e.k === "D" || e.k === "F" ? `Sort d'invocateur (${e.k})` : `Sort ${e.k}`));
     else if (e.k === "A") out.push(mk("aa", "AA", "Attaque-déplacement (touche A)"));
     else if (e.k === "RC") out.push(mk("aa", "RC", "Clic droit"));
     else if (/^[1-7]$/.test(e.k) && ic.item && !ITEM_NOISE.has(ic.item)) out.push(mk("item", e.k, `${itemName(ic.item)} (touche ${e.k})`));
@@ -219,10 +252,13 @@ function getActs(): Act[] {
 /** Actions visibles (filtres, suppressions) placees dans le temps de SORTIE : suivent coupes et vitesse, plus les retouches. `overlay` exclut les evenements. */
 function kbActions(overlay = true): KAct[] {
   const out: KAct[] = [];
-  for (const a of getActs()) {
+  for (let a of getActs()) {
     if (!kb.cats[a.cat] || (overlay && a.cat === "event") || (a.cat === "aa" && a.key === "RC" && !kb.rc)) continue;
     const ed = actEd[a.id]; if (ed?.del) continue;
     const k = segs.findIndex(sg => a.t >= sg.s && a.t < sg.e); if (k < 0) continue;
+    if (a.icons && ed?.ph !== undefined && ed.ph !== a.ph) {   // phase corrigee a la main (clic droit) : icone, libelle et nom suivent
+      const ph = clamp(Math.round(ed.ph), 0, a.icons.length - 1); a = { ...a, ph, icon: a.icons[ph], label: phaseLabel(a.key, ph), name: ph ? `Sort ${a.key} (réactivation ${ph + 1})` : `Sort ${a.key}` };
+    }
     out.push({ ...a, T: Math.max(0, starts[k] + (a.t - segs[k].s) / segs[k].speed + (ed?.ds ?? 0)), len: Math.max(0.3, ed?.len ?? kb.dur) });
   }
   return out.sort((x, y) => x.T - y.T);
@@ -235,8 +271,8 @@ function deleteActs() {
   for (const id of actSel) (actEd[id] ??= {}).del = true;
   actSel = new Set(); actsTouched(); ctx.toast(`${n} action${n > 1 ? "s" : ""} supprimée${n > 1 ? "s" : ""} (restaurables dans l'onglet Actions)`);
 }
-/** Couleurs des bordures : sorts classiques cyan, sorts d'invocateur dore, auto-attaques blanc argent, objets vert, clutch rose. */
-const KC = { spell: "#4fd8ff", summ: "#ffc83d", aa: "#e3eaf5", item: "#6df0a9", clutch: "#f472b6" };
+/** Couleurs des bordures : sorts classiques cyan, sorts d'invocateur dore, auto-attaques rouge (epee), objets vert, clutch rose. */
+const KC = { spell: "#4fd8ff", summ: "#ffc83d", aa: "#e8624f", item: "#6df0a9", clutch: "#f472b6" };
 const actCol = (a: Act) => (a.cat === "spell" ? (a.key === "D" || a.key === "F" ? KC.summ : KC.spell) : a.cat === "aa" ? KC.aa : a.cat === "item" ? KC.item : a.cat === "clutch" ? KC.clutch : KC.spell);
 const kbBd = (S: number) => Math.max(2, S * 0.05), kbRad = (S: number) => S * 0.2;
 /** Largeur du badge de touche (estimee, identique a l'apercu et a l'export). */
@@ -300,7 +336,7 @@ function drawKbDemo() {
   const G = kbGeom(), f = W / OW, keys = ["Q", "W", "E", "R", "D", "F", "A", "1"];
   for (let j = 0; j < G.N; j++) {
     const x = G.horiz ? kb.x * OW + ((G.N - 1) / 2 - j) * G.pitch : kb.x * OW, y = G.horiz ? kb.y * OH : kb.y * OH + ((G.N - 1) / 2 - j) * G.pitch, key = keys[(G.N - 1 - j) % keys.length];
-    paintCard(cv, x * f, y * f, { col: key === "D" || key === "F" ? KC.summ : key === "A" ? KC.aa : KC.spell, chev: j > 0 ? 2 : 0, cs: G.cs, key, icon: "", glyph: key, ts: 0, te: 0, slide: 0, fi: 0, fo: 0, x0: x, y0: y, x1: x, y1: y, S: G.S, cardH: G.cardH }, kb.opacity * 0.55, f);
+    paintCard(cv, x * f, y * f, { col: key === "D" || key === "F" ? KC.summ : key === "A" ? KC.aa : KC.spell, chev: j > 0 ? 2 : 0, cs: G.cs, key, icon: key === "A" ? SWORD_ID : "", glyph: key, ts: 0, te: 0, slide: 0, fi: 0, fo: 0, x0: x, y0: y, x1: x, y1: y, S: G.S, cardH: G.cardH }, kb.opacity * 0.55, f);
   }
   cv.save(); cv.font = `${Math.max(10, 11 * f * 2)}px "Segoe UI"`; cv.textAlign = "center"; cv.textBaseline = "top"; cv.fillStyle = "rgba(255,255,255,.75)"; cv.shadowColor = "#000"; cv.shadowBlur = 4;
   cv.fillText("Aperçu — aucune touche enregistrée pour cette partie", kb.x * W, Math.min(H - 16, (kb.y * OH + G.bh / 2) * f + 6)); cv.restore();
@@ -384,7 +420,7 @@ async function loadWave() {
 /* ================= effets : camera, transitions rapides, VFX (piste « Effets ») ================= */
 type FxKind = "punch" | "zin" | "zout" | "shake" | "flash" | "dip" | "vig" | "bars" | "mblur" | "glitch";
 /** Effet place sur la timeline de SORTIE (comme un calque d'ajustement) : `a` = intensite propre a l'effet. */
-interface Fx { off?: boolean; kind: FxKind; s: number; e: number; a: number }
+interface Fx { off?: boolean; tag?: string; kind: FxKind; s: number; e: number; a: number }
 interface FxDef { name: string; ico: string; len: number; a: number; lo: number; hi: number; step: number; param: string; fmt: (a: number) => string; col: string }
 const pct = (a: number) => `${Math.round(a * 100)} %`;
 const FXD: Record<FxKind, FxDef> = {
@@ -717,6 +753,8 @@ function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
     const n = actSel.size, A0 = kbActions(false).find(a => a.id === id);
     return contextMenu(e, [
       { label: "Centrer la timeline sur cette action", disabled: !A0, run: () => { if (A0) { seekOut(A0.T); centerView(A0.T); } } },
+      ...(A0?.icons && A0.icons.length > 1 ? [{ sep: true, label: "" }, ...A0.icons.map((_, ph) => ({ label: `Sort ${A0.key} : ${phaseLabel(A0.key, ph)}${ph ? " (réactivation)" : " (lancement)"}${A0.ph === ph ? "  ✓" : ""}`,
+        run: () => { for (const x of actSel) { const t0 = getActs().find(a => a.id === x); if (t0?.icons && t0.key === A0.key) (actEd[x] ??= {}).ph = ph; } actsTouched(); } }))] : []),
       { label: "Découper ±3 s autour (clip)", disabled: !A0 || isLocked("seg"), run: () => { if (A0) clipAround(A0.T, A0.len); } },
       { sep: true, label: "" },
       { label: n > 1 ? `Supprimer ${n} actions` : "Supprimer l'action", hint: "Suppr", danger: true, run: deleteActs },
@@ -1153,7 +1191,7 @@ function bindGizmo() {
 
 /* ================= ouverture / fermeture ================= */
 export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null = null) {
-  closeEditor(); restoreNext = restore;
+  closeEditor(); restoreNext = restore; resetMontageUi();
   g = game; ctx = c; alive = true; layout = "blur"; active = "A"; tab = "seq"; tool = "sel"; tz = 1; rects = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, background: { x: 0, y: 0, w: 1, h: 1 } }; bgCrop = { x: 0, y: 0, w: 1, h: 1 }; blurSigma = 5; cropMode = false; layerLock = { gameplay: true, background: true }; selectedLayer = "gameplay";
   peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true; fxs = []; wave = null; loadActEd(); loadFx(); loadTrk(); void loadWave(); kbSel = false;
   try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
@@ -1174,7 +1212,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   <div class="ed" id="ed">
     <header class="edbar">
       <button class="back" id="eback" title="Retour : ferme l'éditeur">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.title || g.champion)}</small><span class="sp"></span>
-      ${indicator("ed")}<button class="btn s" id="ever" title="Versions du montage : points de sauvegarde, aperçu, restauration">Versions</button>
+      ${indicator("ed")}<button class="btn s" id="emont" title="Presets de montage : applique une recette en un clic" aria-haspopup="menu">⚡ Presets ▾</button><button class="btn s" id="ever" title="Versions du montage : points de sauvegarde, aperçu, restauration">Versions</button>
       <div class="prog" id="eprog" hidden><div id="ebar"></div><span id="epct">0 %</span><button class="btn s" id="ecan">Annuler</button></div>
       <button class="btn pri" id="eexp" title="Exporter le Short en MP4 (60 fps)">Exporter</button>
     </header>
@@ -1230,6 +1268,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
     if (!g.duration) { g.duration = v.duration; const s0b = clamp(segs[0].s, 0, Math.max(0, g.duration - 3)); segs[0].s = s0b; segs[0].e = Math.min(g.duration, s0b + 30); }
     resetBoxes(); loadComposition(); buildBoxes(); lay(); layoutSource(); layoutMonitor(); seekOut(0); update(); histReset();
     if (restoreNext) { const r = restoreNext; restoreNext = null; if (applyProject(r)) ctx.toast("Brouillon restauré"); else ctx.toast("Brouillon illisible : ignoré"); }
+    else { const ap = allPresets().find(x => x.id === getAuto()); if (ap) runMontage({ ...ap, export: false }); }   // preset choisi « a l'ouverture » (jamais d'export automatique)
   };
   v.onseeked = () => { dirty = true; if (seekPend !== null) { const t = seekPend; seekPend = null; v.currentTime = t; } };
   v.onplay = () => { $("#eplay").textContent = "Pause"; };
@@ -1248,6 +1287,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
 
   $("#eback").onclick = () => { closeEditor(); ctx.back(); };
   $("#ever").onclick = () => void versionsDrawer();
+  $("#emont").onclick = e => { const r = (e.currentTarget as HTMLElement).getBoundingClientRect(); montMenu({ clientX: r.left, clientY: r.bottom + 4, preventDefault() { /* menu ouvert au bouton */ } } as unknown as MouseEvent); };
   clearInterval(autoSnapT); autoKey = "";
   autoSnapT = window.setInterval(() => { const j = projectJson(); if (j && j !== autoKey && !prevBak) { autoKey = j; void snapNow("auto", "Auto " + new Date().toLocaleTimeString(), j).catch(() => {}); } }, 300000);
   $("#eplay").onclick = togglePlay; v.onclick = togglePlay; $("#pfs").onclick = togglePreviewFs;
@@ -1282,7 +1322,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   registerEditorCmds();
   raf = requestAnimationFrame(tick);
 }
-const SWORD = `<svg class="swd" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 17.5 3 6V3h3l11.5 11.5"/><path d="m13 19 6-6"/><path d="m16 16 4 4"/><path d="m19 21 2-2"/></svg>`;
+const SWORD = `<img class="swd" src="${swordUrl}" alt="Auto-attaque" draggable="false">`;
 const SVGI = (d: string) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="${d}"/></svg>`;
 
 // editeur hors de vue (fenetre reduite / onglet masque) : tout est mis en pause (video, incrustations, sons additionnels)
@@ -1497,6 +1537,8 @@ function registerEditorCmds() {
     ...Object.keys(ASP).map((a): Cmd => ({ id: "f." + a, group: "Format", label: `Format de sortie ${a}`, kw: "ratio aspect", run: () => { const sl = document.querySelector<HTMLSelectElement>("#asp"); if (sl) sl.value = a; setAspect(a); } })),
     ...TABS.map(([k, l]): Cmd => ({ id: "t." + k, group: "Panneau", label: `Panneau : ${l}`, run: click(`#tabs [data-t="${k}"]`) })),
     ...PRESET_GROUPS.flatMap(([, gn, items]) => items.map((it): Cmd => ({ id: "x." + it.id, group: gn, label: it.name, kw: `${it.sub} effet preset`, run: () => applyFxPreset(it.id) }))),
+    ...allPresets().map((p): Cmd => ({ id: "m." + p.id, group: "Presets de montage", label: `Preset de montage : ${p.name}`, kw: `montage automatique recette ${p.desc}`, run: () => runMontage(p) })),
+    { id: "m.cap", group: "Presets de montage", label: "Enregistrer mon montage actuel comme preset", kw: "capturer style recette", run: () => { tab = "pre"; resetMontageUi(); renderPanel(); document.querySelector<HTMLElement>("#mcap")?.click(); } },
   ];
   registerCmds("editor", list);
 }
@@ -1821,7 +1863,7 @@ function drawMaster() {
   const lanes = A2.map(g => { let l = laneEnd.findIndex(en => en <= g.T + 0.001); if (l < 0) { l = laneEnd.length; laneEnd.push(0); } laneEnd[l] = g.first.T + g.first.len; return Math.min(l, 3); });
   const actH = Math.max(1, Math.min(4, laneEnd.length)) * LH + 6;
   const actsHtml = A2.map((g, i) => { const a = g.first, n = g.items.length; if (!inV(g.T, g.end)) return ""; const sword = a.cat === "aa";
-    return `<div class="blk act c-${a.cat}${sword ? " sword" : ""}${n > 1 ? " grp" : ""}${actSel.has(a.id) ? " sel" : ""}${a.est ? " est" : ""}" data-k="act" data-id="${esc(a.id)}"${n > 1 ? ` data-ids="${esc(g.items.map(x => x.id).join("|"))}"` : ""} title="${esc(grpTitle(g, fmt1))}${a.est ? " (estimé)" : ""}" style="left:${pc(g.T)}%;width:${Math.max(sword ? 0 : 0.8, pc(n > 1 ? g.end - g.T : a.len))}%;top:${lanes[i] * LH + 3}px;height:${LH - 2}px"><i class="rl"></i>${sword ? SWORD : a.icon ? `<img src="${esc(a.icon)}" alt="">` : a.glyph !== a.label ? `<em>${esc(a.glyph)}</em>` : ""}${sword ? "" : `<span>${esc(a.label)}</span>`}${n > 1 ? `<u>×${n}</u>` : ""}<i class="rz"></i></div>`; }).join("");
+    return `<div class="blk act c-${a.cat}${sword ? " sword" : ""}${n > 1 ? " grp" : ""}${actSel.has(a.id) ? " sel" : ""}${a.est ? " est" : ""}" data-k="act" data-id="${esc(a.id)}"${n > 1 ? ` data-ids="${esc(g.items.map(x => x.id).join("|"))}"` : ""} title="${esc(grpTitle(g, fmt1))}${a.est ? " (estimé)" : ""}" style="left:${pc(g.T)}%;width:${Math.max(sword ? 0 : 0.8, pc(n > 1 ? g.end - g.T : a.len))}%;top:${lanes[i] * LH + 3}px;height:${LH - 2}px"><i class="rl"></i>${sword ? SWORD : a.icon ? `<img src="${esc(iconSrc(a.icon))}" alt="">` : a.glyph !== a.label ? `<em>${esc(a.glyph)}</em>` : ""}${sword ? "" : `<span>${esc(a.label)}</span>`}${n > 1 ? `<u>×${n}</u>` : ""}<i class="rz"></i></div>`; }).join("");
   const fxLaneEnd: number[] = [], fxLane: number[] = [];   // effets qui se chevauchent : empiles sur plusieurs couloirs
   fxs.map((f, i) => [f, i] as const).sort((x, y) => x[0].s - y[0].s).forEach(([f, i]) => { let l = fxLaneEnd.findIndex(en => en <= f.s + 0.001); if (l < 0) { l = fxLaneEnd.length; fxLaneEnd.push(0); } fxLaneEnd[l] = f.e; fxLane[i] = Math.min(l, 2); });
   const fxH = Math.max(1, Math.min(3, fxLaneEnd.length)) * 26 + 4;
@@ -2161,13 +2203,47 @@ function applyPreset(p: Preset) {
   buildBoxes(); renderPanel(); dirty = true;
 }
 
+/* ================= presets de montage : un clic = recette complete ================= */
+const montEnv = (): MEnv => ({
+  events: g.events as unknown as MEvent[], duration: dur(), champion: g.champion, maxTotal: MAXT, maxSegs: 30,
+  labelOf: e => label(g, e as never).title, fxDef: k => (k in FXD ? FXD[k as FxKind] : null), transOk: k => TRANS.some(t => t[0] === k),
+});
+const montState = (): MState => ({ segs: structuredClone(segs), fxs: structuredClone(fxs), txts: structuredClone(txts), aspect: asp, layout, kb: { on: kb.on, scale: kb.scale } });
+function setLayoutTo(l: Layout) { layout = l; active = "A"; resetBoxes(); selectedLayer = layout === "blur" ? "gameplay" : null; buildBoxes(); saveComposition(); dirty = true; }
+/** Applique un preset de montage : un seul pas d'annulation (Ctrl+Z), version de securite « Avant preset », puis resume. */
+function runMontage(p: MontagePreset) {
+  if (!alive || exporting) return;
+  if (p.cut.on && isLocked("seg")) return ctx.toast("La piste Vidéo est verrouillée : déverrouille-la pour appliquer ce preset.");
+  v.pause(); checkpoint();
+  void snapNow("safety", `Avant preset « ${p.name} »`).catch(() => { /* la version de securite est un plus */ });
+  const r = applyMontage(p, montState(), montEnv()), s = r.state;
+  if (p.format.on) { if (s.aspect !== asp) setAspect(s.aspect); if (s.layout !== layout) setLayoutTo(s.layout as Layout); }
+  segs = s.segs as Seg[]; fxs = s.fxs as Fx[]; txts = s.txts as Txt[];
+  if (p.actions.on) { kb.on = s.kb.on; kb.scale = s.kb.scale; saveKb(); }
+  sel = 0; selItem = null; msel = new Set(); saveFx(); lay(); update(); seekOut(0); renderPanel(); drawMaster(); dirty = true;
+  checkpoint();   // tout le preset = une seule etape d'annulation
+  ctx.toast(`Preset « ${p.name} » appliqué : ${segs.length} séquence${segs.length > 1 ? "s" : ""} · ${total.toFixed(1)} s · ${r.stats.fx} effet${r.stats.fx > 1 ? "s" : ""}${r.notes.length ? " — " + r.notes.join(" ; ") : ""} (Ctrl+Z pour annuler)`);
+  if (r.export) void exportNow();
+}
+const montHost: MHost = {
+  apply: runMontage, capture: name => captureStyle(montState(), { events: montEnv().events, duration: dur() }, name), toast: m => ctx.toast(m),
+  fxList: () => (Object.entries(FXD) as [FxKind, FxDef][]).map(([k, d]) => [k, `${d.ico} ${d.name}`] as [string, string]),
+  transList: () => [...TRANS, [TR_MIXED, "Variées (alternées)"]], changed: () => registerEditorCmds(), redraw: () => renderPanel(),
+};
+/** Menu rapide de la barre du haut : un preset = un clic. */
+function montMenu(e: MouseEvent) {
+  const list = allPresets();
+  contextMenu(e, [...list.map(p => ({ label: `${p.ico}  ${p.name}`, hint: getAuto() === p.id ? "auto" : undefined, run: () => runMontage(p) })), { sep: true, label: "" },
+    { label: "Gérer mes presets…", run: () => { tab = "pre"; resetMontageUi(); renderPanel(); } }]);
+}
+
 /* ================= panneaux ================= */
 const row = (l: string, inner: string) => `<div class="srow"><span>${l}</span>${inner}</div>`;
 const opts = (list: [string, string][], cur: string) => list.map(([v2, l]) => `<option value="${v2}"${v2 === cur ? " selected" : ""}>${l}</option>`).join("");
 function renderPanel() {
   document.querySelectorAll<HTMLElement>("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === tab));
   const pn = $("#pn");
-  if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn); else if (tab === "kb") panelKb(pn); else if (tab === "fx") panelFx(pn);
+  if (tab === "pre") panelMontage(pn, montHost); else if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn); else if (tab === "kb") panelKb(pn); else if (tab === "fx") panelFx(pn);
   else if (tab === "audio") panelAudio(pn); else if (tab === "caps") panelCaps(pn); else panelStyle(pn);
 }
 const sl = (f: string, k: string, label: string, min: number, max: number, val: number, u: string) =>

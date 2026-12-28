@@ -1,0 +1,154 @@
+/* Panneau « Presets » de l'editeur : liste (un clic = montage automatique), edition d'une recette, capture du style actuel, import / export.
+   Aucune logique de montage ici (voir montage.ts) : ce module ne manipule que les presets et le DOM de son panneau. */
+import { allPresets, BUILTIN, blankPreset, getAuto, loadPresets, sanitizePreset, savePresets, setAuto, TARGETS, FX_TARGETS, type FxRule, type MontagePreset, type Target } from "./montage";
+
+export interface MHost {
+  /** Applique le preset au montage en cours (annulable d'un Ctrl+Z). */ apply(p: MontagePreset): void;
+  /** Recette deduite du montage actuel. */ capture(name: string): MontagePreset;
+  toast(m: string): void;
+  fxList(): [string, string][]; transList(): [string, string][];
+  /** La liste des presets a change (menu du haut, palette de commandes). */ changed(): void;
+  /** Reaffiche le panneau (apres une action asynchrone). */ redraw(): void;
+}
+
+const esc = (s: string) => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+const ICONS = ["⚡", "🔥", "🏆", "🎬", "💥", "🎯", "👑", "⚔️", "💀", "🚀", "✨", "🎮"];
+const ASPECT_NAMES: [string, string][] = [["9:16", "9:16 · Vertical (Shorts, TikTok)"], ["16:9", "16:9 · Horizontal (YouTube)"], ["1:1", "1:1 · Carré"], ["4:5", "4:5 · Portrait (Instagram)"]];
+const LAYOUT_NAMES: [string, string][] = [["blur", "Fond flouté"], ["center", "Centré"], ["split", "Deux zones"]];
+const KIND_NAMES = Object.fromEntries(TARGETS) as Record<string, string>;
+
+let view: "list" | "edit" = "list", draft: MontagePreset | null = null, isNew = false, importOpen = false;
+
+/** Resume lisible d'un preset (pastilles de la carte). */
+export function summary(p: MontagePreset, fxName: (k: string) => string = k => k): string[] {
+  const out: string[] = [];
+  if (p.format.on) out.push(p.format.aspect);
+  if (p.cut.on) out.push(`${p.cut.kinds.map(k => KIND_NAMES[k]).join(" + ") || "aucun moment"}${p.cut.auto ? " · marges auto" : ` · −${p.cut.pre} s / +${p.cut.post} s`}${p.cut.target ? ` · ≤ ${p.cut.target} s` : ""}`);
+  if (p.speed.on) out.push(p.speed.mode === "ramp" ? "Speed ramp" : `Ralenti ×${p.speed.factor}`);
+  if (p.zoom.on) out.push(`Zoom ${Math.round(p.zoom.z1 * 100)} %`);
+  if (p.spot.on) out.push("Spotlight");
+  if (p.fx.length) out.push(p.fx.length > 2 ? `${p.fx.length} effets` : p.fx.map(f => fxName(f.kind)).join(" + "));
+  if (p.trans.on) out.push(`Transitions ${p.trans.dur.toFixed(2)} s`);
+  if (p.actions.on) out.push(p.actions.visible ? "Actions affichées" : "Actions masquées");
+  if (p.title.on) out.push("Titre");
+  if (p.export) out.push("Export auto");
+  return out;
+}
+
+const kindBoxes = (path: string, sel: Target[]) => `<div class="mpks">${TARGETS.map(([k, l]) => `<label class="mpk"><input type="checkbox" data-g="${path}" value="${k}"${sel.includes(k) ? " checked" : ""}> ${l}</label>`).join("")}</div>`;
+const opt = (list: [string, string][], cur: string) => list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("");
+const line = (l: string, inner: string) => `<div class="srow"><span>${l}</span>${inner}</div>`;
+/** Une etape : titre avec interrupteur, corps visible seulement si activee. */
+const step = (path: string, on: boolean, title: string, hint: string, body: string) =>
+  `<section class="mps${on ? " on" : ""}"><label class="mpsh"><input type="checkbox" data-b="${path}.on" data-r="1"${on ? " checked" : ""}><b>${title}</b><small>${hint}</small></label>${on ? `<div class="mpsb">${body}</div>` : ""}</section>`;
+
+function renderList(pn: HTMLElement, h: MHost) {
+  const list = allPresets(), auto = getAuto(), fxName = (k: string) => h.fxList().find(f => f[0] === k)?.[1].replace(/^\S+\s/, "") ?? k;
+  pn.innerHTML = `<div class="grp"><div class="lbl">Presets de montage</div>
+    <p class="hint">Un clic applique toute la recette à ton montage : découpe sur tes moments forts, ralenti, zoom, effets, transitions, titre… <b>Ctrl+Z</b> annule tout d'un coup, et une version « Avant preset » est gardée dans « Versions ».</p></div>
+    <div class="mpl">${list.map(p => `<article class="mpc${auto === p.id ? " auto" : ""}" data-id="${esc(p.id)}">
+      <div class="mph"><span class="mpi" aria-hidden="true">${esc(p.ico)}</span><div><b>${esc(p.name)}</b>${BUILTIN.some(b => b.id === p.id) ? ` <em class="mpb">intégré</em>` : ""}<small>${esc(p.desc || "Preset personnalisé")}</small></div></div>
+      <div class="mpt">${summary(p, fxName).map(s => `<span>${esc(s)}</span>`).join("")}</div>
+      <div class="edrow"><button class="btn pri s" data-a="apply" title="Applique cette recette à ton montage">⚡ Appliquer</button>
+        <button class="btn s" data-a="edit">${BUILTIN.some(b => b.id === p.id) ? "Personnaliser" : "Modifier"}</button>
+        ${BUILTIN.some(b => b.id === p.id) ? "" : `<button class="btn s" data-a="dup">Dupliquer</button><button class="btn s" data-a="share" title="Copie la recette (texte) pour l'envoyer à un ami">Copier</button><button class="btn s danger-t" data-a="del">Supprimer</button>`}</div>
+      <label class="mpa"><input type="checkbox" data-a="auto"${auto === p.id ? " checked" : ""}> Appliquer automatiquement à l'ouverture de l'éditeur</label></article>`).join("")}</div>
+    <div class="grp"><div class="edrow"><button class="btn s" id="mnew">+ Nouveau preset</button><button class="btn s" id="mcap" title="Retient le format, les marges, les effets, les transitions, le zoom… de ton montage actuel">📸 Enregistrer mon montage actuel</button><button class="btn s" id="mimp">Importer…</button></div>
+      ${importOpen ? `<textarea id="mtxt" rows="5" placeholder="Colle ici le texte d'un preset copié depuis LoL Clip" spellcheck="false"></textarea><div class="edrow"><button class="btn s pri" id="mok">Importer</button><button class="btn s" id="mno">Annuler</button></div>` : ""}</div>`;
+
+  const find = (el: Element) => list.find(p => p.id === (el.closest(".mpc") as HTMLElement).dataset.id)!;
+  pn.querySelectorAll<HTMLElement>(".mpc [data-a]").forEach(b => {
+    const a = b.dataset.a!;
+    if (a === "auto") { (b as HTMLInputElement).onchange = () => { setAuto((b as HTMLInputElement).checked ? find(b).id : ""); h.toast((b as HTMLInputElement).checked ? `Appliqué à chaque ouverture de l'éditeur : « ${find(b).name} »` : "Application automatique désactivée"); renderList(pn, h); }; return; }
+    b.onclick = () => {
+      const p = find(b);
+      if (a === "apply") h.apply(p);
+      else if (a === "edit") { draft = structuredClone(p); isNew = BUILTIN.some(x => x.id === p.id); if (isNew) { draft.id = blankPreset().id; draft.name = p.name + " (perso)"; } view = "edit"; h.redraw(); }
+      else if (a === "dup") { const c = { ...structuredClone(p), id: blankPreset().id, name: p.name + " (copie)" }; savePresets([...loadPresets(), c]); h.changed(); h.toast("Preset dupliqué"); renderList(pn, h); }
+      else if (a === "del") { savePresets(loadPresets().filter(x => x.id !== p.id)); if (getAuto() === p.id) setAuto(""); h.changed(); h.toast(`Preset « ${p.name} » supprimé`); renderList(pn, h); }
+      else if (a === "share") { void navigator.clipboard?.writeText(JSON.stringify(p)).then(() => h.toast("Preset copié : colle-le dans un message pour le partager"), () => h.toast("Copie impossible")); }
+    };
+  });
+  pn.querySelector<HTMLElement>("#mnew")!.onclick = () => { draft = blankPreset("Mon preset"); isNew = true; view = "edit"; h.redraw(); };
+  pn.querySelector<HTMLElement>("#mcap")!.onclick = () => { draft = h.capture("Mon style"); draft.desc = "Capturé depuis mon montage."; isNew = true; view = "edit"; h.toast("Style capturé : vérifie les réglages puis enregistre"); h.redraw(); };
+  pn.querySelector<HTMLElement>("#mimp")!.onclick = () => { importOpen = !importOpen; renderList(pn, h); };
+  if (importOpen) {
+    pn.querySelector<HTMLElement>("#mno")!.onclick = () => { importOpen = false; renderList(pn, h); };
+    pn.querySelector<HTMLElement>("#mok")!.onclick = () => {
+      let p: MontagePreset | null = null; try { p = sanitizePreset(JSON.parse(pn.querySelector<HTMLTextAreaElement>("#mtxt")!.value)); } catch { p = null; }
+      if (!p) return h.toast("Texte non reconnu : copie un preset depuis LoL Clip (bouton « Copier »)");
+      p.id = blankPreset().id; savePresets([...loadPresets(), p]); importOpen = false; h.changed(); h.toast(`Preset « ${p.name} » importé`); renderList(pn, h);
+    };
+  }
+}
+
+const get = (o: unknown, path: string): unknown => path.split(".").reduce<unknown>((a, k) => (a as Record<string, unknown> | undefined)?.[k], o);
+function set(o: unknown, path: string, v: unknown) { const ks = path.split("."), last = ks.pop()!; const t = ks.reduce<Record<string, unknown>>((a, k) => a[k] as Record<string, unknown>, o as Record<string, unknown>); t[last] = v; }
+
+function renderEdit(pn: HTMLElement, h: MHost) {
+  const d = draft!, fxs = h.fxList(), trs = h.transList();
+  const fxRow = (r: FxRule, i: number) => `<div class="mpf"><select data-fx="${i}.kind" aria-label="Effet">${opt(fxs, r.kind)}</select><select data-fx="${i}.on" aria-label="Quand">${opt(FX_TARGETS, r.on)}</select><button class="btn s" data-fxdel="${i}" title="Retirer cet effet" aria-label="Retirer cet effet">×</button></div>`;
+  pn.innerHTML = `<div class="grp"><div class="edrow"><button class="back" id="mback">← Presets</button></div>
+    <div class="lbl">${isNew ? "Nouveau preset" : "Modifier le preset"}</div>
+    <div class="mpn"><select data-b="ico" aria-label="Icône">${ICONS.map(i => `<option${i === d.ico ? " selected" : ""}>${i}</option>`).join("")}</select><input class="tx" data-b="name" maxlength="60" placeholder="Nom du preset" value="${esc(d.name)}"></div>
+    <input class="tx" data-b="desc" maxlength="200" placeholder="Description (facultative)" value="${esc(d.desc)}" style="margin-top:6px"></div>
+    <p class="hint">Coche les étapes voulues : elles s'appliquent dans cet ordre. Une étape décochée ne touche à rien.</p>
+    ${step("format", d.format.on, "1 · Format", "cadre de sortie", line("Format", `<select data-b="format.aspect">${opt(ASPECT_NAMES, d.format.aspect)}</select>`) + line("Mise en page", `<select data-b="format.layout">${opt(LAYOUT_NAMES, d.format.layout)}</select>`))}
+    ${step("cut", d.cut.on, "2 · Découpe automatique", "ne garde que tes moments forts", `<div class="lbl">Moments à garder (les tiens)</div>${kindBoxes("cut.kinds", d.cut.kinds)}
+      ${line("Marges", `<select data-b="cut.auto" data-t="bool" data-r="1"><option value="1"${d.cut.auto ? " selected" : ""}>Auto · selon le moment</option><option value="0"${d.cut.auto ? "" : " selected"}>Manuelles</option></select>`)}
+      ${d.cut.auto ? "" : line("Avant / après (s)", `<span class="mp2"><input class="tx" type="number" min="0" max="60" step="0.5" data-b="cut.pre" value="${d.cut.pre}"><input class="tx" type="number" min="0" max="60" step="0.5" data-b="cut.post" value="${d.cut.post}"></span>`)}
+      ${line("Fusionner si écart ≤ (s)", `<input class="tx" type="number" min="0" max="30" step="0.5" data-b="cut.gap" value="${d.cut.gap}">`)}
+      ${line("Durée visée (s)", `<input class="tx" type="number" min="0" max="180" step="5" data-b="cut.target" value="${d.cut.target}" title="0 = sans limite (180 s maximum). Au-delà, les moments les moins marquants sont retirés.">`)}
+      ${line("Chercher dans", `<select data-b="cut.scope"><option value="video"${d.cut.scope === "video" ? " selected" : ""}>Toute la vidéo</option><option value="range"${d.cut.scope === "range" ? " selected" : ""}>La plage actuelle du montage</option></select>`)}
+      <p class="hint">Remplace les séquences actuelles (annulable). Sans moment correspondant, le montage reste tel quel.</p>`)}
+    ${step("speed", d.speed.on, "3 · Rythme", "ralenti à l'impact", `<div class="lbl">Sur ces moments</div>${kindBoxes("speed.kinds", d.speed.kinds)}
+      ${line("Mode", `<select data-b="speed.mode" data-r="1"><option value="slow"${d.speed.mode === "slow" ? " selected" : ""}>Ralenti à l'impact</option><option value="ramp"${d.speed.mode === "ramp" ? " selected" : ""}>Speed ramp (accélère, puis impact au ralenti)</option></select>`)}
+      ${d.speed.mode === "slow" ? line("Vitesse", `<select data-b="speed.factor" data-t="num">${[0.25, 0.5, 0.75].map(x => `<option value="${x}"${x === d.speed.factor ? " selected" : ""}>×${x}</option>`).join("")}</select>`) : ""}`)}
+    ${step("zoom", d.zoom.on, "4 · Zoom dynamique", "pousse l'image vers le centre", `${line(`Zoom final : <b>${Math.round(d.zoom.z1 * 100)} %</b>`, `<input type="range" min="110" max="250" data-b="zoom.z1" data-s="0.01" data-r="0" value="${Math.round(d.zoom.z1 * 100)}">`)}<div class="lbl">Sur les plans contenant (aucune case = tous les plans)</div>${kindBoxes("zoom.kinds", d.zoom.kinds)}`)}
+    ${step("spot", d.spot.on, "5 · Spotlight", "assombrit autour de ton champion", `<div class="lbl">Sur les plans contenant (aucune case = tous les plans)</div>${kindBoxes("spot.kinds", d.spot.kinds)}`)}
+    <section class="mps${d.fx.length ? " on" : ""}"><div class="mpsh"><b>6 · Effets</b><small>posés automatiquement sur tes moments</small></div><div class="mpsb">
+      ${d.fx.map(fxRow).join("") || `<p class="hint">Aucun effet. Ex. : Zoom punch sur chaque kill, Flash sur chaque multikill, Vignette sur toute la vidéo.</p>`}
+      <div class="edrow"><button class="btn s" id="mfxadd"${d.fx.length >= 12 ? " disabled" : ""}>+ Ajouter un effet</button></div></div></section>
+    ${step("trans", d.trans.on, "7 · Transitions", "entre les plans", `${line("Type", `<select data-b="trans.kind">${opt(trs, d.trans.kind)}</select>`)}${line(`Durée : <b>${d.trans.dur.toFixed(2)} s</b>`, `<input type="range" min="10" max="150" data-b="trans.dur" data-s="0.01" data-r="0" value="${Math.round(d.trans.dur * 100)}">`)}`)}
+    ${step("actions", d.actions.on, "8 · Overlay d'actions", "sorts, objets, touches", `${line("Overlay", `<select data-b="actions.visible" data-t="bool"><option value="1"${d.actions.visible ? " selected" : ""}>Affiché</option><option value="0"${d.actions.visible ? "" : " selected"}>Masqué</option></select>`)}${line(`Taille : <b>${d.actions.scale} %</b>`, `<input type="range" min="40" max="250" data-b="actions.scale" data-r="0" value="${d.actions.scale}">`)}`)}
+    ${step("title", d.title.on, "9 · Titre", "texte au début", `${line("Texte", `<input class="tx" data-b="title.text" maxlength="80" value="${esc(d.title.text)}">`)}<p class="hint">Variables : <code>{champion}</code> <code>{moment}</code> (le plus marquant) <code>{kills}</code> <code>{n}</code> (nombre de moments).</p>${line(`Durée : <b>${d.title.dur} s</b>`, `<input type="range" min="1" max="10" step="0.5" data-b="title.dur" data-r="0" value="${d.title.dur}">`)}`)}
+    <section class="mps"><label class="mpsh"><input type="checkbox" data-b="export"${d.export ? " checked" : ""}><b>10 · Exporter ensuite</b><small>lance l'export dès que le montage est prêt</small></label></section>
+    <div class="edrow mpbar"><button class="btn pri" id="msave">Enregistrer</button><button class="btn" id="mtry" title="Applique la recette sans l'enregistrer">⚡ Essayer</button><button class="btn" id="mcancel">Annuler</button></div>`;
+
+  const val = (el: HTMLInputElement | HTMLSelectElement): unknown => {
+    if (el instanceof HTMLInputElement && el.type === "checkbox") return el.checked;
+    const t = el.dataset.t; if (t === "bool") return el.value === "1";
+    if (el instanceof HTMLInputElement && (el.type === "number" || el.type === "range") || t === "num") { const n = Number(el.value) * Number(el.dataset.s ?? 1); return Number.isFinite(n) ? n : 0; }
+    return el.value;
+  };
+  pn.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-b]").forEach(el => {
+    const upd = () => {
+      set(d, el.dataset.b!, val(el));
+      if (el.dataset.b === "trans.dur" || el.dataset.b === "zoom.z1" || el.dataset.b === "actions.scale" || el.dataset.b === "title.dur") { const b = el.closest(".srow")?.querySelector("b"); if (b) b.textContent = el.dataset.b === "trans.dur" ? `${d.trans.dur.toFixed(2)} s` : el.dataset.b === "zoom.z1" ? `${Math.round(d.zoom.z1 * 100)} %` : el.dataset.b === "actions.scale" ? `${d.actions.scale} %` : `${d.title.dur} s`; }
+    };
+    el.addEventListener(el instanceof HTMLInputElement && (el.type === "range" || el.type === "text" || el.type === "number") ? "input" : "change", () => { upd(); if (el.dataset.r === "1") h.redraw(); });
+  });
+  pn.querySelectorAll<HTMLInputElement>("[data-g]").forEach(el => (el.onchange = () => {
+    const path = el.dataset.g!, cur = (get(d, path) as Target[]).filter(k => k !== el.value); if (el.checked) cur.push(el.value as Target);
+    set(d, path, TARGETS.map(t => t[0]).filter(k => cur.includes(k)));
+  }));
+  pn.querySelectorAll<HTMLSelectElement>("[data-fx]").forEach(el => (el.onchange = () => { const [i, k] = el.dataset.fx!.split("."); (d.fx[+i] as unknown as Record<string, string>)[k] = el.value; }));
+  pn.querySelectorAll<HTMLElement>("[data-fxdel]").forEach(b => (b.onclick = () => { d.fx.splice(+b.dataset.fxdel!, 1); h.redraw(); }));
+  pn.querySelector<HTMLElement>("#mfxadd")!.onclick = () => { d.fx.push({ kind: fxs[0]?.[0] ?? "punch", on: "kill" }); h.redraw(); };
+  const clean = () => { const p = sanitizePreset(d); if (!p) h.toast("Donne un nom à ton preset."); return p; };
+  pn.querySelector<HTMLElement>("#mback")!.onclick = pn.querySelector<HTMLElement>("#mcancel")!.onclick = () => { view = "list"; draft = null; h.redraw(); };
+  pn.querySelector<HTMLElement>("#mtry")!.onclick = () => { const p = clean(); if (p) h.apply(p); };
+  pn.querySelector<HTMLElement>("#msave")!.onclick = () => {
+    const p = clean(); if (!p) return;
+    const mine = loadPresets(), i = mine.findIndex(x => x.id === p.id);
+    if (i >= 0) mine[i] = p; else mine.push(p);
+    savePresets(mine); view = "list"; draft = null; h.changed(); h.toast(`Preset « ${p.name} » enregistré`); h.redraw();
+  };
+}
+
+/** Affiche le panneau « Presets » (liste ou edition). */
+export function panelMontage(pn: HTMLElement, h: MHost) {
+  if (view === "edit" && draft) renderEdit(pn, h); else { view = "list"; renderList(pn, h); }
+}
+/** Retour a la liste (ouverture de l'editeur, changement de partie). */
+export function resetMontageUi() { view = "list"; draft = null; importOpen = false; }

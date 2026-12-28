@@ -331,9 +331,31 @@ fn fx_chain(fx: &[FxSpec], ow: f64, oh: f64, total: f64, input: String, parts: &
     vl
 }
 
-/// Telecharge (et met en cache) une icone Data Dragon. Seul ddragon.leagueoflegends.com est autorise.
+/// Icone interne : l'epee des auto-attaques, embarquee dans l'application (aucun telechargement).
+const SWORD_ID: &str = "lolclip://icon/sword";
+const SWORD_PNG: &[u8] = include_bytes!("../assets/sword.png");
+
+/// Adresses d'icones autorisees : Data Dragon, ou le depot CommunityDragon limite aux icones de champions (`.png`, caracteres sobres, jamais de `..`).
+fn icon_url_ok(url: &str) -> bool {
+    if url.starts_with("https://ddragon.leagueoflegends.com/") { return !url.contains(".."); }
+    let Some(rest) = url.strip_prefix("https://raw.communitydragon.org/latest/game/assets/characters/") else { return false };
+    rest.len() < 160 && rest.ends_with(".png") && !rest.contains("..") && rest.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '/' | '_' | '.' | '-'))
+}
+
+/// Ecrit (une seule fois) l'icone embarquee dans le cache et renvoie son chemin.
+fn bundled_icon(root: &Path, url: &str) -> Option<PathBuf> {
+    if url != SWORD_ID { return None; }
+    let dir = root.join("icons");
+    std::fs::create_dir_all(&dir).ok()?;
+    let p = dir.join("lolclip_sword.png");
+    if std::fs::metadata(&p).map(|m| m.len() as usize).ok() != Some(SWORD_PNG.len()) { std::fs::write(&p, SWORD_PNG).ok()?; }
+    Some(p)
+}
+
+/// Telecharge (et met en cache) une icone de sort / objet (voir `icon_url_ok`), ou fournit l'icone embarquee.
 async fn fetch_icon(root: &Path, url: &str) -> Option<PathBuf> {
-    if !url.starts_with("https://ddragon.leagueoflegends.com/") { return None; }
+    if let Some(p) = bundled_icon(root, url) { return Some(p); }
+    if !icon_url_ok(url) { return None; }
     let dir = root.join("icons");
     std::fs::create_dir_all(&dir).ok()?;
     let name: String = url.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -674,5 +696,32 @@ mod tests_trans {
     #[test]
     fn slides_connus() {
         for t in ["fade", "fadeblack", "slideleft", "slideright", "slideup", "slidedown"] { assert!(trans_name(t).is_some()); }
+    }
+}
+
+#[cfg(test)]
+mod tests_icons {
+    use super::*;
+    #[test]
+    fn adresses_autorisees() {
+        assert!(icon_url_ok("https://ddragon.leagueoflegends.com/cdn/14.1.1/img/spell/SylasE2.png"));
+        assert!(icon_url_ok("https://raw.communitydragon.org/latest/game/assets/characters/sylas/hud/icons2d/sylas_e2.png"));
+        assert!(!icon_url_ok("https://evil.example/x.png"));
+        assert!(!icon_url_ok("https://ddragon.leagueoflegends.com/../x.png"));
+        assert!(!icon_url_ok("https://raw.communitydragon.org/latest/game/assets/characters/../../../etc/passwd.png"));
+        assert!(!icon_url_ok("https://raw.communitydragon.org/latest/game/assets/characters/Sylas/x.png"));   // majuscules refusees
+        assert!(!icon_url_ok("https://raw.communitydragon.org/latest/game/assets/characters/sylas/x.jpg"));
+        assert!(!icon_url_ok("lolclip://icon/sword"));   // l'icone interne ne passe jamais par le reseau
+    }
+    #[test]
+    fn epee_embarquee_ecrite_une_fois() {
+        let dir = std::env::temp_dir().join(format!("lolclip_icons_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = bundled_icon(&dir, SWORD_ID).expect("epee");
+        assert_eq!(std::fs::read(&p).unwrap(), SWORD_PNG);
+        assert!(SWORD_PNG.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(bundled_icon(&dir, SWORD_ID), Some(p.clone()));   // 2e appel : fichier deja present
+        assert!(bundled_icon(&dir, "https://ddragon.leagueoflegends.com/x.png").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -51,12 +51,14 @@ export function mergeSpans<T>(list: Span<T>[], gap = 1, maxLen = 300): Span<T>[]
 export const mmss = (t: number) => { const s = Math.max(0, Math.round(t)); return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}`; };
 
 const RANK: Record<string, number> = { multikill: 9, baron: 8, kill: 7, dragon: 6, herald: 5, inhibitor: 4, turret: 3, assist: 2, death: 1 };
+/** Importance d'un moment (les tiens d'abord, un multikill pese plus avec sa taille). */
+export const momentScore = (e: EvLike) => (RANK[e.kind] ?? 0) + (e.mine ? 20 : 0) + (e.kind === "multikill" ? (parseInt(e.detail ?? "", 10) || 0) / 10 : 0);
 /** Moment le plus marquant de la plage [a, b] (les tiens d'abord), ou null. */
 export function bestEvent<E extends EvLike>(evs: E[], a: number, b: number): E | null {
   let best: E | null = null, bs = -1;
   for (const e of evs) {
     if (e.video_time < a - 0.01 || e.video_time > b + 0.01) continue;
-    const s = (RANK[e.kind] ?? 0) + (e.mine ? 20 : 0) + (e.kind === "multikill" ? (parseInt(e.detail ?? "", 10) || 0) / 10 : 0);
+    const s = momentScore(e);
     if (s > bs) { best = e; bs = s; }
   }
   return best;

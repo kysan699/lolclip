@@ -1,0 +1,342 @@
+/* Presets de montage : une « recette » (format, decoupe, rythme, camera, effets, transitions, overlay, titre) appliquee en un clic.
+   Module PUR (aucun DOM, aucun acces au disque hors `loadPresets` / `savePresets`) : `applyMontage` prend l'etat du montage et renvoie le nouvel etat,
+   testable sous Node. Ce qui est cree par un preset porte l'etiquette `tag = "mont"` : l'appliquer de nouveau (ou en choisir un autre)
+   remplace ses propres effets / titres, sans jamais toucher a ce que l'utilisateur a pose lui-meme. */
+import { autoRoll, bestEvent, mergeSpans, momentScore, spanOf, type EvLike, type Span } from "./clipplan";
+import { canTransition, clampTrd, TR_MAX } from "./transition";
+import { clampSp, clampZf, type Sp, type Zf } from "./focus";
+
+/* ---------- types ---------- */
+export type Target = "kill" | "multikill" | "death" | "assist" | "objective";
+export type FxTarget = Target | "start" | "end" | "whole";
+export const TARGETS: [Target, string][] = [["kill", "Kills"], ["multikill", "Multikills"], ["death", "Morts"], ["assist", "Assists"], ["objective", "Objectifs"]];
+export const FX_TARGETS: [FxTarget, string][] = [["kill", "chaque kill"], ["multikill", "chaque multikill"], ["death", "chaque mort"], ["assist", "chaque assist"], ["objective", "chaque objectif"],
+  ["start", "au début"], ["end", "à la fin"], ["whole", "sur toute la vidéo"]];
+export interface FxRule { kind: string; on: FxTarget; a?: number; len?: number }
+export interface MontagePreset {
+  v: 1; id: string; name: string; ico: string; desc: string;
+  format: { on: boolean; aspect: string; layout: "center" | "blur" | "split" };
+  cut: { on: boolean; kinds: Target[]; auto: boolean; pre: number; post: number; gap: number; target: number; scope: "video" | "range" };
+  speed: { on: boolean; kinds: Target[]; mode: "slow" | "ramp"; factor: number };
+  zoom: { on: boolean; kinds: Target[]; z1: number };
+  spot: { on: boolean; kinds: Target[] };
+  fx: FxRule[];
+  trans: { on: boolean; kind: string; dur: number };
+  actions: { on: boolean; visible: boolean; scale: number };
+  title: { on: boolean; text: string; dur: number };
+  export: boolean;
+}
+
+/** Elements de travail : memes champs que ceux de l'editeur (structurellement compatibles). */
+export interface WSeg { s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number; zf?: Zf; sp?: Sp; off?: boolean }
+export interface WFx { kind: string; s: number; e: number; a: number; off?: boolean; tag?: string }
+export interface WTxt { t: string; x: number; y: number; s: number; e: number; size: number; color: string; off?: boolean; tag?: string }
+export interface MState { segs: WSeg[]; fxs: WFx[]; txts: WTxt[]; aspect: string; layout: string; kb: { on: boolean; scale: number } }
+export interface MEvent extends EvLike { kind: string; video_time: number; mine?: boolean; detail?: string | null }
+export interface FxDefLite { len: number; a: number; lo: number; hi: number }
+export interface MEnv {
+  events: MEvent[]; duration: number; champion: string; maxTotal: number; maxSegs: number;
+  /** Libelle lisible d'un moment (« Triple kill »). */ labelOf: (e: MEvent) => string;
+  /** Reglages par defaut d'un effet (null = effet inconnu : la regle est ignoree). */ fxDef: (kind: string) => FxDefLite | null;
+  /** Transitions connues (null = toutes acceptees). */ transOk?: (kind: string) => boolean;
+}
+export interface MResult { state: MState; notes: string[]; stats: { moments: number; segs: number; total: number; fx: number }; export: boolean }
+
+export const TAG = "mont";
+const ASPECTS = ["9:16", "16:9", "1:1", "4:5"], LAYOUTS = ["center", "blur", "split"];
+const MIX = ["fade", "hblur", "fadewhite", "slideleft"];
+export const TR_MIXED = "mix";
+const num = (x: unknown, d: number, lo: number, hi: number) => (typeof x === "number" && Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d);
+const str = (x: unknown, d: string, max: number) => (typeof x === "string" ? x.slice(0, max) : d);
+const bool = (x: unknown, d: boolean) => (typeof x === "boolean" ? x : d);
+const kinds = (x: unknown, d: Target[]): Target[] => (Array.isArray(x) ? TARGETS.map(t => t[0]).filter(k => x.includes(k)) : d);
+
+/* ---------- preset : creation, validation ---------- */
+export function blankPreset(name = "Mon preset"): MontagePreset {
+  return {
+    v: 1, id: "u:" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), name, ico: "⚡", desc: "",
+    format: { on: true, aspect: "9:16", layout: "blur" },
+    cut: { on: true, kinds: ["kill", "multikill"], auto: true, pre: 6, post: 3, gap: 2, target: 45, scope: "video" },
+    speed: { on: false, kinds: ["multikill"], mode: "slow", factor: 0.5 },
+    zoom: { on: false, kinds: [], z1: 1.25 }, spot: { on: false, kinds: [] },
+    fx: [], trans: { on: true, kind: "fade", dur: 0.4 },
+    actions: { on: false, visible: true, scale: 100 }, title: { on: false, text: "{champion} · {moment}", dur: 3 }, export: false,
+  };
+}
+/** Valide / assainit un preset lu du disque ou colle par l'utilisateur : toute valeur est ramenee dans ses bornes. Null si inexploitable. */
+export function sanitizePreset(raw: unknown): MontagePreset | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, Record<string, unknown> & unknown>, b = blankPreset(), o = (k: string) => (r[k] && typeof r[k] === "object" ? (r[k] as Record<string, unknown>) : {});
+  const name = str((raw as { name?: unknown }).name, "", 60).trim(); if (!name) return null;
+  const fo = o("format"), co = o("cut"), so = o("speed"), zo = o("zoom"), po = o("spot"), to = o("trans"), ao = o("actions"), io = o("title");
+  const fx: FxRule[] = (Array.isArray((raw as { fx?: unknown }).fx) ? (raw as { fx: unknown[] }).fx : []).slice(0, 12).flatMap(x => {
+    const f = x as Partial<FxRule>; if (!f || typeof f.kind !== "string" || !/^[a-z]{2,12}$/.test(f.kind)) return [];
+    const on = FX_TARGETS.some(t => t[0] === f.on) ? (f.on as FxTarget) : "kill";
+    return [{ kind: f.kind, on, ...(typeof f.a === "number" && Number.isFinite(f.a) ? { a: f.a } : {}), ...(typeof f.len === "number" && Number.isFinite(f.len) ? { len: num(f.len, 0.6, 0.3, 30) } : {}) }];
+  });
+  return {
+    v: 1, id: /^[ub]:[\w-]{1,24}$/.test(str((raw as { id?: unknown }).id, "", 40)) ? (raw as { id: string }).id : b.id, name, ico: str((raw as { ico?: unknown }).ico, "⚡", 4) || "⚡", desc: str((raw as { desc?: unknown }).desc, "", 200),
+    format: { on: bool(fo.on, b.format.on), aspect: ASPECTS.includes(fo.aspect as string) ? (fo.aspect as string) : b.format.aspect, layout: LAYOUTS.includes(fo.layout as string) ? (fo.layout as "blur") : b.format.layout },
+    cut: { on: bool(co.on, b.cut.on), kinds: kinds(co.kinds, b.cut.kinds), auto: bool(co.auto, b.cut.auto), pre: num(co.pre, b.cut.pre, 0, 60), post: num(co.post, b.cut.post, 0, 60), gap: num(co.gap, b.cut.gap, 0, 30), target: num(co.target, b.cut.target, 0, 180), scope: co.scope === "range" ? "range" : "video" },
+    speed: { on: bool(so.on, false), kinds: kinds(so.kinds, b.speed.kinds), mode: so.mode === "ramp" ? "ramp" : "slow", factor: num(so.factor, 0.5, 0.1, 1) },
+    zoom: { on: bool(zo.on, false), kinds: kinds(zo.kinds, []), z1: num(zo.z1, 1.25, 1.05, 3) }, spot: { on: bool(po.on, false), kinds: kinds(po.kinds, []) },
+    fx, trans: { on: bool(to.on, true), kind: /^[a-z]{2,14}$/.test(str(to.kind, "", 14)) ? (to.kind as string) : "fade", dur: num(to.dur, 0.4, 0.1, TR_MAX) },
+    actions: { on: bool(ao.on, false), visible: bool(ao.visible, true), scale: num(ao.scale, 100, 40, 250) }, title: { on: bool(io.on, false), text: str(io.text, b.title.text, 80), dur: num(io.dur, 3, 0.5, 20) },
+    export: bool((raw as { export?: unknown }).export, false),
+  };
+}
+
+/* ---------- moments ---------- */
+const OBJ = new Set(["dragon", "baron", "herald", "turret", "inhibitor"]);
+export const targetOf = (kind: string): Target | null => (OBJ.has(kind) ? "objective" : kind === "kill" || kind === "multikill" || kind === "death" || kind === "assist" ? kind : null);
+/** Moments eligibles : les tiens (kills, morts, assists, objectifs pris par toi) dont le type est coche. */
+const pick = (evs: MEvent[], ks: Target[]) => evs.filter(e => e.mine && Number.isFinite(e.video_time) && ks.includes(targetOf(e.kind) as Target));
+
+/* ---------- chronologie de sortie (meme regle que `lay()` de l'editeur) ---------- */
+export function layoutOf(segs: WSeg[]): { starts: number[]; lens: number[]; total: number } {
+  const lens = segs.map(s => (s.e - s.s) / s.speed), starts = [0]; let cur = lens[0] ?? 0;
+  for (let i = 1; i < segs.length; i++) {
+    const d = segs[i].tr !== "cut" && canTransition(segs[i - 1].off, segs[i].off) ? clampTrd(segs[i].trd, cur, lens[i]) : 0;
+    starts[i] = cur - d; cur += lens[i] - d;
+  }
+  return { starts, lens, total: cur };
+}
+export function outTime(segs: WSeg[], L: { starts: number[] }, t: number): number | null {
+  for (let i = 0; i < segs.length; i++) if (t >= segs[i].s && t < segs[i].e) return L.starts[i] + (t - segs[i].s) / segs[i].speed;
+  return null;
+}
+const same = (a: number, b: number) => Math.abs(a - b) < 1e-6;
+/** Groupes de sequences contigues dans la source (les morceaux d'un meme plan, issus d'un ralenti par exemple). */
+export function runsOf(segs: WSeg[]): number[][] {
+  const out: number[][] = [];
+  segs.forEach((s, i) => { if (i > 0 && same(s.s, segs[i - 1].e)) out[out.length - 1].push(i); else out.push([i]); });
+  return out;
+}
+
+/* ---------- decoupe ---------- */
+interface Pt { score: number; n: number }
+export function planCut(c: MontagePreset["cut"], evs: MEvent[], dur: number, range: [number, number], maxTotal: number, maxSegs: number): { spans: [number, number][]; moments: number } {
+  const cand = pick(evs, c.kinds).filter(e => c.scope === "video" || (e.video_time >= range[0] - 0.01 && e.video_time <= range[1] + 0.01));
+  if (!cand.length) return { spans: [], moments: 0 };
+  const raw: Span<Pt>[] = cand.map(e => { const [a, b] = spanOf(e.video_time, c.auto ? autoRoll(e.kind, e.detail) : { pre: c.pre, post: c.post }, dur); return { a, b, v: { score: momentScore(e), n: 1 } }; });
+  const merged = mergeSpans(raw, c.gap, 120).map(sp => {   // score = meilleur moment contenu ; n = nombre de moments
+    const inside = cand.filter(e => e.video_time >= sp.a - 0.01 && e.video_time <= sp.b + 0.01);
+    return { a: sp.a, b: sp.b, v: { score: Math.max(0, ...inside.map(momentScore)), n: inside.length } };
+  }).filter(sp => sp.b - sp.a >= 0.5);
+  const budget = Math.min(maxTotal, c.target > 0 ? c.target : maxTotal), len = (s: { a: number; b: number }) => s.b - s.a;
+  let keep = merged;
+  if (merged.reduce((t, s) => t + len(s), 0) > budget || merged.length > maxSegs) {   // trop long : on garde les moments les plus marquants
+    const byRank = merged.slice().sort((x, y) => y.v.score - x.v.score || y.v.n - x.v.n || x.a - y.a), taken: typeof merged = []; let used = 0;
+    for (const s of byRank) if (taken.length < maxSegs && used + len(s) <= budget) { taken.push(s); used += len(s); }
+    if (!taken.length) { const s = byRank[0]; taken.push({ ...s, a: Math.max(s.a, s.b - budget) }); }   // un seul moment plus long que le budget : on garde sa fin
+    keep = taken.sort((x, y) => x.a - y.a);
+  }
+  return { spans: keep.map(s => [s.a, s.b] as [number, number]), moments: keep.reduce((n, s) => n + s.v.n, 0) };
+}
+
+/* ---------- vitesse ---------- */
+const RAMP: [number, number, number][] = [[-2, -1.5, 1.3], [-1.5, -1, 1.9], [-1, -0.5, 2.8], [-0.5, 0, 4], [0, 0.4, 0.25], [0.4, 1, 0.5]];
+/** Decoupe la sequence `sg` autour du point d'impact `p` selon `plan` (decalages relatifs, vitesse). Meme regle que le preset « Speed ramp » de l'editeur :
+ *  zones bornees a la sequence, contigues, de 0,2 s minimum. Null si la zone est trop courte. */
+export function splitForSpeed(sg: WSeg, p: number, plan: [number, number, number][]): WSeg[] | null {
+  const cl = (x: number) => Math.min(sg.e, Math.max(sg.s, x)), z: [number, number, number][] = [];
+  for (const [a, b, sp] of plan) { const x = cl(p + a), y = cl(p + b); if (y - x < 0.01) continue; if (z.length && x - z[z.length - 1][1] > 1e-6) z[z.length - 1][1] = x; z.push([x, y, sp]); }
+  for (let j = z.length - 1; j >= 0; j--) if (z[j][1] - z[j][0] < 0.2) { if (j > 0) { z[j - 1][1] = z[j][1]; z.splice(j, 1); } else if (z.length > 1) { z[1][0] = z[0][0]; z.splice(0, 1); } }
+  if (!z.length) return null;
+  let first = true;
+  const mk = (s0: number, e0: number, speed: number): WSeg => { const r: WSeg = { ...sg, s: s0, e: e0, speed, tr: first ? sg.tr : "cut", trd: first ? sg.trd : 0.4 }; first = false; return r; };
+  const out: WSeg[] = [];
+  if (z[0][0] - sg.s >= 0.2) out.push(mk(sg.s, z[0][0], sg.speed)); else z[0][0] = sg.s;
+  for (const [a, b, sp] of z) out.push(mk(a, b, sp));
+  const last = z[z.length - 1];
+  if (sg.e - last[1] >= 0.2) out.push(mk(last[1], sg.e, sg.speed)); else out[out.length - 1].e = sg.e;
+  return out;
+}
+
+/* ---------- effets ---------- */
+/** Fenetre [debut, fin] d'un effet pour un moment a l'instant T de sortie (`whole`, `start`, `end` : T ignore). */
+export function fxWindow(kind: string, on: FxTarget, T: number, total: number, len: number): [number, number] {
+  let s: number;
+  if (on === "whole") return kind === "dip" ? [Math.max(0, total - len), total] : [0, total];
+  if (on === "start") return [0, Math.min(total, len)];
+  if (on === "end") return [Math.max(0, total - len), total];
+  switch (kind) {
+    case "zin": s = T - len; break;
+    case "zout": s = T; break;
+    case "flash": s = T - 0.05; break;
+    case "vig": case "bars": s = T - len / 2; break;
+    default: s = T - 0.1;
+  }
+  s = Math.min(Math.max(0, s), Math.max(0, total - 0.3));
+  return [s, Math.min(total, s + len)];
+}
+
+/* ---------- titre ---------- */
+export const fillTitle = (tpl: string, v: Record<string, string | number>) => tpl.replace(/\{(\w+)\}/g, (_, k: string) => String(v[k] ?? "")).replace(/\s*[·\-–]\s*$/, "").replace(/^\s*[·\-–]\s*/, "").replace(/\s{2,}/g, " ").trim();
+
+/* ---------- application ---------- */
+/** Applique le preset a l'etat du montage. Ne modifie pas `st` (copie). Chaque etape est facultative ; toute etape impossible est ignoree avec une note. */
+export function applyMontage(p: MontagePreset, st0: MState, env: MEnv): MResult {
+  const st: MState = structuredClone(st0), notes: string[] = [];
+  st.fxs = st.fxs.filter(f => f.tag !== TAG); st.txts = st.txts.filter(t => t.tag !== TAG);   // on remplace les ajouts d'un precedent preset
+  const fits = (segs: WSeg[]) => segs.length > 0 && segs.length <= env.maxSegs && layoutOf(segs).total <= env.maxTotal + 1e-6;
+  let moments = 0;
+
+  if (p.format.on) { st.aspect = p.format.aspect; st.layout = p.format.layout; }
+
+  if (p.cut.on) {
+    const range: [number, number] = [Math.min(...st.segs.map(s => s.s)), Math.max(...st.segs.map(s => s.e))];
+    const plan = planCut(p.cut, env.events, env.duration, range, env.maxTotal, env.maxSegs);
+    if (!plan.spans.length) notes.push("Aucun moment correspondant : la découpe est ignorée");
+    else {
+      const tr = p.trans.on ? "fade" : "cut";
+      st.segs = plan.spans.map(([a, b]) => ({ s: a, e: Math.min(b, env.duration || b), speed: 1, zoom: 1, anim: false, tr, trd: 0.4 }));
+      moments = plan.moments;
+    }
+  }
+
+  if (p.speed.on) {
+    const evs = pick(env.events, p.speed.kinds).sort((x, y) => x.video_time - y.video_time), plan = p.speed.mode === "ramp" ? RAMP : ([[-0.6, 0.9, p.speed.factor]] as [number, number, number][]);
+    let done = 0, refused = false;
+    for (const e of evs) {
+      const i = st.segs.findIndex(sg => e.video_time >= sg.s && e.video_time < sg.e && sg.speed === 1);
+      if (i < 0) continue;
+      const pieces = splitForSpeed(st.segs[i], e.video_time, plan); if (!pieces) continue;
+      const next = st.segs.slice(); next.splice(i, 1, ...pieces);
+      if (!fits(next)) { refused = true; continue; }
+      st.segs = next; done++;
+    }
+    if (refused) notes.push("Certains ralentis dépasseraient la durée maximale : ignorés");
+    if (!done && evs.length) notes.push("Ralenti : aucun moment dans le montage");
+  }
+
+  const L1 = layoutOf(st.segs), within = (ks: Target[], a: number, b: number) => !ks.length || pick(env.events, ks).some(e => e.video_time >= a - 0.01 && e.video_time < b + 0.01);
+  if (p.zoom.on || p.spot.on) {
+    for (const run of runsOf(st.segs)) {
+      const a = st.segs[run[0]].s, b = st.segs[run[run.length - 1]].e, t0 = L1.starts[run[0]], tEnd = L1.starts[run[run.length - 1]] + L1.lens[run[run.length - 1]], span = Math.max(1e-6, tEnd - t0);
+      if (p.zoom.on && within(p.zoom.kinds, a, b)) {
+        const z = (u: number) => 1 + (p.zoom.z1 - 1) * (u * u * (3 - 2 * u));
+        for (const k of run) st.segs[k].zf = run.length === 1 ? (clampZf({ z0: 1, z1: p.zoom.z1, fx: 0.5, fy: 0.5, ease: "io" }) ?? undefined)
+          : (clampZf({ z0: z((L1.starts[k] - t0) / span), z1: z((L1.starts[k] + L1.lens[k] - t0) / span), fx: 0.5, fy: 0.5, ease: "lin" }) ?? undefined);
+      }
+      if (p.spot.on && within(p.spot.kinds, a, b)) for (const k of run) st.segs[k].sp = clampSp({ x: 0.5, y: 0.5, r: 0.3, dim: 0.6, feather: 0.4 }) ?? undefined;
+    }
+  }
+
+  if (p.trans.on && st.segs.length > 1) {
+    let n = 0;
+    st.segs.forEach((sg, i) => {
+      if (i === 0) return;
+      if (same(sg.s, st.segs[i - 1].e)) { sg.tr = "cut"; return; }   // simple coupure interne d'un plan : jamais de transition
+      const kind = p.trans.kind === TR_MIXED ? MIX[n % MIX.length] : p.trans.kind;
+      n++; sg.tr = !env.transOk || env.transOk(kind) ? kind : "fade"; sg.trd = p.trans.dur;
+    });
+  }
+
+  const L = layoutOf(st.segs); let fxCount = 0;
+  const kept = env.events.filter(e => e.mine && outTime(st.segs, L, e.video_time) !== null);
+  for (const r of p.fx) {
+    const d = env.fxDef(r.kind); if (!d) { notes.push(`Effet inconnu ignoré : ${r.kind}`); continue; }
+    const len = r.len ?? d.len, a = Math.min(d.hi, Math.max(d.lo, r.a ?? d.a)), lastStart: number[] = [];
+    const times: number[] = r.on === "whole" || r.on === "start" || r.on === "end" ? [0]
+      : kept.filter(e => targetOf(e.kind) === r.on).map(e => outTime(st.segs, L, e.video_time) as number).sort((x, y) => x - y);
+    for (const T of times) {
+      const [s, e] = fxWindow(r.kind, r.on, T, L.total, len);
+      if (e - s < 0.3 && L.total >= 0.3) continue;
+      if (lastStart.length && s - lastStart[lastStart.length - 1] < 0.5) continue;   // deux memes effets a moins de 0,5 s : un seul
+      if (st.fxs.length >= 200) break;
+      st.fxs.push({ kind: r.kind, s, e: Math.max(e, s + 0.3), a, tag: TAG }); lastStart.push(s); fxCount++;
+    }
+  }
+
+  if (p.title.on) {
+    const inside = env.events.filter(e => e.mine && outTime(st.segs, L, e.video_time) !== null), best = bestEvent(inside, 0, Infinity);
+    const text = fillTitle(p.title.text, { champion: env.champion, moment: best ? env.labelOf(best) : "", kills: inside.filter(e => e.kind === "kill").length, n: moments || inside.length });
+    if (text) st.txts.push({ t: text, x: 0.5, y: 0.14, s: 0, e: Math.min(Math.max(0.5, L.total), p.title.dur), size: 84, color: "#ffffff", tag: TAG });
+  }
+
+  if (p.actions.on) st.kb = { on: p.actions.visible, scale: p.actions.scale };
+
+  return { state: st, notes, stats: { moments: moments || kept.length, segs: st.segs.length, total: L.total, fx: fxCount }, export: p.export };
+}
+
+/* ---------- capture du style actuel ---------- */
+const median = (a: number[]) => { if (!a.length) return 0; const s = a.slice().sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const mode = <T>(a: T[]): T | undefined => { const c = new Map<T, number>(); for (const x of a) c.set(x, (c.get(x) ?? 0) + 1); let best: T | undefined, n = 0; for (const [k, v] of c) if (v > n) { best = k; n = v; } return best; };
+/** Deduit une recette du montage en cours (format, marges autour des moments, ralentis, zoom, effets, transitions, overlay, titre). */
+export function captureStyle(st: MState, env: Pick<MEnv, "events" | "duration">, name: string): MontagePreset {
+  const p = blankPreset(name), L = layoutOf(st.segs), mine = env.events.filter(e => e.mine && targetOf(e.kind)), inSeg = (i: number) => mine.filter(e => e.video_time >= st.segs[i].s && e.video_time < st.segs[i].e);
+  p.format = { on: true, aspect: ASPECTS.includes(st.aspect) ? st.aspect : "9:16", layout: LAYOUTS.includes(st.layout) ? (st.layout as "blur") : "blur" };
+  // decoupe : marges mesurees autour des moments reellement gardes
+  const pre: number[] = [], post: number[] = [], ks = new Set<Target>();
+  for (const run of runsOf(st.segs)) {   // un plan = un moment phare (le plus marquant) ; ses marges sont celles de l'utilisateur
+    const a = st.segs[run[0]].s, b = st.segs[run[run.length - 1]].e, head = bestEvent(mine, a, b - 1e-3);
+    if (head) { pre.push(head.video_time - a); post.push(b - head.video_time); ks.add(targetOf(head.kind) as Target); }
+  }
+  p.cut = ks.size ? { on: true, kinds: TARGETS.map(t => t[0]).filter(k => ks.has(k)), auto: false, pre: Math.round(median(pre) * 2) / 2, post: Math.round(median(post) * 2) / 2, gap: 2, target: Math.min(180, Math.max(10, Math.ceil((L.total * 1.1) / 5) * 5)), scope: "video" }
+    : { ...p.cut, on: false };
+  // vitesse
+  const slowK = new Set<Target>(), slows: number[] = []; let ramp = false;
+  st.segs.forEach((sg, i) => { if (sg.speed < 1) { slows.push(sg.speed); inSeg(i).forEach(e => slowK.add(targetOf(e.kind) as Target)); } });
+  for (const run of runsOf(st.segs)) if (run.length >= 4 && new Set(run.map(i => st.segs[i].speed)).size >= 3) ramp = true;
+  p.speed = slows.length ? { on: true, kinds: slowK.size ? TARGETS.map(t => t[0]).filter(k => slowK.has(k)) : ["kill"], mode: ramp ? "ramp" : "slow", factor: Math.min(1, Math.max(0.1, mode(slows.map(x => Math.round(x * 100) / 100)) ?? 0.5)) } : { ...p.speed, on: false };
+  // camera
+  const zs = st.segs.filter(s => s.zf), ss = st.segs.filter(s => s.sp);
+  p.zoom = zs.length ? { on: true, kinds: [], z1: Math.min(3, Math.max(1.05, Math.round(Math.max(...zs.map(s => s.zf!.z1)) * 20) / 20)) } : { ...p.zoom, on: false };
+  p.spot = { on: ss.length > 0, kinds: [] };
+  // effets : rattaches au moment le plus proche (a 0,6 s pres), sinon au debut / fin / toute la video
+  const rules = new Map<string, { r: FxRule; a: number[]; len: number[] }>();
+  for (const f of st.fxs) {
+    let on: FxTarget | null = null;
+    if (f.e - f.s >= L.total * 0.9) on = "whole"; else if (f.s < 0.5) on = "start"; else if (f.e > L.total - 0.5) on = "end";
+    else { let bd = 0.6; for (const e of mine) { const T = outTime(st.segs, L, e.video_time); if (T === null) continue; const d = Math.min(Math.abs(f.s - T), Math.abs(f.s + 0.1 - T)); if (d < bd) { bd = d; on = targetOf(e.kind); } } }
+    if (!on) continue;
+    const key = f.kind + "|" + on, cur = rules.get(key) ?? { r: { kind: f.kind, on }, a: [], len: [] }; cur.a.push(f.a); cur.len.push(f.e - f.s); rules.set(key, cur);
+  }
+  p.fx = [...rules.values()].slice(0, 12).map(({ r, a, len }) => ({ ...r, a: Math.round(median(a) * 1000) / 1000, len: Math.round(median(len) * 10) / 10 }));
+  // transitions entre plans differents
+  const trs: string[] = [], tds: number[] = [];
+  st.segs.forEach((s, i) => { if (i > 0 && !same(s.s, st.segs[i - 1].e) && s.tr !== "cut") { trs.push(s.tr); tds.push(s.trd); } });
+  p.trans = trs.length ? { on: true, kind: mode(trs) ?? "fade", dur: Math.round(median(tds) * 100) / 100 } : { on: false, kind: "fade", dur: 0.4 };
+  p.actions = { on: true, visible: st.kb.on, scale: st.kb.scale };
+  const t0 = st.txts.find(t => t.s <= 0.2 && !t.off); p.title = t0 ? { on: true, text: t0.t.slice(0, 80), dur: Math.min(20, Math.max(0.5, Math.round((t0.e - t0.s) * 2) / 2)) } : { ...p.title, on: false };
+  return p;
+}
+
+/* ---------- presets integres ---------- */
+const mk = (id: string, name: string, ico: string, desc: string, f: (p: MontagePreset) => void): MontagePreset => { const p = blankPreset(name); p.id = id; p.ico = ico; p.desc = desc; f(p); return p; };
+export const BUILTIN: MontagePreset[] = [
+  mk("b:short", "Short kills", "⚡", "Tes kills en 9:16 : marges auto, zoom punch, flash sur les multikills, transitions rapides, titre.", p => {
+    p.cut = { on: true, kinds: ["kill", "multikill"], auto: true, pre: 6, post: 3, gap: 2, target: 45, scope: "video" };
+    p.zoom = { on: true, kinds: ["kill", "multikill"], z1: 1.2 };
+    p.fx = [{ kind: "punch", on: "kill" }, { kind: "flash", on: "multikill" }]; p.trans = { on: true, kind: "hblur", dur: 0.25 };
+    p.actions = { on: true, visible: true, scale: 100 }; p.title = { on: true, text: "{champion} · {moment}", dur: 3 };
+  }),
+  mk("b:penta", "Multikill cinéma", "🏆", "Uniquement tes multikills : ralenti à l'impact, zoom lent, flash, tremblement et vignette.", p => {
+    p.cut = { on: true, kinds: ["multikill"], auto: true, pre: 10, post: 5, gap: 3, target: 30, scope: "video" };
+    p.speed = { on: true, kinds: ["multikill"], mode: "ramp", factor: 0.5 };
+    p.zoom = { on: true, kinds: [], z1: 1.35 }; p.fx = [{ kind: "flash", on: "multikill" }, { kind: "shake", on: "multikill" }, { kind: "vig", on: "whole" }];
+    p.trans = { on: true, kind: "fade", dur: 0.5 }; p.actions = { on: true, visible: true, scale: 100 }; p.title = { on: true, text: "{moment}", dur: 3 };
+  }),
+  mk("b:tiktok", "TikTok dynamique", "🔥", "Rythme nerveux : kills, multikills et objectifs, ralenti sur l'impact, glitch et transitions variées.", p => {
+    p.cut = { on: true, kinds: ["kill", "multikill", "objective"], auto: false, pre: 4, post: 2.5, gap: 1.5, target: 30, scope: "video" };
+    p.speed = { on: true, kinds: ["kill", "multikill"], mode: "slow", factor: 0.5 };
+    p.zoom = { on: true, kinds: ["kill", "multikill"], z1: 1.3 }; p.fx = [{ kind: "punch", on: "kill" }, { kind: "shake", on: "multikill" }, { kind: "glitch", on: "multikill" }];
+    p.trans = { on: true, kind: TR_MIXED, dur: 0.3 }; p.actions = { on: true, visible: true, scale: 100 };
+  }),
+  mk("b:resume", "Résumé de partie 16:9", "🎬", "Les temps forts de la partie (kills, multikills, objectifs, morts) en 16:9, marges larges et fondus.", p => {
+    p.format = { on: true, aspect: "16:9", layout: "center" };
+    p.cut = { on: true, kinds: ["kill", "multikill", "death", "objective"], auto: true, pre: 8, post: 4, gap: 3, target: 150, scope: "video" };
+    p.trans = { on: true, kind: "fade", dur: 0.6 }; p.fx = [{ kind: "vig", on: "whole" }, { kind: "dip", on: "end" }]; p.actions = { on: true, visible: true, scale: 90 };
+  }),
+];
+
+/* ---------- stockage ---------- */
+const KEY = "vmont", KEY_AUTO = "vmont:auto";
+export function loadPresets(): MontagePreset[] {
+  try { const raw = JSON.parse(localStorage.getItem(KEY) ?? "[]"); return (Array.isArray(raw) ? raw : []).map(sanitizePreset).filter((x): x is MontagePreset => !!x && !BUILTIN.some(b => b.id === x.id)).slice(0, 40); } catch { return []; }
+}
+export function savePresets(list: MontagePreset[]) { try { localStorage.setItem(KEY, JSON.stringify(list.slice(0, 40))); } catch { /* stockage indisponible */ } }
+export const allPresets = () => [...BUILTIN, ...loadPresets()];
+export const getAuto = () => { try { return localStorage.getItem(KEY_AUTO) ?? ""; } catch { return ""; } };
+export function setAuto(id: string) { try { if (id) localStorage.setItem(KEY_AUTO, id); else localStorage.removeItem(KEY_AUTO); } catch { /* stockage indisponible */ } }

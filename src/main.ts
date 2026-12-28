@@ -9,6 +9,7 @@ import { mountShare, copyWithFeedback, linkFor } from "./share";
 import { notify, jobStart, jobUpdate, jobEnd, jobRunning, bindActivity, openActivity, ACTIVITY_BTN, type Level, type NoteAct } from "./jobs";
 import { registerCmds, unregisterCmds, allCmds, wirePalette, type Cmd } from "./cmd";
 import { ROLL_MODES, MAX_ROLL, rollFor, spanOf, mergeSpans, bestEvent, clipName, type RollMode, type Roll } from "./clipplan";
+import "@fontsource-variable/cinzel/wght.css";
 import "./style.css";
 
 type Kind = "kill" | "death" | "assist" | "dragon" | "baron" | "herald" | "turret" | "inhibitor" | "multikill";

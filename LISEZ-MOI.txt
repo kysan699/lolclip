@@ -168,3 +168,35 @@ CORRECTIFS
 - Erreur « Cannot set properties of null » en quittant un replay (page Partie -> Éditeur / autre onglet) : corrigée.
 - Marge à 0 s : elle était remplacée par 8 s au redémarrage ; elle est désormais conservée.
 - Notifications lisibles aussi en thème clair.
+
+======================================================================
+ VERSION V3 : EPEE, SORTS A PHASES, DA « HEXTECH NOIR », PRESETS DE MONTAGE
+======================================================================
+
+FRISE D'ACTIONS : EPEE ET SORTS
+- Les auto-attaques (touche A / clic droit) s'affichent avec ton epee, partout : cartes de l'apercu, blocs de la timeline et video exportee.
+  Leur couleur est maintenant rouge (elle etait orange).
+- Sorts a plusieurs phases : LoL ne dit pas quelle phase a ete lancee, donc l'appli la deduit de tes appuis sur la touche.
+  Exemple Sylas : un 1er appui sur E = « E » (le dash, icone bleue) ; un 2e appui sur E dans les 3,5 s = « E2 » (la chaine, icone jaune).
+  Meme principe pour Lee Sin (Q, W, E), Akali, Camille, Zed, Aatrox, Jhin R (4 tirs)... environ 25 sorts sont connus.
+  Les delais sont des ordres de grandeur : si une phase est mal devinee, clic droit sur le bloc > « Sort E : E / E2 (reactivation) ».
+- L'icone de la phase est cherchee sur Data Dragon puis CommunityDragon et verifiee avant usage ; si aucune ne charge, l'icone normale reste (jamais d'image cassee).
+- Un champion absent de la liste garde simplement l'affichage d'avant.
+
+DIRECTION ARTISTIQUE « HEXTECH NOIR »
+- Fond bleu nuit tres sombre, or et cyan hextech, titres en capitales a empattements (police Cinzel, embarquee : aucun telechargement),
+  logo et avatars hexagonaux, trame d'hexagones discrete, bouton principal dore, interrupteurs cyan, reflets or sur les fenetres flottantes.
+- Fonctionne en theme sombre, clair et contraste eleve ; respecte « Animations reduites » et le zoom d'interface.
+- L'icone de l'application (lolclip.exe, barre des taches) reprend le logo hexagonal.
+
+PRESETS DE MONTAGE (onglet « ⚡ Presets » de l'editeur, bouton « ⚡ Presets » en haut, palette Ctrl+Maj+P)
+- Un preset = une recette complete appliquee en un clic : format 9:16 / 1:1 / 16:9, decoupe sur tes moments forts (kills, multikills, morts,
+  objectifs, marges automatiques ou manuelles, duree cible), ralenti ou « speed ramp », zoom, spotlight, effets (punch, flash, vignette...) poses sur
+  les kills / multikills / debut / fin, transitions, overlay d'actions, titre automatique ({champion} {moment} {kills}), et export ensuite si tu veux.
+- 4 presets fournis : Short kills, Multikill cinema, TikTok dynamique, Resume de partie 16:9. « Personnaliser » en cree une copie modifiable.
+- Cree le tien : « + Nouveau preset » (chaque etape s'active ou se desactive), ou monte une video a ta main puis « Enregistrer mon montage actuel » :
+  l'appli deduit la recette (marges, ralentis, effets, transitions). « Dupliquer », « Copier » / « Importer » pour partager un preset en texte.
+- Ctrl+Z annule tout le preset d'un coup ; une version « Avant preset » est gardee dans « Versions ». Re-appliquer un preset ne cree pas de doublons
+  (tes propres effets et textes ne sont jamais touches). Si la piste Vidéo est verrouillée, le preset est refusé (déverrouille-la d'abord).
+- Case « Appliquer automatiquement à l'ouverture de l'éditeur » (sur la carte du preset) : il se lance tout seul sur chaque nouveau montage (jamais d'export automatique).
+- Les presets sont gardes dans l'application (stockage local de ton PC). Le format et la disposition ne font pas partie de l'historique Ctrl+Z.
