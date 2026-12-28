@@ -12,14 +12,15 @@ import { Zf, Sp, clampZf, clampSp, zoomRect, spotRadii } from "./focus";
 import { clampTrd, canTransition, trState, TR_ESSENTIAL, TR_MAX } from "./transition";
 import { registerCmds, unregisterCmds, type Cmd } from "./cmd";
 import swordUrl from "./assets/sword.png";
-import { assignPhases, iconCandidates, phaseCount, phaseLabel, recastOf } from "./spells";
+import { resolveCasts, type CastEnv, type CastMode, type SkillSnap } from "./casts";
+import { iconCandidates, phaseCount, phaseLabel, recastOf } from "./spells";
 import { allPresets, applyMontage, captureStyle, getAuto, TR_MIXED, type MEnv, type MEvent, type MontagePreset, type MState } from "./montage";
 import { panelMontage, resetMontageUi, type MHost } from "./montageui";
 
 export interface EdGame extends LGame {
   title?: string | null;
   id: string; video: string; duration: number; champion: string; events: (LEv & { video_time: number })[];
-  hp_log?: { t: number; hp: number }[];
+  hp_log?: { t: number; hp: number }[]; skill_log?: SkillSnap[];
   inputs?: { t: number; k: string }[]; loadout?: { champion_id: string; spell_d: string; spell_f: string; item_log: { t: number; items: { slot: number; id: number }[] }[] };
 }
 export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
@@ -30,15 +31,19 @@ interface Aud { off?: boolean; path: string; name: string; at: number; src_in: n
 interface Ovl { off?: boolean; path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
 interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
 /** Overlay d'actions (sorts, objets, touches) : reglages memorises. */
-interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean; cats: Record<ActCat, boolean>; v?: number }
+interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean; cats: Record<ActCat, boolean>; v?: number;
+  /** Sorts retenus : 0 = tous les appuis, 1 = lancers reels (conseille), 2 = strict. `ghost` : montrer les appuis ecartes (grises) dans la frise. */
+  cast: CastMode; ghost: boolean }
 /** Categories de la frise d'actions (filtres). */
 type ActCat = "spell" | "aa" | "item" | "clutch" | "event";
 /** Une action de la partie (temps = temps VIDEO source). */
 interface Act { id: string; cat: ActCat; key: string; label: string; name: string; icon: string; glyph: string; t: number; est?: boolean;
   /** Sorts a phases (ex. Sylas E1 / E2) : phase deduite des touches (0 = lancement) et icone de chaque phase disponible. */
-  ph?: number; icons?: string[] }
+  ph?: number; icons?: string[];
+  /** Appui ecarte par le filtre « lancers reels » (recharge, sort pas appris, double appui) : affiche grise, jamais dans l'overlay ni l'export. */
+  ghost?: boolean; why?: string }
 /** Retouches de l'utilisateur sur une action : decalage du debut (s), duree d'affichage (s), suppression. */
-interface ActEdit { ds?: number; len?: number; del?: boolean; ph?: number }
+interface ActEdit { ds?: number; len?: number; del?: boolean; ph?: number; force?: boolean }
 /** Action placee sur la timeline de sortie (apres coupes, vitesse et retouches). */
 interface KAct extends Act { T: number; len: number }
 /** Une apparition d'icone : glisse de (x0,y0) vers (x1,y1) (centre de la carte, pixels de SORTIE). */
@@ -67,8 +72,17 @@ const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu enc
   ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
 const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
 const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
-const TABTIP: Record<string, string> = { pre: "Presets : un clic applique toute une recette de montage (découpe, effets, transitions…)", seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", kb: "Actions : overlay des sorts, objets et touches", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
-const TABS: [string, string][] = [["pre", "⚡ Presets"], ["seq", "Séquences"], ["layout", "Cadrage"], ["fx", "Effets"], ["media", "Médias"], ["text", "Texte"], ["kb", "Actions"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
+const TABTIP: Record<string, string> = { pre: "Presets : un clic applique toute une recette de montage (découpe, effets, transitions…)", seq: "Séquences : vitesse, zoom, transitions, ordre", layout: "Cadrage : mise en page, presets, zone de sécurité", media: "Médias : importer des vidéos et des sons", text: "Texte et autocollants", fx: "Effets : presets d'effets, vitesse et transitions à glisser sur la timeline", kb: "Actions : overlay des sorts, objets et touches", audio: "Audio : volumes, fondus, atténuation auto", caps: "Sous-titres", style: "Style des textes et sous-titres" };
+/** Icones des onglets (trait fin, 24x24) : l'onglet actif est nomme dans l'en-tete du panneau, les autres par leur infobulle. */
+const TABSVG: Record<string, string> = {
+  pre: "M13 2 4 14h7l-1 8 9-12h-7z", seq: "M4 6h10M4 12h16M4 18h13", layout: "M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2",
+  fx: "m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 16l.7 1.8 1.8.7-1.8.7L19 21l-.7-1.8-1.8-.7 1.8-.7z",
+  media: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", text: "M5 6V4h14v2M12 4v16M9 20h6",
+  kb: "M3 6h18v12H3zM7 10h1M11 10h1M15 10h1M7 14h10", audio: "M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13", caps: "M4 5h16v11H9l-5 4z",
+  style: "M12 3a9 9 0 1 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.3A3.7 3.7 0 0 0 21 10.7C21 6.4 17 3 12 3zM7.5 11h.01M10 7.5h.01M14 7.5h.01",
+};
+const tabIcon = (k: string) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${TABSVG[k] ?? ""}"/></svg>`;
+const TABS: [string, string][] = [["pre", "Presets"], ["seq", "Séquences"], ["layout", "Cadrage"], ["fx", "Effets"], ["media", "Médias"], ["text", "Texte"], ["kb", "Actions"], ["audio", "Audio"], ["caps", "Sous-titres"], ["style", "Style"]];
 const VEXT = ["mp4", "mov", "webm", "mkv", "m4v"], AEXT = ["mp3", "wav", "ogg", "m4a", "aac", "flac"];
 
 let cpFn: (() => void) | null = null, alive = false, g: EdGame, ctx: Ctx, v: HTMLVideoElement, cv: CanvasRenderingContext2D, tc: CanvasRenderingContext2D, fxc: CanvasRenderingContext2D, fxg: CanvasRenderingContext2D, bg: CanvasRenderingContext2D, cvEl: HTMLCanvasElement;
@@ -87,8 +101,8 @@ let rects: Record<LayerKey, Rect> = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, 
 let bgCrop: Box = { x: 0, y: 0, w: 1, h: 1 };                     // zone de la vidéo source montrée dans le fond (le gameplay utilise boxes.A)
 let blurSigma = 5, cropMode = false, selectedLayer: LayerKey | null = "gameplay";
 let layerLock: Record<LayerKey, boolean> = { gameplay: true, background: true };
-const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 30, opacity: 1, dur: 4, hist: 5, rc: false, v: 2, cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
-let kb: Kb = { ...DEFKB, cats: { ...DEFKB.cats } }, actsCache: Act[] | null = null, actEd: Record<string, ActEdit> = {}, actSel = new Set<string>(), itemNames: Record<number, string> = {}, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [];
+const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 30, opacity: 1, dur: 4, hist: 5, rc: false, v: 2, cast: 1, ghost: false, cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
+let kb: Kb = { ...DEFKB, cats: { ...DEFKB.cats } }, actsCache: Act[] | null = null, actEd: Record<string, ActEdit> = {}, actSel = new Set<string>(), itemNames: Record<number, string> = {}, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [], champCd: number[][] = [], castIgnored = 0;
 const imgs = new Map<string, HTMLImageElement>();
 let tipEl: HTMLElement | null = null, fsFn: (() => void) | null = null;
 let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
@@ -149,7 +163,8 @@ async function ensureKbData() {
     if (!ddv) { const vs: string[] = await (await fetch("https://ddragon.leagueoflegends.com/api/versions.json")).json(); ddv = vs[0]; }
     const id = g.loadout?.champion_id || champKey(g.champion);
     const j = await (await fetch(`https://ddragon.leagueoflegends.com/cdn/${ddv}/data/en_US/champion/${id}.json`)).json();
-    champSp = (j.data?.[id]?.spells ?? []).map((sp: { image: { full: string } }) => sp.image.full);
+    const spl: { image: { full: string }; cooldown?: number[] }[] = j.data?.[id]?.spells ?? [];
+    champSp = spl.map(sp => sp.image.full); champCd = spl.map(sp => (Array.isArray(sp.cooldown) ? sp.cooldown.filter(x => Number.isFinite(x)) : []));
   } catch { /* hors ligne : les cartes affichent la touche sans icone */ }
   try {   // icones de reactivation (Sylas E2…) : on ne garde que celles qui existent vraiment
     const base = ddv ? "https://ddragon.leagueoflegends.com/cdn/" + ddv : "", cid = champId0(), urls: string[] = [];
@@ -231,14 +246,26 @@ function detectClutch(): Act[] {
   return out;
 }
 /** Toutes les actions de la partie (sorts, auto-attaques, objets activables, objets clutch, evenements), temps video. */
+/** Donnees du filtre « lancers reels » : recharges Data Dragon, sorts d'invocateur, rangs enregistres. */
+function castEnv(): CastEnv {
+  const cd: NonNullable<CastEnv["cd"]> = {};
+  (["Q", "W", "E", "R"] as const).forEach((k, i) => { if (champCd[i]?.length) cd[k] = champCd[i]; });
+  return { champ: champId0(), cd, summ: { D: g.loadout?.spell_d, F: g.loadout?.spell_f }, skills: g.skill_log };
+}
 function getActs(): Act[] {
   if (actsCache) return actsCache;
-  const out: Act[] = [], inputs = g.inputs ?? [], phs = assignPhases(inputs, champId0());
+  const out: Act[] = [], inputs = g.inputs ?? [], cid = champId0();
+  const rc = resolveCasts(inputs, castEnv(), { mode: kb.cast, force: i => !!actEd[`spell:${inputs[i].k}:${inputs[i].t.toFixed(2)}`]?.force });
+  castIgnored = 0;
   for (let n = 0; n < inputs.length; n++) {
     const e = inputs[n], ic = kbIcon(e.k, e.t); if (ic.skip) continue;
     const mk = (cat: ActCat, label: string, name: string): Act => ({ id: `${cat}:${e.k}:${e.t.toFixed(2)}`, cat, key: e.k, label, name, icon: ic.url, glyph: ic.glyph, t: e.t });
-    if (e.k.length === 1 && "QWER".includes(e.k) && recastOf(champId0(), e.k)) {   // sort a phases : une icone par phase, la phase est deduite des touches
-      const np = phaseCount(recastOf(champId0(), e.k)), icons = Array.from({ length: np }, (_, ph) => phaseIcon(e.k, ph, ic.url)), ph = Math.min(phs[n], np - 1);
+    if (e.k.length === 1 && "QWERDF".includes(e.k) && !rc[n].keep) {   // appui sans effet (recharge, sort pas appris, double appui)
+      castIgnored++; if (kb.ghost) out.push({ ...mk("spell", e.k, `Appui ignoré — ${rc[n].why ?? "sans effet"}`), ghost: true, why: rc[n].why });
+      continue;
+    }
+    if (e.k.length === 1 && "QWER".includes(e.k) && recastOf(cid, e.k)) {   // sort a phases : une icone par phase, la phase est deduite des touches
+      const np = phaseCount(recastOf(cid, e.k)), icons = Array.from({ length: np }, (_, ph) => phaseIcon(e.k, ph, ic.url)), ph = Math.min(rc[n].ph, np - 1);
       out.push({ ...mk("spell", phaseLabel(e.k, ph), ph ? `Sort ${e.k} (réactivation ${ph + 1})` : `Sort ${e.k}`), icon: icons[ph], ph, icons });
     } else if (e.k.length === 1 && "QWERDF".includes(e.k)) out.push(mk("spell", e.k, e.k === "D" || e.k === "F" ? `Sort d'invocateur (${e.k})` : `Sort ${e.k}`));
     else if (e.k === "A") out.push(mk("aa", "AA", "Attaque-déplacement (touche A)"));
@@ -253,7 +280,7 @@ function getActs(): Act[] {
 function kbActions(overlay = true): KAct[] {
   const out: KAct[] = [];
   for (let a of getActs()) {
-    if (!kb.cats[a.cat] || (overlay && a.cat === "event") || (a.cat === "aa" && a.key === "RC" && !kb.rc)) continue;
+    if (!kb.cats[a.cat] || (overlay && a.cat === "event") || (a.cat === "aa" && a.key === "RC" && !kb.rc) || (a.ghost && (overlay || !kb.ghost))) continue;
     const ed = actEd[a.id]; if (ed?.del) continue;
     const k = segs.findIndex(sg => a.t >= sg.s && a.t < sg.e); if (k < 0) continue;
     if (a.icons && ed?.ph !== undefined && ed.ph !== a.ph) {   // phase corrigee a la main (clic droit) : icone, libelle et nom suivent
@@ -593,14 +620,14 @@ function panelFx(pn: HTMLElement) {
     <p class="hint">Clique un preset pour l'appliquer à la tête de lecture, ou glisse-le sur la timeline.</p>
     ${PRESET_GROUPS.map(([gid, gname, list]) => `<div class="plbl">${gname}</div><div class="pgrid">${list.map(p => `<button class="pcard" draggable="true" data-p="${p.id}" title="${esc(p.sub)}"><i>${p.ico}</i><b>${esc(p.name)}</b><small>${esc(p.sub)}</small></button>`).join("")}</div>${gid === "time" ? `
       <div class="popt">${row(`Zone autour de la tête de lecture : <b id="pwv">${pWin.toFixed(1)} s</b>`, `<input id="pw" type="range" min="0.6" max="8" step="0.2" value="${pWin}">`)}
-      <label class="chk"><input id="pwh" type="checkbox"${pWhole ? " checked" : ""}><span>Appliquer à toute la séquence</span></label></div>` : ""}${gid === "cam" ? `<div class="edrow"><button class="btn s" id="pk">Zoom punch sur tous mes kills</button></div>` : ""}`).join("")}</div>`;
+      <label class="chk"><input id="pwh" type="checkbox"${pWhole ? " checked" : ""}><span>Appliquer à toute la séquence</span></label></div>` : ""}${gid === "cam" ? `<div class="edrow"><button class="btn s" id="pkill">Zoom punch sur tous mes kills</button></div>` : ""}`).join("")}</div>`;
   pn.querySelectorAll<HTMLElement>(".pcard").forEach(b => {
     b.onclick = () => applyFxPreset(b.dataset.p!);
     b.addEventListener("dragstart", e => { e.dataTransfer?.setData("text/lolclip-preset", b.dataset.p!); if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy"; });
   });
   const pw = pn.querySelector<HTMLInputElement>("#pw"); if (pw) pw.oninput = () => { pWin = Number(pw.value); $("#pwv").textContent = `${pWin.toFixed(1)} s`; };
   const ph = pn.querySelector<HTMLInputElement>("#pwh"); if (ph) ph.onchange = () => { pWhole = ph.checked; };
-  const pk = pn.querySelector<HTMLElement>("#pk"); if (pk) pk.onclick = punchKills;
+  const pk = pn.querySelector<HTMLElement>("#pkill"); if (pk) pk.onclick = punchKills;
   if (sf) {
     const touch = () => { saveFx(); drawMaster(); dirty = true; };
     const fs = pn.querySelector<HTMLInputElement>("#fxs")!, fe = pn.querySelector<HTMLInputElement>("#fxe")!, fa = pn.querySelector<HTMLInputElement>("#fxa")!;
@@ -753,6 +780,7 @@ function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
     const n = actSel.size, A0 = kbActions(false).find(a => a.id === id);
     return contextMenu(e, [
       { label: "Centrer la timeline sur cette action", disabled: !A0, run: () => { if (A0) { seekOut(A0.T); centerView(A0.T); } } },
+      ...(A0?.ghost ? [{ label: "Compter comme un lancer", hint: "appui ignoré : " + (A0.why ?? "sans effet"), run: () => { for (const x of actSel) (actEd[x] ??= {}).force = true; actsCache = null; actsTouched(); } }] : []),
       ...(A0?.icons && A0.icons.length > 1 ? [{ sep: true, label: "" }, ...A0.icons.map((_, ph) => ({ label: `Sort ${A0.key} : ${phaseLabel(A0.key, ph)}${ph ? " (réactivation)" : " (lancement)"}${A0.ph === ph ? "  ✓" : ""}`,
         run: () => { for (const x of actSel) { const t0 = getActs().find(a => a.id === x); if (t0?.icons && t0.key === A0.key) (actEd[x] ??= {}).ph = ph; } actsTouched(); } }))] : []),
       { label: "Découper ±3 s autour (clip)", disabled: !A0 || isLocked("seg"), run: () => { if (A0) clipAround(A0.T, A0.len); } },
@@ -1218,8 +1246,8 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
     </header>
     <div class="edws" id="edws">
       <div class="edtop">
-        <section class="pnl" id="lp"><div class="ph">Projet <span class="mu">médias · presets · effets</span></div>
-          <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<button data-t="${k}" title="${TABTIP[k]}">${l}</button>`).join("")}</div><div id="pn" class="pbody"></div></section>
+        <section class="pnl" id="lp"><div class="ph">Projet <span class="mu" id="ptl"></span></div>
+          <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<button data-t="${k}" title="${l} — ${TABTIP[k]}" aria-label="${l}">${tabIcon(k)}<span class="tl">${l}</span></button>`).join("")}</div><div id="pn" class="pbody"></div></section>
         <div class="spl x" id="spl1" title="Glisse pour redimensionner"></div>
         <section class="pnl" id="sm"><div class="ph">Moniteur source <span class="mu">cadrage du jeu</span></div>
           <div class="srcbody"><div class="srcw" id="srcw"><video id="ev" preload="auto"></video><div id="boxes"></div></div></div></section>
@@ -1243,11 +1271,12 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
       <div class="spl y" id="spl3" title="Glisse pour redimensionner"></div>
       <section class="pnl" id="tp">
         <div class="tbar">
-          <button class="btn s tool on" id="tsel" title="Sélection (V)">Sélection (V)</button><button class="btn s tool" id="trz" title="Outil Rasoir : clique sur un élément pour le couper (Maj+C)">Rasoir (Maj+C)</button><button class="btn s tool on" id="snapb" title="Magnétisme : aimante les éléments, la tête de lecture et les bords des séquences (S). Maintiens Alt pendant un glisser pour le désactiver temporairement.">🧲 Magnétisme (S)</button><label class="snapw" title="Seuil d'aimantation en pixels"><input type="number" id="snapw" min="2" max="30" step="1" value="8"> px</label><span class="vsep"></span><button class="btn s" id="undob" title="Annuler (Ctrl+Z)" disabled>↶ Annuler</button><button class="btn s" id="redob" title="Rétablir (Ctrl+Y ou Ctrl+Maj+Z)" disabled>↷ Rétablir</button><span class="vsep"></span>
-          <button class="btn s" id="splitb" title="Scinder le clip à la position de lecture (Ctrl+K)">Scinder (Ctrl+K)</button><button class="btn s" id="delb" title="Supprime la sélection (Suppr)">Supprimer</button><button class="btn s" id="addb" title="Ajouter une séquence à la position de lecture">+ Séquence</button><span class="vsep"></span>
-          <button class="btn s" id="mk" title="Ajouter un marqueur à la position de lecture (M)">+ Marqueur (M)</button><button class="btn s" id="pk" title="Détecter les pics audio : analyse le son pour suggérer des moments forts">Détecter les pics audio</button>
+          <button class="btn s tool on" id="tsel" title="Sélection (V)">Sélection</button><button class="btn s tool" id="trz" title="Outil Rasoir : clique sur un élément pour le couper (Maj+C)">Rasoir</button><button class="btn s tool on" id="snapb" title="Magnétisme : aimante les éléments, la tête de lecture et les bords des séquences (S). Maintiens Alt pendant un glisser pour le désactiver temporairement.">Magnétisme</button><label class="snapw" title="Seuil d'aimantation en pixels"><input type="number" id="snapw" min="2" max="30" step="1" value="8"> px</label><span class="vsep"></span><button class="btn s ib2" id="undob" title="Annuler (Ctrl+Z)" disabled aria-label="Annuler">↶</button><button class="btn s ib2" id="redob" title="Rétablir (Ctrl+Y ou Ctrl+Maj+Z)" disabled aria-label="Rétablir">↷</button><span class="vsep"></span>
+          <button class="btn s" id="splitb" title="Scinder le clip à la position de lecture (Ctrl+K)">Scinder</button><button class="btn s" id="delb" title="Supprime la sélection (Suppr)">Supprimer</button><button class="btn s" id="addb" title="Ajouter une séquence à la position de lecture">+ Séquence</button><span class="vsep"></span>
+          <button class="btn s ib2" id="tmore" title="Plus d'outils : marqueur (M), détection des pics audio" aria-haspopup="menu" aria-label="Plus d'outils">⋯</button>
+          <span class="tmore" hidden><button id="mk" title="Ajouter un marqueur à la position de lecture (M)">+ Marqueur (M)</button><button id="pk" title="Détecter les pics audio : analyse le son pour suggérer des moments forts">Détecter les pics audio</button></span>
           <span class="sp"></span><span class="tc" id="tcode" title="Position de la tête de lecture : heures:minutes:secondes:images (60 i/s)">00:00:00:00</span><span class="mu">Sortie <b id="tot"></b></span><span class="vsep"></span>
-          <span class="mu">Zoom</span><button class="btn s" id="tzout" title="Dézoomer la timeline (Ctrl+molette)">−</button><button class="btn s" id="tzin" title="Zoomer la timeline (Ctrl+molette)">+</button><button class="btn s" id="tzfit" title="Ajuster la timeline à la largeur">Ajuster</button><input type="range" id="tzs" class="tzs" min="0" max="100" value="0" title="Zoom de la timeline (Ctrl ou Alt + molette)">
+          <span class="tzg"><span class="mu">Zoom</span><button class="btn s" id="tzout" title="Dézoomer la timeline (Ctrl+molette)">−</button><button class="btn s" id="tzin" title="Zoomer la timeline (Ctrl+molette)">+</button><button class="btn s" id="tzfit" title="Ajuster la timeline à la largeur">Ajuster</button><input type="range" id="tzs" class="tzs" min="0" max="100" value="0" title="Zoom de la timeline (Ctrl ou Alt + molette)"></span>
         </div>
         <div class="tover"><div id="ovw"></div></div>
         <div class="edrow" id="bnd"></div>
@@ -1295,6 +1324,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   $("#fbk").onclick = () => { v.pause(); seekOut(cursor - 1 / 60); }; $("#ffw").onclick = () => { v.pause(); seekOut(cursor + 1 / 60); };
   $("#splitb").onclick = splitAtCursor; $("#delb").onclick = () => deleteSel(); $("#addb").onclick = addSeg;
   $("#mk").onclick = addMarker; $("#pk").onclick = detect;
+  $("#tmore").onclick = e => contextMenu(e, [{ label: "Ajouter un marqueur", hint: "M", run: addMarker }, { label: "Détecter les pics audio", hint: "moments forts d'après le son", run: () => void detect() }]);
   $("#tzs").oninput = () => setTz(Math.pow(30, Number(($("#tzs") as HTMLInputElement).value) / 100)); $("#snapb").onclick = toggleSnap; $("#snapb").classList.toggle("on", snapOn);
   const sw = $("#snapw") as HTMLInputElement; sw.value = String(snapPx); sw.oninput = () => { snapPx = clamp(Number(sw.value) || 8, 2, 30); saveTrk(); };
   $("#undob").onclick = undo; $("#redob").onclick = redo;
@@ -1306,7 +1336,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   $("#safeb").onclick = () => { safe = !safe; localStorage.setItem("vsafe", safe ? "1" : "0"); applySafe(); }; applySafe();
   listen<{ paths: string[] }>("tauri://drag-drop", e => { if (alive) importPaths(e.payload.paths ?? []); }).then(u => { if (alive) unl2 = u; else u(); });
   $("#eexp").onclick = exportNow; $("#ecan").onclick = () => invoke("cancel_export");
-  $("#tabs").onclick = e => { const t = (e.target as HTMLElement).dataset.t; if (t) { tab = t; if (t === "kb" && kb.on) { kbSel = true; selItem = null; } else if (t !== "kb") kbSel = false; renderPanel(); dirty = true; } };
+  $("#tabs").onclick = e => { const t = (e.target as HTMLElement).closest<HTMLElement>("button[data-t]")?.dataset.t; if (t) { tab = t; if (t === "kb" && kb.on) { kbSel = true; selItem = null; } else if (t !== "kb") kbSel = false; renderPanel(); dirty = true; } };
   bindOverview(); bindMaster(); bindCanvas(); bindGizmo();
   keyFn = onKey; document.addEventListener("keydown", keyFn);
   cpFn = () => { setTimeout(checkpoint, 0); }; for (const ev of ["pointerup", "click", "keyup", "change"]) document.addEventListener(ev, cpFn);   // point de controle apres chaque geste
@@ -1859,11 +1889,11 @@ function drawMaster() {
   const on = (k: Kind, i: number) => ((selItem && selItem.k === k && selItem.i === i) || msel.has(`${k}:${i}`) ? " sel" : "") + (itemsOf(k)[i]?.off ? " off" : "");
   const LH = 20, pps = wpx / T, laneEnd: number[] = [];
   // anti-spam : memes cat+nom dans 0,3 s = 1 marqueur ; au dezoom, les epees (auto-attaques) se regroupent par paquets de 16 px
-  const A2 = groupNear(kbActions(false), a => a.cat === "aa" ? "aa" : `${a.cat}|${a.key}|${a.name}`, a => a.cat === "aa" ? Math.max(0.3, 16 / pps) : 0.3);
+  const A2 = groupNear(kbActions(false), a => a.cat === "aa" ? "aa" : `${a.cat}|${a.key}|${a.name}|${a.ghost ? 1 : 0}`, a => a.cat === "aa" ? Math.max(0.3, 16 / pps) : 0.3);
   const lanes = A2.map(g => { let l = laneEnd.findIndex(en => en <= g.T + 0.001); if (l < 0) { l = laneEnd.length; laneEnd.push(0); } laneEnd[l] = g.first.T + g.first.len; return Math.min(l, 3); });
   const actH = Math.max(1, Math.min(4, laneEnd.length)) * LH + 6;
   const actsHtml = A2.map((g, i) => { const a = g.first, n = g.items.length; if (!inV(g.T, g.end)) return ""; const sword = a.cat === "aa";
-    return `<div class="blk act c-${a.cat}${sword ? " sword" : ""}${n > 1 ? " grp" : ""}${actSel.has(a.id) ? " sel" : ""}${a.est ? " est" : ""}" data-k="act" data-id="${esc(a.id)}"${n > 1 ? ` data-ids="${esc(g.items.map(x => x.id).join("|"))}"` : ""} title="${esc(grpTitle(g, fmt1))}${a.est ? " (estimé)" : ""}" style="left:${pc(g.T)}%;width:${Math.max(sword ? 0 : 0.8, pc(n > 1 ? g.end - g.T : a.len))}%;top:${lanes[i] * LH + 3}px;height:${LH - 2}px"><i class="rl"></i>${sword ? SWORD : a.icon ? `<img src="${esc(iconSrc(a.icon))}" alt="">` : a.glyph !== a.label ? `<em>${esc(a.glyph)}</em>` : ""}${sword ? "" : `<span>${esc(a.label)}</span>`}${n > 1 ? `<u>×${n}</u>` : ""}<i class="rz"></i></div>`; }).join("");
+    return `<div class="blk act c-${a.cat}${sword ? " sword" : ""}${a.ghost ? " ghost" : ""}${n > 1 ? " grp" : ""}${actSel.has(a.id) ? " sel" : ""}${a.est ? " est" : ""}" data-k="act" data-id="${esc(a.id)}"${n > 1 ? ` data-ids="${esc(g.items.map(x => x.id).join("|"))}"` : ""} title="${esc(grpTitle(g, fmt1))}${a.est ? " (estimé)" : ""}" style="left:${pc(g.T)}%;width:${Math.max(sword ? 0 : 0.8, pc(n > 1 ? g.end - g.T : a.len))}%;top:${lanes[i] * LH + 3}px;height:${LH - 2}px"><i class="rl"></i>${sword ? SWORD : a.icon ? `<img src="${esc(iconSrc(a.icon))}" alt="">` : a.glyph !== a.label ? `<em>${esc(a.glyph)}</em>` : ""}${sword ? "" : `<span>${esc(a.label)}</span>`}${n > 1 ? `<u>×${n}</u>` : ""}<i class="rz"></i></div>`; }).join("");
   const fxLaneEnd: number[] = [], fxLane: number[] = [];   // effets qui se chevauchent : empiles sur plusieurs couloirs
   fxs.map((f, i) => [f, i] as const).sort((x, y) => x[0].s - y[0].s).forEach(([f, i]) => { let l = fxLaneEnd.findIndex(en => en <= f.s + 0.001); if (l < 0) { l = fxLaneEnd.length; fxLaneEnd.push(0); } fxLaneEnd[l] = f.e; fxLane[i] = Math.min(l, 2); });
   const fxH = Math.max(1, Math.min(3, fxLaneEnd.length)) * 26 + 4;
@@ -2144,11 +2174,12 @@ function drawSuggestions() {
     if ((e.target as HTMLElement).dataset.rm) { manual = manual.filter(t => t !== it.t); update(); } else focusAt(it.t);
   }));
 }
+let detecting = false;
 async function detect() {
-  const b = $<HTMLButtonElement>("#pk"); b.disabled = true; b.textContent = "Analyse de l'audio…";
+  if (detecting) return; detecting = true; ctx.toast("Analyse de l'audio…");
   try { peaks = await invoke<number[]>("detect_peaks", { video: g.video }); update(); ctx.toast(peaks.length ? `${peaks.length} moments forts détectés` : "Aucun pic audio marqué détecté"); }
   catch (e) { ctx.toast("Analyse impossible : " + String(e)); }
-  b.disabled = false; b.textContent = "Détecter les moments forts audio";
+  detecting = false;
 }
 
 /* ================= mediatheque (import local : MP4 / MOV / WebM / MP3 / WAV) ================= */
@@ -2240,19 +2271,42 @@ function montMenu(e: MouseEvent) {
 /* ================= panneaux ================= */
 const row = (l: string, inner: string) => `<div class="srow"><span>${l}</span>${inner}</div>`;
 const opts = (list: [string, string][], cur: string) => list.map(([v2, l]) => `<option value="${v2}"${v2 === cur ? " selected" : ""}>${l}</option>`).join("");
+/** Etat replie / deplie des groupes (garde d'un affichage a l'autre) : cle = onglet + titre. */
+const foldState = new Map<string, boolean>();
+/** Allege le panneau SANS retirer de fonction : les longues explications deviennent un « Aide » replie, et chaque groupe titre se replie.
+ *  Les elements sont DEPLACES (pas recrees) : les ecouteurs deja poses restent valides. `data-fold="closed"` = replie par defaut. */
+function tidyPanel(pn: HTMLElement) {
+  pn.querySelectorAll<HTMLElement>("p.hint").forEach(p => {
+    if ((p.textContent ?? "").trim().length < 70 || p.closest("details")) return;
+    const d = document.createElement("details"), sm = document.createElement("summary"); d.className = "hlp"; sm.textContent = "Aide"; sm.title = "Afficher / masquer l'explication";
+    p.replaceWith(d); d.append(sm, p);
+  });
+  pn.querySelectorAll<HTMLElement>(":scope > .grp").forEach(gp => {
+    const h = gp.firstElementChild as HTMLElement | null; if (!h || !h.classList.contains("lbl") || gp.children.length < 3) return;
+    const key = `${tab}:${(h.textContent ?? "").replace(/\d+/g, "#").trim().slice(0, 40)}`, d = document.createElement("details"), sm = document.createElement("summary"), body = document.createElement("div");
+    d.className = "fold " + gp.className; body.className = "fb"; d.open = foldState.get(key) ?? gp.dataset.fold !== "closed";
+    sm.append(h); [...gp.children].forEach(c => body.append(c)); d.append(sm, body); gp.replaceWith(d);
+    d.addEventListener("toggle", () => foldState.set(key, d.open));
+  });
+}
+let lastTab = "";
 function renderPanel() {
   document.querySelectorAll<HTMLElement>("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.t === tab));
+  if (tab !== lastTab) { lastTab = tab; $("#pn").scrollTop = 0; }   // nouvel onglet : on repart du haut
+  const ptl = document.querySelector("#ptl"); if (ptl) ptl.textContent = TABS.find(t => t[0] === tab)?.[1] ?? "";
   const pn = $("#pn");
   if (tab === "pre") panelMontage(pn, montHost); else if (tab === "seq") panelSeq(pn); else if (tab === "layout") panelLayout(pn); else if (tab === "media") panelMedia(pn); else if (tab === "text") panelText(pn); else if (tab === "kb") panelKb(pn); else if (tab === "fx") panelFx(pn);
   else if (tab === "audio") panelAudio(pn); else if (tab === "caps") panelCaps(pn); else panelStyle(pn);
+  tidyPanel(pn);
 }
 const sl = (f: string, k: string, label: string, min: number, max: number, val: number, u: string) =>
   row(`${label} : <b>${Math.round(val)} ${u}</b>`, `<input type="range" data-f="${f}" data-k="${k}" min="${min}" max="${max}" value="${Math.round(val)}">`);
 function panelSeq(pn: HTMLElement) {
   const sg = segs[sel];
-  pn.innerHTML = `<div class="grp"><div class="lbl">Séquences (${segs.length}) — l'ordre de la liste = l'ordre du montage</div>
+  pn.innerHTML = `<div class="grp"><div class="lbl">Séquences (${segs.length})</div>
     <div class="sgl">${segs.map((s, i) => `<button class="sgc${i === sel ? " on" : ""}" data-i="${i}"><b>${i + 1}</b><span>${fmt1(s.s)} → ${fmt1(s.e)}</span><small>${s.speed}× · ${lens[i].toFixed(1)} s</small></button>`).join("")}</div>
-    <div class="edrow"><button class="btn s" id="mvl">◀ Avant</button><button class="btn s" id="mvr">Après ▶</button><button class="btn s" id="dup">Dupliquer</button><button class="btn s" id="rmv">Supprimer</button></div></div>
+    <div class="edrow fill4"><button class="btn s" id="mvl">◀ Avant</button><button class="btn s" id="mvr">Après ▶</button><button class="btn s" id="dup">Dupliquer</button><button class="btn s" id="rmv">Supprimer</button></div>
+    <p class="hint">L'ordre de la liste est l'ordre du montage : « Avant » et « Après » déplacent la séquence choisie.</p></div>
     <div class="grp"><div class="lbl">Séquence ${sel + 1}</div>
     ${row("Vitesse", `<select id="spd">${SPEEDS.map(x => `<option value="${x}"${x === sg.speed ? " selected" : ""}>${x === 1 ? "Normale" : x < 1 ? `Ralenti ${x}×` : `Accéléré ${x}×`}</option>`).join("")}</select>`)}
     ${row(`Zoom : <b id="zv">${Math.round(sg.zoom * 100)} %</b>`, `<input id="zm" type="range" min="100" max="250" value="${Math.round(sg.zoom * 100)}">`)}
@@ -2432,7 +2486,7 @@ function overlayRows(pn: HTMLElement) {
 }
 const KCATS: [ActCat, string, string][] = [["spell", "Sorts", "Q W E R et sorts d'invocateur D / F"], ["aa", "Auto-attaques", "touche A (attaque-déplacement)"], ["item", "Objets activables", "Zhonya, Ceinture-fusée, Rédemption, Solari, Youmuu, Éviscérateur…"], ["clutch", "Objets clutch (estimé)", "Arc-bouclier, Sterak, Ange gardien, Malmortius"], ["event", "Événements (frise seule)", "kills, morts, objectifs"]];
 function panelKb(pn: HTMLElement) {
-  const n = g.inputs?.length ?? 0, all = getActs(), alive2 = (a: Act) => !actEd[a.id]?.del;
+  const n = g.inputs?.length ?? 0, all = getActs().filter(a => !a.ghost), alive2 = (a: Act) => !actEd[a.id]?.del;
   const cnt = (c: ActCat) => all.filter(a => a.cat === c && alive2(a)).length, nDel = all.filter(a => !alive2(a)).length;
   const sA = kbActions(false).filter(a => actSel.has(a.id)), one = sA.length === 1 ? sA[0] : null;
   const f2 = (x: number) => x.toFixed(2);
@@ -2442,12 +2496,18 @@ function panelKb(pn: HTMLElement) {
     : `<div class="lbl">${sA.length} actions sélectionnées</div><div class="edrow"><span class="mu">Décaler</span>${[[-1, "−1 s"], [-0.1, "−0,1"], [0.1, "+0,1"], [1, "+1 s"]].map(([d, l]) => `<button class="btn s" data-nd="${d}">${l}</button>`).join("")}</div>`;
   pn.innerHTML = `<div class="grp"><label class="chk"><input type="checkbox" id="kbon"${kb.on ? " checked" : ""}> Afficher l'overlay des actions sur la vidéo</label>
     <p class="hint">${n ? `${n} touches enregistrées. Riot ne fournit ni les sorts réellement lancés ni les auto-attaques : sorts, attaque-déplacement et objets activables viennent des touches pressées ; les objets clutch sont estimés d'après ta vie.` : "Aucune touche enregistrée pour cette partie (les nouvelles parties les enregistrent). L'aperçu grisé sert à placer et dimensionner l'overlay : sa position et sa taille sont mémorisées pour tes prochaines parties."}</p></div>
+    ${n ? `<div class="grp"><div class="lbl">Sorts retenus</div>
+      <div class="seg" id="kcast">${([[0, "Tous les appuis"], [1, "Lancers réels"], [2, "Strict"]] as [CastMode, string][]).map(([c, l]) => `<button data-c="${c}" class="${kb.cast === c ? "on" : ""}">${l}</button>`).join("")}</div>
+      <div class="mu castinfo">${kb.cast === 0 ? "Chaque appui sur Q W E R D F est affiché." : `<b>${castIgnored}</b> appui${castIgnored > 1 ? "s" : ""} sans effet écarté${castIgnored > 1 ? "s" : ""} (recharge, sort pas appris, double appui).`} ${g.skill_log?.length ? "Recharge exacte (rangs enregistrés)." : "Recharge estimée avec prudence."}</div>
+      <label class="chk"><input type="checkbox" id="kghost"${kb.ghost ? " checked" : ""}><span>Montrer les appuis écartés (grisés)</span></label>
+      <p class="hint">Riot n'indique pas si une touche a vraiment lancé le sort. « Lancers réels » écarte les appuis faits pendant la recharge, sur un sort pas encore appris, ou en double ; « Strict » est plus sévère. Un appui écarté à tort : clic droit dessus dans la frise, « Compter comme un lancer ».</p></div>` : ""}
     <div class="grp"><div class="lbl">Afficher dans la frise et l'overlay</div>
     ${KCATS.map(([c, l, d]) => `<label class="chk kc" title="${esc(d)}"><input type="checkbox" data-cat="${c}"${kb.cats[c] ? " checked" : ""}><span class="kdot c-${c}"></span><span>${l} <b class="mu">${cnt(c)}</b></span></label>`).join("")}
     ${row("Inclure les clics droits (RC)", `<input type="checkbox" id="kbrc"${kb.rc ? " checked" : ""}>`)}</div>
     <div class="grp"><div class="lbl">Frise d'actions</div>${selUi}
     <div class="edrow"><button class="btn s" id="actall">Tout sélectionner</button><button class="btn s" id="actdel"${sA.length ? "" : " disabled"}>Supprimer</button><button class="btn s" id="actrt"${sA.length ? "" : " disabled"} title="Remet début et durée d'origine">Réinitialiser le timing</button><button class="btn s" id="actrs"${nDel ? "" : " disabled"}>Restaurer (${nDel})</button></div>
     <p class="hint">Glisse un bloc pour le déplacer, ses bords pour régler début et fin. Suppr efface la sélection.</p></div>
+    <div class="grp" data-fold="closed"><div class="lbl">Apparence de l'overlay</div>
     ${row("Orientation", `<div class="seg" id="kbo"><button data-o="h" class="${kb.orient === "h" ? "on" : ""}">Horizontal</button><button data-o="v" class="${kb.orient === "v" ? "on" : ""}">Vertical</button></div>`)}
     ${row(`Échelle : <b>${kb.scale} %</b>`, `<input type="range" data-k="scale" min="40" max="250" value="${kb.scale}">`)}
     ${row(`Espacement : <b>${kb.gap} px</b>`, `<input type="range" data-k="gap" min="10" max="80" value="${kb.gap}">`)}
@@ -2457,8 +2517,10 @@ function panelKb(pn: HTMLElement) {
     ${row(`Durée d'affichage : <b>${kb.dur.toFixed(1)} s</b>`, `<input type="range" data-k="dur" min="5" max="60" value="${Math.round(kb.dur * 10)}">`)}
     ${row(`Actions visibles : <b>${kb.hist}</b>`, `<input type="range" data-k="hist" min="1" max="8" value="${kb.hist}">`)}
     <div class="edrow"><button class="btn s" id="kbc" title="Recentrer l'overlay horizontalement">Centrer</button><button class="btn s" id="kbr" title="Remettre la position, la taille et les réglages par défaut">Réinitialiser</button></div>
-    <p class="hint">Taille : poignées d'angle de l'overlay sur le moniteur, ou curseur « Échelle ». Glisse l'overlay pour le placer (aimantation au centre). Il est incrusté tel quel à l'export.</p>`;
+    <p class="hint">Taille : poignées d'angle de l'overlay sur le moniteur, ou curseur « Échelle ». Glisse l'overlay pour le placer (aimantation au centre). Il est incrusté tel quel à l'export.</p></div>`;
   const touch = () => { kbCache = null; saveKb(); drawMaster(); dirty = true; };
+  pn.querySelectorAll<HTMLElement>("#kcast button").forEach(b => (b.onclick = () => { kb.cast = Number(b.dataset.c) as CastMode; actsCache = null; actSel = new Set(); touch(); renderPanel(); }));
+  const kg = pn.querySelector<HTMLInputElement>("#kghost"); if (kg) kg.onchange = () => { kb.ghost = kg.checked; actsCache = null; touch(); renderPanel(); };
   $("#kbon").onchange = () => { kb.on = ($("#kbon") as HTMLInputElement).checked; if (!kb.on) kbSel = false; touch(); };
   $("#kbrc").onchange = () => { kb.rc = ($("#kbrc") as HTMLInputElement).checked; touch(); };
   pn.querySelectorAll<HTMLInputElement>("input[data-cat]").forEach(c => (c.onchange = () => { kb.cats[c.dataset.cat as ActCat] = c.checked; actSel = new Set([...actSel].filter(id => kbActions(false).some(a => a.id === id))); touch(); renderPanel(); }));
@@ -2484,7 +2546,7 @@ function panelKb(pn: HTMLElement) {
     touch();
   }));
   $("#kbc").onclick = () => { kb.x = 0.5; touch(); };
-  $("#kbr").onclick = () => { kb = { ...DEFKB, on: kb.on, cats: { ...kb.cats } }; touch(); renderPanel(); };
+  $("#kbr").onclick = () => { kb = { ...DEFKB, on: kb.on, cast: kb.cast, ghost: kb.ghost, cats: { ...kb.cats } }; touch(); renderPanel(); };
 }
 function panelText(pn: HTMLElement) {
   pn.innerHTML = `<div class="grp"><div class="lbl">Texte libre</div>
@@ -2539,9 +2601,9 @@ function panelAudio(pn: HTMLElement) {
   });
 }
 function panelCaps(pn: HTMLElement) {
-  pn.innerHTML = `<div class="grp"><div class="lbl">Texte rapide : collé puis réparti sur toute la vidéo</div>
-    <textarea id="ct" rows="3" placeholder="Colle ou écris ton texte ici…"></textarea><button class="btn" id="csp">Répartir sur la vidéo</button></div>
-    <div class="grp"><div class="lbl">Ajouter une ligne à la position de lecture</div>
+  pn.innerHTML = `<div class="grp"><div class="lbl">Texte rapide</div>
+    <textarea id="ct" rows="3" placeholder="Colle ou écris ton texte : il sera réparti sur toute la vidéo…"></textarea><button class="btn" id="csp">Répartir sur la vidéo</button></div>
+    <div class="grp"><div class="lbl">Ajouter une ligne</div>
     <div class="edrow"><input id="cl" class="tx" placeholder="Texte…"><button class="btn" id="cad">Ajouter</button></div></div>
     <div class="lbl">Lignes (${caps.length})</div><div id="clist"></div>
     <p class="hint">Transcription automatique (Whisper) : pas encore incluse, la saisie est manuelle.</p>`;

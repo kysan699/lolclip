@@ -200,3 +200,33 @@ PRESETS DE MONTAGE (onglet « ⚡ Presets » de l'editeur, bouton « ⚡ Presets
   (tes propres effets et textes ne sont jamais touches). Si la piste Vidéo est verrouillée, le preset est refusé (déverrouille-la d'abord).
 - Case « Appliquer automatiquement à l'ouverture de l'éditeur » (sur la carte du preset) : il se lance tout seul sur chaque nouveau montage (jamais d'export automatique).
 - Les presets sont gardes dans l'application (stockage local de ton PC). Le format et la disposition ne font pas partie de l'historique Ctrl+Z.
+
+======================================================================
+ V3.1 : SORTS EN DOUBLE CORRIGES, PRESETS PAR TYPE, EDITEUR EPURE
+======================================================================
+
+FRISE D'ACTIONS : UN SORT = UN LANCER
+- Le jeu enregistre chaque APPUI sur Q W E R D F, meme quand le sort est en recharge. Ces appuis sans effet ne s'affichent plus : ni dans la frise,
+  ni sur la video, ni dans l'export. Sont ecartes : les appuis pendant la recharge, sur un sort pas encore appris, et les doubles appuis.
+- Onglet « Actions » > « Sorts retenus » : « Tous les appuis » (comme avant) / « Lancers reels » (par defaut) / « Strict ».
+  Le nombre d'appuis ecartes est indique ; « Montrer les appuis ecartes » les affiche en pointilles dans la frise.
+  Un appui ecarte a tort : clic droit dessus > « Compter comme un lancer ».
+- Parties enregistrees avec cette version : l'appli note aussi le rang de chaque sort et ta hate de competence, donc la recharge est EXACTE.
+  Parties plus anciennes : la recharge est estimee avec prudence (on prefere garder un doute que supprimer un vrai lancer).
+- Les reactivations (Sylas E2, Lee Sin Q2...) restent comptees comme des phases du meme sort.
+
+PRESETS : CREER LE SIEN PAR TYPE, NOM AUTOMATIQUE
+- « + Nouveau preset » demande d'abord un TYPE de montage : Short kills, Multikill cinema, TikTok dynamique, Resume de partie, Objectifs et teamfights,
+  Fails et morts, ou Vierge. Le type donne la recette de depart ; tu regles ensuite chaque etape.
+- Le NOM est genere par l'appli : type · format · duree visee · style (ex. « Multikill cinema + Morts · 16:9 · 60 s · Speed ramp »). Il se met a jour
+  quand tu changes la recette. Tape ton propre nom pour le garder tel quel ; recoche « Nom automatique » pour revenir au nom genere.
+  Deux presets ne portent jamais le meme nom (un « (2) » est ajoute).
+- « Enregistrer mon montage actuel » donne aussi un nom automatique.
+
+EDITEUR PLUS LISIBLE (toutes les fonctions sont conservees)
+- Onglets : une seule rangee d'icones (survole pour voir le nom) ; l'en-tete du panneau indique l'onglet ouvert.
+- Les groupes de reglages se replient (clic sur leur titre ; l'etat est retenu), les longues explications sont rangees derriere « Aide », et les reglages
+  d'apparence de l'overlay sont replies par defaut.
+- Barre d'outils de la timeline sur une seule ligne : Annuler / Retablir en icones, « Marqueur (M) » et « Detecter les pics audio » dans le menu « ⋯ ».
+- Theme clair : la barre du haut de l'editeur est lisible.
+

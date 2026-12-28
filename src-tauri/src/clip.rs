@@ -1,7 +1,7 @@
 use std::{path::{Path, PathBuf}, process::{Command as StdCommand, Stdio}, sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
 use tauri::State;
 use tokio::io::AsyncReadExt;
-use crate::{ffmpeg::{self, Run}, fsutil::{blocking, checked_in, clean_stem, unique_path, write_atomic}, models::{GameMeta, ItemSnap, Loadout},
+use crate::{ffmpeg::{self, Run}, fsutil::{blocking, checked_in, clean_stem, unique_path, write_atomic}, models::{GameMeta, ItemSnap, Loadout, SkillSnap},
             recorder::{export_encoder, ffmpeg_cmd}, AppState};
 
 /// Generation d'annulation : `clip_cancel` l'incremente. Une tache lancee avant l'annulation s'arrete ; celles lancees apres ne sont pas touchees.
@@ -41,12 +41,18 @@ fn clip_meta_for(base: &GameMeta, clip: &Path, off: f64, dur: f64) -> Option<Gam
         if s.t <= off { cur = Some(s); } else if s.t - off <= dur { log.push(ItemSnap { t: s.t - off, items: s.items.clone() }); }
     }
     if let Some(c) = cur { log.insert(0, ItemSnap { t: 0.0, items: c.items.clone() }); }
+    // rangs des sorts : etat valide au debut du clip, puis les changements survenus pendant le clip
+    let (mut cur_sk, mut skill_log): (Option<&SkillSnap>, Vec<SkillSnap>) = (None, Vec::new());
+    for s in &base.skill_log {
+        if s.t <= off { cur_sk = Some(s); } else if s.t - off <= dur { skill_log.push(SkillSnap { t: s.t - off, ..s.clone() }); }
+    }
+    if let Some(c) = cur_sk { skill_log.insert(0, SkillSnap { t: 0.0, ..c.clone() }); }
     Some(GameMeta {
         id: clip.file_stem()?.to_string_lossy().into_owned(), title: None, video: clip.to_string_lossy().into_owned(),
         started_at: base.started_at, duration: dur, champion: base.champion.clone(), kills: base.kills, deaths: base.deaths, assists: base.assists,
         result: base.result.clone(), events, players: base.players.clone(), my_team: base.my_team.clone(), inputs,
         loadout: Loadout { champion_id: base.loadout.champion_id.clone(), spell_d: base.loadout.spell_d.clone(), spell_f: base.loadout.spell_f.clone(), item_log: log },
-        hp_log,
+        hp_log, skill_log,
     })
 }
 
@@ -209,6 +215,7 @@ mod tests_cut {
         GameMeta { id: "game_1".into(), title: Some("t".into()), video: "game_1.mp4".into(), started_at: 5, duration: 100.0, champion: "Ahri".into(), kills: 2, deaths: 0, assists: 1,
             result: Some("Win".into()), events: vec![ev(5.0), ev(20.0), ev(40.0)], players: vec![], my_team: None,
             inputs: (0..60).map(|i| InputEv { t: i as f64, k: "Q".into() }).collect(), hp_log: (0..60).map(|i| HpSample { t: i as f64, hp: 1.0 }).collect(),
+            skill_log: vec![SkillSnap { t: 2.0, q: 1, w: 0, e: 0, r: 0, haste: 0.0 }, SkillSnap { t: 12.0, q: 1, w: 1, e: 0, r: 0, haste: 0.0 }, SkillSnap { t: 20.0, q: 2, w: 1, e: 1, r: 0, haste: 10.0 }, SkillSnap { t: 90.0, q: 5, w: 5, e: 5, r: 3, haste: 20.0 }],
             loadout: Loadout { champion_id: "Ahri".into(), spell_d: "D".into(), spell_f: "F".into(),
                 item_log: vec![ItemSnap { t: 0.0, items: vec![ItemSlot { slot: 0, id: 1 }] }, ItemSnap { t: 15.0, items: vec![ItemSlot { slot: 0, id: 2 }] }, ItemSnap { t: 35.0, items: vec![ItemSlot { slot: 0, id: 3 }] }] } }
     }
@@ -220,6 +227,9 @@ mod tests_cut {
         assert_eq!(m.events.len(), 1);
         assert!((m.events[0].video_time - 5.0).abs() < 1e-9);
         assert!(m.inputs.iter().all(|e| e.t >= -0.05 && e.t <= 10.05) && m.inputs.len() == 11);
+        // rangs : etat a 15 s (w appris a 12 s) au debut du clip, puis le changement a 20 s -> 5 s ; rien apres la fin du clip
+        assert_eq!(m.skill_log.len(), 2);
+        assert_eq!((m.skill_log[0].t, m.skill_log[0].w, m.skill_log[1].t, m.skill_log[1].e), (0.0, 1, 5.0, 1));
         assert_eq!(m.loadout.item_log.len(), 1);
         assert_eq!((m.loadout.item_log[0].t, m.loadout.item_log[0].items[0].id), (0.0, 2));
         assert_eq!((m.id.as_str(), m.duration, m.title.is_none(), m.champion.as_str()), ("c1", 10.0, true, "Ahri"));

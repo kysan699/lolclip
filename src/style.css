@@ -822,3 +822,89 @@ h3.sec, .ckb .cks, table.keys th { letter-spacing: .14em; color: var(--gold); }
 /* ---- calme : pas de mouvement si l'utilisateur le demande ---- */
 body.a-calm .row:hover { transform: none; }
 @media (prefers-reduced-motion: reduce) { .row:hover { transform: none; } }
+
+/* ======================================================================
+   ÉDITEUR ÉPURÉ : moins de bruit, plus d'air ; aucune fonction retirée.
+   Onglets = une rangée d'icônes (l'onglet actif est nommé dans l'en-tête), groupes repliables, aides repliées,
+   barre d'outils sur une ligne (outils rares dans « ⋯ »), séquence courante discrète.
+   ====================================================================== */
+#lp .tabs { display: flex; flex-wrap: nowrap; gap: 2px; margin: 8px 10px 0; padding: 0 0 8px; background: none; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.ed .tabs button { flex: 1 1 0; min-width: 0; padding: 8px 0; display: grid; place-items: center; background: none; border: 0; border-radius: 8px; color: var(--mu); font-weight: 500; box-shadow: none; }
+.ed .tabs button .tl { display: none; }
+.ed .tabs button:hover { background: var(--hover); color: var(--tx); border-color: transparent; }
+.ed .tabs button.on { background: color-mix(in srgb, var(--gold) 15%, transparent); color: var(--gold2); box-shadow: inset 0 -2px 0 var(--gold); font-weight: 600; }
+.ed .tabs button.on::after { display: none; }
+.ed .tabs button:focus-visible { outline: 2px solid var(--gold); outline-offset: -2px; }
+.ph .mu#ptl { color: var(--gold2); font-weight: 600; letter-spacing: .06em; text-transform: uppercase; font-size: 10.5px; }
+.ph .mu#ptl::before { content: "· "; color: var(--mu); }
+#pn.pbody { padding: 12px 14px 18px; }
+#pn .srow { margin-bottom: 10px; }
+
+/* groupes repliables (créés par tidyPanel) */
+.fold { margin: 0 0 2px; border-bottom: 1px solid var(--line); }
+.fold > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 8px; padding: 11px 2px; color: var(--mu); user-select: none; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::before { content: ""; flex: none; width: 6px; height: 6px; border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor; transform: rotate(-45deg); transition: transform .15s; margin: 0 3px 0 1px; }
+.fold[open] > summary::before { transform: rotate(45deg); }
+.fold > summary:hover { color: var(--tx); }
+.fold > summary .lbl { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase; color: inherit; }
+.fold > .fb { padding: 0 2px 14px; }
+.fold > .fb > .lbl:first-child { margin-top: 0; }
+
+/* aides longues : un « ? » discret qui déplie le texte */
+.hlp { margin: 6px 0 10px; }
+.hlp > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--mu); user-select: none; }
+.hlp > summary::-webkit-details-marker { display: none; }
+.hlp > summary::before { content: "?"; width: 15px; height: 15px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 50%; font-size: 10px; font-weight: 700; }
+.hlp > summary:hover, .hlp[open] > summary { color: var(--tx); }
+.hlp > summary:hover::before, .hlp[open] > summary::before { border-color: var(--gold3); color: var(--gold2); }
+.hlp > p.hint { margin: 6px 0 0; padding: 8px 10px; background: var(--bg); border-left: 2px solid var(--gold3); border-radius: 0 8px 8px 0; line-height: 1.5; }
+.castinfo { font-size: 12px; margin: 8px 0 4px; line-height: 1.45; } .castinfo b { color: var(--gold2); }
+.ed .seg button.on { background: color-mix(in srgb, var(--gold) 20%, var(--bg)); color: var(--gold2); box-shadow: inset 0 0 0 1px var(--gold3); }
+
+/* barre d'outils de la timeline : une ligne, boutons discrets */
+.tbar { gap: 4px; padding: 7px 12px; }
+.tbar .btn.s { background: none; border-color: transparent; color: var(--tx); padding: 5px 10px; }
+.tbar .btn.s:hover { background: var(--hover); border-color: transparent; }
+.tbar .btn.s:disabled { opacity: .35; }
+.tbar .btn.s.tool.on { background: color-mix(in srgb, var(--gold) 16%, transparent); color: var(--gold2); box-shadow: inset 0 0 0 1px var(--gold3); }
+.tbar .ib2 { min-width: 30px; padding: 5px 0; text-align: center; font-size: 15px; line-height: 1; }
+.tbar .vsep { margin: 0 6px; height: 16px; opacity: .7; }
+.tbar .snapw { color: var(--mu); font-size: 12px; margin-left: -2px; } .tbar .snapw input { width: 40px; background: none; border: 1px solid var(--line); text-align: center; padding: 3px 2px; }
+.tbar .tc { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 3px 9px; }
+.tbar #tzs { width: 90px; }
+#tp #bnd { margin: 2px 12px 2px; font-size: 12px; color: var(--mu); gap: 1px; }
+#bnd .btn.s { background: none; border-color: transparent; color: var(--mu); padding: 2px 7px; font-size: 11.5px; }
+#bnd .btn.s:hover { background: var(--hover); color: var(--tx); }
+#bnd b { color: var(--gold2); }
+#sug.chips { padding: 6px 12px 10px; gap: 5px; max-height: 64px; }
+#sug .chip2 { padding: 2px 9px; font-size: 12px; opacity: .9; } #sug .chip2:hover { opacity: 1; }
+
+/* moniteur de programme : commandes plus aérées, bordure d'activité discrète (or) */
+.mctl { gap: 6px 8px; padding: 8px 12px; }
+.mctl select { background: transparent; }
+.pnl.active { border-color: var(--gold3); box-shadow: none; }
+.pnl.active > .ph { background: linear-gradient(90deg, rgba(200,170,110,.14), transparent 70%); }
+.pnl.active > .ph::before { background: var(--gold); }
+
+/* actions ecartees par le filtre « lancers reels » : fantomes dans la frise */
+.blk.act.ghost { background: transparent; border: 1px dashed var(--mu); opacity: .5; }
+.blk.act.ghost img { filter: grayscale(1); }
+.blk.act.ghost.sel { opacity: .9; }
+.tzg { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.tbar .btn.s { padding: 5px 8px; } .tbar #tzs { width: 72px; }
+.edrow.fill4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 8px 0 4px; }
+.edrow.fill4 .btn.s { padding: 5px 2px; font-size: 12px; white-space: nowrap; text-align: center; }
+
+/* presets : choix du type de montage, nom automatique */
+.mtl { display: grid; gap: 8px; }
+.mtype { display: flex; gap: 12px; align-items: center; text-align: left; width: 100%; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; color: var(--tx); cursor: pointer; transition: border-color .15s, background .15s; }
+.mtype:hover, .mtype:focus-visible { border-color: var(--gold3); background: color-mix(in srgb, var(--gold) 8%, var(--bg)); outline: none; }
+.mtype .mpi { flex: none; width: 36px; height: 40px; display: grid; place-items: center; font-size: 19px; background: linear-gradient(145deg, #1d2f52, #0f1b33); clip-path: var(--hexclip); }
+.mtype b { display: block; font-size: 13.5px; } .mtype small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--mu); line-height: 1.4; }
+.mptype { font-size: 11.5px; color: var(--mu); margin: 2px 0 8px; } .mptype b { color: var(--gold2); font-weight: 600; }
+.mpauto { margin: 8px 0 4px; align-items: flex-start; } .mpauto small { display: block; font-size: 11px; line-height: 1.35; margin-top: 1px; }
+.mpbar { display: grid; grid-template-columns: 1.3fr 1fr 1fr; bottom: -18px; z-index: 2; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0 12px; margin: 8px 0 0; }
+.mpbar .btn { padding: 8px 6px; white-space: nowrap; text-align: center; }
+/* thème clair : la barre du haut de l'éditeur suit le reste de l'éditeur (sombre) */
+:root[data-theme=light] #page.ed-mode, :root[data-theme=light] .modal { --side: #070e1b; }

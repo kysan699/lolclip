@@ -4,6 +4,7 @@
 //! - Rien n'est lu tant que League of Legends n'est pas la fenetre active : la frappe dans un autre logiciel n'est jamais vue.
 //! - Seules les touches de la liste ci-dessous sont gardees (jamais de texte libre).
 //! - Limite : impossible de savoir si une touche a reellement lance un sort (recharge, mana) ni si on tape dans le chat.
+//!   L'editeur ecarte ensuite les appuis sans effet (recharge Data Dragon + rangs et hate releves dans `skill_log`) : voir `src/casts.ts`.
 use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use crate::models::InputEv;
 

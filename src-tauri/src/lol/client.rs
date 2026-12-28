@@ -82,15 +82,10 @@ impl LiveClient {
         })
     }
 
-    /// Vie actuelle du joueur actif en fraction (0..1) : `championStats.currentHealth / maxHealth`.
-    pub async fn vitals(&self) -> Result<f64> {
+    /// Vie (fraction 0..1) et, si l'API les donne, rangs des sorts Q W E R + hate de competence du joueur actif (un seul appel).
+    pub async fn vitals(&self) -> Result<Vitals> {
         let v = self.get("activeplayer").await?;
-        let s = &v["championStats"];
-        let (cur, max) = (s["currentHealth"].as_f64(), s["maxHealth"].as_f64());
-        match (cur, max) {
-            (Some(c), Some(m)) if m > 0.0 => Ok((c / m).clamp(0.0, 1.0)),
-            _ => Err(anyhow!("vie indisponible")),
-        }
+        parse_vitals(&v)
     }
 
     pub async fn snapshot(&self, me: &str) -> Result<Snapshot> {
@@ -110,5 +105,59 @@ impl LiveClient {
     }
 }
 
+/// Etat du joueur actif : vie en fraction, et `skills` = ([Q, W, E, R] rangs, hate de competence ou -1 si absente) quand l'API les fournit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Vitals { pub hp: f64, pub skills: Option<([u8; 4], f64)> }
+
+/// Lit la reponse de `/activeplayer` : `championStats.currentHealth / maxHealth`, `abilities.<Q|W|E|R>.abilityLevel`, `championStats.abilityHaste`.
+pub fn parse_vitals(v: &Value) -> Result<Vitals> {
+    let s = &v["championStats"];
+    let hp = match (s["currentHealth"].as_f64(), s["maxHealth"].as_f64()) {
+        (Some(c), Some(m)) if m > 0.0 => (c / m).clamp(0.0, 1.0),
+        _ => return Err(anyhow!("vie indisponible")),
+    };
+    let lv: Vec<Option<u64>> = ["Q", "W", "E", "R"].iter().map(|k| v["abilities"][*k]["abilityLevel"].as_u64()).collect();
+    let skills = if lv.iter().any(|x| x.is_some()) {
+        let n = |i: usize| lv[i].unwrap_or(0).min(9) as u8;
+        // -1 = hate non fournie par le jeu (l'editeur reste alors prudent)
+        let haste = s["abilityHaste"].as_f64().filter(|h| h.is_finite()).map_or(-1.0, |h| h.clamp(0.0, 1000.0));
+        Some(([n(0), n(1), n(2), n(3)], haste))
+    } else { None };
+    Ok(Vitals { hp, skills })
+}
+
 pub fn same_player(a: &str, b: &str) -> bool { norm(a) == norm(b) }
 fn norm(s: &str) -> String { s.split('#').next().unwrap_or(s).trim().to_lowercase() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn lit_vie_rangs_et_hate() {
+        let v = json!({"championStats":{"currentHealth":300.0,"maxHealth":600.0,"abilityHaste":25.5},
+            "abilities":{"Q":{"abilityLevel":3},"W":{"abilityLevel":1},"E":{"abilityLevel":2},"R":{"abilityLevel":0},"Passive":{}}});
+        let r = parse_vitals(&v).unwrap();
+        assert!((r.hp - 0.5).abs() < 1e-9);
+        assert_eq!(r.skills, Some(([3, 1, 2, 0], 25.5)));
+    }
+    #[test]
+    fn rangs_absents_ne_bloquent_pas_la_vie() {
+        let v = json!({"championStats":{"currentHealth":10.0,"maxHealth":10.0}});
+        let r = parse_vitals(&v).unwrap();
+        assert_eq!((r.hp, r.skills), (1.0, None));
+        assert!(parse_vitals(&json!({"championStats":{"currentHealth":1.0,"maxHealth":0.0}})).is_err());
+        assert!(parse_vitals(&json!({})).is_err());
+    }
+    #[test]
+    fn valeurs_aberrantes_bornees() {
+        let v = json!({"championStats":{"currentHealth":50.0,"maxHealth":10.0,"abilityHaste":-5.0},"abilities":{"E":{"abilityLevel":99}}});
+        let r = parse_vitals(&v).unwrap();
+        assert_eq!(r.hp, 1.0);
+        assert_eq!(r.skills, Some(([0, 0, 9, 0], 0.0)));
+        // hate absente : -1 (inconnue), pas 0
+        let v = json!({"championStats":{"currentHealth":5.0,"maxHealth":10.0},"abilities":{"Q":{"abilityLevel":1}}});
+        assert_eq!(parse_vitals(&v).unwrap().skills, Some(([1, 0, 0, 0], -1.0)));
+    }
+}

@@ -46,6 +46,9 @@ pub struct GameMeta {
     /// Points de vie du joueur (fraction 0..1) une fois par seconde : sert a estimer les declenchements d'objets "clutch".
     #[serde(default)]
     pub hp_log: Vec<HpSample>,
+    /// Rangs des sorts et hate de competence (parties enregistrees avec cette version ou plus recente ; vide sinon).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_log: Vec<SkillSnap>,
 }
 
 /// Vue legere d'une partie pour les listes : les gros tableaux (touches, vie, objets) sont ignores a la lecture sans etre alloues.
@@ -73,6 +76,11 @@ pub struct GameLite {
 /// Touche de jeu pressee (Q W E R D F A 1-7, clic droit "RC"), temps = temps video.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct InputEv { pub t: f64, pub k: String }
+
+/// Rangs des sorts (0 = pas encore appris) et hate de competence du joueur, releves quand ils changent : permet de savoir
+/// si une pression de touche a pu lancer un sort (recharge exacte) au lieu de la compter a tort.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct SkillSnap { pub t: f64, pub q: u8, pub w: u8, pub e: u8, pub r: u8, #[serde(default)] pub haste: f64 }
 
 /// Vie du joueur a un instant donne (temps video).
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

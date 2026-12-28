@@ -25,6 +25,8 @@ export interface MontagePreset {
   actions: { on: boolean; visible: boolean; scale: number };
   title: { on: boolean; text: string; dur: number };
   export: boolean;
+  /** Type de montage choisi a la creation (voir TYPES) et nom genere automatiquement tant que `autoName` est vrai. */
+  type?: string; autoName?: boolean;
 }
 
 /** Elements de travail : memes champs que ceux de l'editeur (structurellement compatibles). */
@@ -83,6 +85,8 @@ export function sanitizePreset(raw: unknown): MontagePreset | null {
     fx, trans: { on: bool(to.on, true), kind: /^[a-z]{2,14}$/.test(str(to.kind, "", 14)) ? (to.kind as string) : "fade", dur: num(to.dur, 0.4, 0.1, TR_MAX) },
     actions: { on: bool(ao.on, false), visible: bool(ao.visible, true), scale: num(ao.scale, 100, 40, 250) }, title: { on: bool(io.on, false), text: str(io.text, b.title.text, 80), dur: num(io.dur, 3, 0.5, 20) },
     export: bool((raw as { export?: unknown }).export, false),
+    ...(TYPES.some(t => t.id === (raw as { type?: unknown }).type) ? { type: (raw as { type: string }).type } : {}),
+    ...((raw as { autoName?: unknown }).autoName === true ? { autoName: true } : {}),
   };
 }
 
@@ -330,6 +334,59 @@ export const BUILTIN: MontagePreset[] = [
     p.trans = { on: true, kind: "fade", dur: 0.6 }; p.fx = [{ kind: "vig", on: "whole" }, { kind: "dip", on: "end" }]; p.actions = { on: true, visible: true, scale: 90 };
   }),
 ];
+
+/* ---------- types de montage et nom automatique ---------- */
+export interface MontageType { id: string; label: string; ico: string; desc: string; make: () => MontagePreset }
+const fromBuiltin = (id: string) => () => structuredClone(BUILTIN.find(b => b.id === id)!);
+/** Points de depart proposes a la creation d'un preset : la recette s'ajuste ensuite, le nom suit (voir `autoName`). */
+export const TYPES: MontageType[] = [
+  { id: "short", label: "Short kills", ico: "⚡", desc: "Tes kills en vertical : rythme court, zoom punch, titre.", make: fromBuiltin("b:short") },
+  { id: "multikill", label: "Multikill cinéma", ico: "🏆", desc: "Seulement tes multikills : ralenti à l'impact, flash, tremblement.", make: fromBuiltin("b:penta") },
+  { id: "tiktok", label: "TikTok dynamique", ico: "🔥", desc: "Rythme nerveux : kills, objectifs, glitch, transitions variées.", make: fromBuiltin("b:tiktok") },
+  { id: "resume", label: "Résumé de partie", ico: "🎬", desc: "Les temps forts de la partie en 16:9, marges larges, fondus.", make: fromBuiltin("b:resume") },
+  { id: "objectifs", label: "Objectifs et teamfights", ico: "🐉", desc: "Dragons, Baron, tours et tes multikills, en 16:9.", make: () => mk("u:t", "Objectifs", "🐉", "", p => {
+    p.format = { on: true, aspect: "16:9", layout: "center" };
+    p.cut = { on: true, kinds: ["objective", "multikill", "kill"], auto: true, pre: 8, post: 4, gap: 3, target: 90, scope: "video" };
+    p.zoom = { on: true, kinds: ["multikill"], z1: 1.2 }; p.fx = [{ kind: "flash", on: "multikill" }, { kind: "vig", on: "whole" }];
+    p.trans = { on: true, kind: "fade", dur: 0.5 }; p.actions = { on: true, visible: true, scale: 90 };
+  }) },
+  { id: "fails", label: "Fails et morts", ico: "💀", desc: "Tes morts au ralenti avec zoom et tremblement, pour rire (ou apprendre).", make: () => mk("u:t", "Fails", "💀", "", p => {
+    p.cut = { on: true, kinds: ["death"], auto: true, pre: 6, post: 3, gap: 2, target: 45, scope: "video" };
+    p.speed = { on: true, kinds: ["death"], mode: "slow", factor: 0.5 }; p.zoom = { on: true, kinds: ["death"], z1: 1.3 };
+    p.fx = [{ kind: "shake", on: "death" }, { kind: "dip", on: "end" }]; p.trans = { on: true, kind: "fadeblack", dur: 0.4 }; p.title = { on: true, text: "{champion} · {moment}", dur: 3 };
+  }) },
+  { id: "custom", label: "Vierge", ico: "✏️", desc: "Pars de zéro : seule la découpe sur tes kills est cochée.", make: () => blankPreset() },
+];
+const FX_SHORT: Record<string, string> = { punch: "Punch", zin: "Zoom avant", zout: "Zoom arrière", shake: "Tremblement", flash: "Flash", dip: "Fondu noir", vig: "Vignette", bars: "Bandes", mblur: "Flou", glitch: "Glitch" };
+const defKinds = new Map<string, Target[]>();
+const momentsLabel = (k: readonly Target[]) => (k.length >= 4 ? "Temps forts" : k.map(x => TARGETS.find(t => t[0] === x)?.[1] ?? x).join(" + "));
+/** Nom genere : type de montage (ou moments gardes) · format · duree visee · style le plus marquant. Pur et deterministe. */
+export function autoName(p: MontagePreset): string {
+  const t = TYPES.find(x => x.id === p.type && x.id !== "custom"), ks = p.cut.on ? p.cut.kinds : [];
+  let base = "Montage";
+  if (t) {
+    if (!defKinds.has(t.id)) defKinds.set(t.id, t.make().cut.kinds);
+    const extra = ks.filter(k => !defKinds.get(t.id)!.includes(k)); base = extra.length ? `${t.label} + ${momentsLabel(extra)}` : t.label;
+  } else if (ks.length) base = momentsLabel(ks);
+  const parts = [base];
+  if (p.format.on) parts.push(p.format.aspect);
+  if (p.cut.on && p.cut.target > 0) parts.push(`${Math.round(p.cut.target)} s`);
+  const style = p.speed.on ? (p.speed.mode === "ramp" ? "Speed ramp" : "Ralenti") : p.zoom.on ? "Zoom" : p.fx[0] ? FX_SHORT[p.fx[0].kind] ?? "" : p.trans.on && p.trans.kind === TR_MIXED ? "Transitions variées" : "";
+  if (style) parts.push(style);
+  return parts.join(" · ").slice(0, 60);
+}
+/** Ajoute « (2) », « (3) »… tant que le nom existe deja (sans tenir compte de la casse). */
+export function uniqueName(name: string, taken: readonly string[]): string {
+  const low = new Set(taken.map(x => x.trim().toLowerCase())); if (!low.has(name.trim().toLowerCase())) return name;
+  for (let n = 2; n < 100; n++) { const c = `${name.slice(0, 56 - String(n).length)} (${n})`; if (!low.has(c.toLowerCase())) return c; }
+  return name;
+}
+/** Nouveau preset a partir d'un type de montage : recette du type, nom genere, nom automatique active. */
+export function fromType(id: string): MontagePreset {
+  const t = TYPES.find(x => x.id === id) ?? TYPES[TYPES.length - 1], p = t.make();
+  p.id = blankPreset().id; p.type = t.id; p.autoName = true; p.ico = t.ico; p.desc = t.desc; p.name = autoName(p);
+  return p;
+}
 
 /* ---------- stockage ---------- */
 const KEY = "vmont", KEY_AUTO = "vmont:auto";

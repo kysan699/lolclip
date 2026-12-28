@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
 use super::{client::{same_player, LiveClient, Snapshot}, events::classify, input, process::Watcher};
-use crate::{models::{AudioMode, GameMeta, HpSample, InputEv, ItemSnap, Loadout, Settings}, recorder::{self, Recorder, RecorderConfig}};
+use crate::{models::{AudioMode, GameMeta, HpSample, InputEv, ItemSnap, Loadout, Settings, SkillSnap}, recorder::{self, Recorder, RecorderConfig}};
 
 const POLL: Duration = Duration::from_secs(1);
 const TAIL: Duration = Duration::from_secs(4);
@@ -66,6 +66,7 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
     // 3. Polling leger
     let (mut events, mut last_id) = (Vec::new(), -1i64);
     let mut hp_log: Vec<HpSample> = Vec::new();
+    let mut skill_log: Vec<SkillSnap> = Vec::new();
     let (mut snap, mut result) = (Snapshot::default(), None);
     let (mut fails, mut n, mut ended) = (0u8, 0u32, false);
     let mut tick = interval(POLL);
@@ -91,8 +92,14 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
             Err(_) => fails += 1,
         }
         // vie du joueur chaque seconde (estimation des objets "clutch" : boucliers, Ange gardien)
-        if let Ok(hp) = api.vitals().await {
-            hp_log.push(HpSample { t: (rec.elapsed().as_secs_f64() - STARTUP_LATENCY).max(0.0), hp: (hp * 1000.0).round() / 1000.0 });
+        if let Ok(vt) = api.vitals().await {
+            let t = (rec.elapsed().as_secs_f64() - STARTUP_LATENCY).max(0.0);
+            hp_log.push(HpSample { t, hp: (vt.hp * 1000.0).round() / 1000.0 });
+            // rangs des sorts + hate de competence (meme appel) : on ne note que les changements
+            if let Some(([q, w, e, r], haste)) = vt.skills {
+                let s = SkillSnap { t, q, w, e, r, haste: (haste * 10.0).round() / 10.0 };
+                if skill_log.last().map_or(true, |l| (l.q, l.w, l.e, l.r) != (s.q, s.w, s.e, s.r) || (l.haste - s.haste).abs() >= 1.0) { skill_log.push(s); }
+            }
         }
         if n % 5 == 0 || ended {
             if let Ok(s) = api.snapshot(&me).await { snap = s; }
@@ -119,7 +126,7 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, dir: &P
         title: None,
         id: id.clone(), video: video.to_string_lossy().into_owned(), started_at, duration,
         champion: snap.champion, kills: snap.kills, deaths: snap.deaths, assists: snap.assists,
-        result, events, players, my_team, inputs, loadout, hp_log,
+        result, events, players, my_team, inputs, loadout, hp_log, skill_log,
     };
     crate::fsutil::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_vec_pretty(&meta)?)?;   // atomique : jamais de JSON tronque
     let _ = app.emit("game-saved", &id);
