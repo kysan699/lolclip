@@ -11,9 +11,9 @@ Clic droit sur l'icone = menu (Ouvrir / Enregistrement auto / Quitter).
 IMPORTANT : dans League of Legends, Parametres > Video > Mode fenetre : "Sans bordure".
 Tes videos sont dans le dossier Videos\LoLClip.
 Si Windows affiche "Windows a protege votre ordinateur" : Informations complementaires > Executer quand meme.
-Demarrer avec Windows : touche Windows + R, tape shell:startup, mets-y un raccourci vers lolclip.exe.
+Demarrer avec Windows : Reglages > Application > « Demarrer avec Windows » (l'app se lance cachee pres de l'horloge).
 
-Reglages (menu Reglages de l'app) : source audio (jeu seul / audio du PC), zone capturee
+Reglages (menu Reglages de l'app) : qualite video, source audio (jeu seul / audio du PC), zone capturee
 (fenetre du jeu / ecran entier), couleurs (exactes / rapide GPU). Actifs des la prochaine partie.
 Lecteur : Espace lecture, fleches +-5 s, J L +-10 s, "," et ";" image par image, haut/bas volume,
 M muet, F plein ecran, N / B moment suivant / precedent, I / O / E pour creer un clip.
@@ -276,25 +276,72 @@ appuis pendant que tu es mort, appuis pendant la recharge.
 Le panneau indique combien d'appuis ont ete ecartes et POURQUOI. « Tous les appuis » ne filtre rien. Un appui ecarte a tort :
 clic droit sur le bloc grise > « Compter comme un lancer » (ce choix passe toujours devant les filtres).
 
-3. LECTURE DES SORTS A L'ECRAN (BETA, facultative) : onglet Actions > « Lecture des sorts a l'ecran »
-Le jeu sait quand un sort part : son icone dans ta barre de sorts s'assombrit et reste sombre pendant la recharge. L'app peut lire ca dans
-ta video, pour savoir ce qui est vraiment parti.
-- UNE SEULE FOIS : « Calibrer ». Une image de ta video s'affiche, choisis un moment ou tes sorts sont disponibles (icones claires), puis clique le
-  CENTRE des icones Q, W, E, R (D et F facultatifs). Les carres turquoise doivent tomber DANS les icones. Valide : l'analyse de la partie demarre.
-- Pour les autres parties : « Analyser cette partie » (quelques secondes a quelques dizaines de secondes, bouton Annuler possible).
-  Le resultat est garde : pas besoin de recommencer a la reouverture.
-- Une icone qui s'assombrit juste apres l'appui = lancer confirme (et l'instant exact du lancer est utilise dans la frise).
-  Une icone deja sombre quand tu appuies = sort en recharge, appui ecarte.
-- Case « Utiliser la lecture a l'ecran » : coupe / remet sans refaire l'analyse. Le panneau liste, touche par touche, ce qui a ete lu.
-- SECURITE : une touche n'est utilisee que si sa lecture a l'air bonne (assez de lancers vus, icone qui reagit vraiment aux appuis). Sinon le
-  panneau dit « non lu » avec la raison, et cette touche retombe sur le calcul de recharge habituel. Un mauvais calibrage ne peut donc
-  pas degrader la frise : au pire il ne sert a rien.
-- Quand plusieurs icones s'assombrissent en meme temps (etourdissement, mort, silence), ce n'est jamais compte comme un lancer.
-- Sorts a reactivation (Sylas E, Lee Sin Q/W/E, Aatrox Q...) : ils gardent leur logique de phases, l'ecran n'est pas utilise pour eux.
-- La video n'est jamais modifiee. Si ton HUD est tres different (echelle, autre format de video), refais le calibrage.
+3. LECTURE A L'ECRAN : le calibrage de cette version a ete remplace par une lecture automatique (voir V5 ci-dessous).
 
-CE QUI A ETE TESTE (bac a sable Linux) : toute la logique (filtres, lecture des icones sur des images SIMULEES, interface, memoire, annulation,
-erreurs), l'extraction des icones avec le vrai ffmpeg sur une video de test, et les tests Rust du projet.
-CE QUI N'A PAS PU ETRE TESTE : une vraie partie sur Windows, la lecture sur de VRAIES images de League (la lecture des icones est donc une BETA :
-la precision depend de ton HUD, regarde le panneau qui dit ce qui a ete lu), l'enregistrement des touches Ctrl / chat sur Windows.
-Si une touche est mal lue : « Recalibrer », ou decoche « Utiliser la lecture a l'ecran » (retour exact au comportement precedent).
+
+======================================================================
+ V4 : MISE A JOUR DE QUALITE (vue utilisateur, administrateur du PC, createur)
+======================================================================
+
+POUR TOI QUI T'EN SERS
+- Parties : recherche (champion, nom, date), filtres Toutes / Victoires / Defaites / Favoris, tri (recentes, anciennes, longues,
+  lourdes, KDA) et taille de chaque video. Etoile = favori, aussi dans le lecteur (touche F sur une ligne de la liste).
+- Clips : recherche, filtre Clips / Shorts, tri. Echap ferme le lecteur de clip.
+- Menu : « Enregistrement en cours · duree » (point rouge) pendant une partie.
+- Un probleme d'enregistrement s'affiche dans l'application et sur l'icone pres de l'horloge au lieu de passer inapercu.
+- Corrige : les boutons « Theme » et « Contraste » des Reglages ne faisaient rien.
+- Parties enregistrees en 30 i/s : « image par image » suit la bonne cadence. Message clair si l'editeur ne peut pas lire une video.
+- Accueil de l'Editeur : filtre quand la liste de videos devient longue.
+- Les retouches d'un clip (effets, pistes, lecture des sorts) suivent son renommage et sont effacees avec lui.
+
+POUR LE PC (reglages d'administration)
+- Qualite : Haute (60 i/s, 12 Mb/s, environ 2,6 Go pour 30 min), Standard (60 i/s, 8 Mb/s, 1,7 Go), Legere (30 i/s, 5 Mb/s, 1,1 Go).
+- Stockage : place utilisee et libre ; limite pour les parties (les plus anciennes partent ; JAMAIS les favoris, la derniere partie
+  ni les clips ; confirmation avant la premiere suppression) ; bouton pour vider les copies Discord.
+- Sauvegarde / restauration des presets et des reglages (dossier Sauvegardes, copie automatique chaque semaine
+  quand tu ouvres l'application).
+- Demarrer avec Windows : un interrupteur. Si tu deplaces le dossier de l'application, reactive-le.
+- Diagnostic : version, ffmpeg, encodeur, derniere erreur, bouton « Copier le rapport » (a coller dans un message si quelque
+  chose ne va pas). Journal complet : Videos\LoLClip\lolclip.log.
+- Disque presque plein : la partie n'est pas lancee sous 3 Go libres, et s'arrete proprement sous 600 Mo.
+
+SOUS LE CAPOT (fiabilite)
+- Video coupee net (plantage, coupure de courant) : recuperee au demarrage suivant, marquee « recuperee ».
+- ffmpeg qui s'arrete en pleine partie : detecte, ce qui est filme est garde, nouvel essai (3 au maximum).
+- Application fermee pendant la finalisation d'une video : la finalisation est refaite au demarrage suivant.
+- Capture qui n'arrive pas a demarrer : aucun fichier vide ne reste dans le dossier.
+- « Quitter » pendant une partie finalise la video avant de fermer.
+- Parties, reglages, presets et raccourcis des versions precedentes restent lus tels quels.
+
+CE QUI A ETE TESTE (bac a sable Linux) : compilation du moteur Rust et ses tests (dont la recuperation d'une video tronquee avec
+le vrai ffmpeg), et l'interface dans Chrome avec un faux moteur.
+CE QUI N'A PAS PU ETRE TESTE : Windows (demarrage automatique, icone pres de l'horloge, quitter pendant une partie, lecture de
+l'espace disque), une vraie partie de League, la capture audio du jeu et la compilation sur GitHub.
+
+
+======================================================================
+ V5 : FRISE LUE DANS LA VIDEO + MONTAGE EN UN GESTE
+======================================================================
+
+LA FRISE D'ACTIONS
+- Les sorts sont maintenant LUS DANS TA VIDEO, tout seuls, sans calibrage : quand une recharge apparait sur ta barre, le sort est parti.
+  Tes touches servent a l'heure exacte et aux reactivations (E2 de Sylas...). Les appuis qui n'ont rien lance disparaissent.
+- Pour un ultime vole ou un sort a phases sans icone officielle, c'est l'icone vue dans ta video qui est affichee.
+- Video sans donnees (importee) : les kills et assists sont lus sur le score en haut a droite.
+- Clavier AZERTY : sorts sur A Z E R, auto-attaque sur C, affichee « AA » avec l'epee.
+  Autre touche ? Reglages > Enregistrement > « Touche d'auto-attaque ».
+- Les « AA » n'apparaissent que sur les parties enregistrees A PARTIR DE MAINTENANT (les anciennes n'enregistraient pas la touche C ;
+  une video venue d'ailleurs n'a aucune touche).
+- Onglet Actions > « Lecture des sorts a l'ecran » : case pour la couper ; lettres « Mon clavier » ou « Q W E R ».
+
+MONTAGE EN UN GESTE
+1. Regle ton preset une fois (onglet Presets : cadrage, overlay, musique, effets...) et choisis-le comme « Preset du Montage auto » (ou dans la liste en haut de la page Editeur).
+2. Depose ta video n'importe ou dans la fenetre (ou Editeur > « Choisir une video... », ou le bouton « Auto » d'un clip / d'une partie).
+3. L'app lit la video, la monte avec ton preset et exporte le short. Le bandeau en haut montre l'avancement ; « Arreter » annule.
+- L'original n'est jamais modifie : une video venue d'ailleurs est copiee dans Videos\LoLClip\Clips.
+- Une longue partie importee sans donnees n'est pas montee toute seule : choisis les passages, puis applique ton preset.
+
+CE QUI A ETE TESTE (bac a sable Linux) : la lecture des sorts sur deux vrais clips 1080p, l'interface dans Chrome avec un faux moteur,
+les tests du projet, et la verification que le code compile pour Windows (sans l'executer).
+CE QUI N'A PAS PU ETRE TESTE : l'application sur Windows (glisser-deposer, choix de fichier, touche C en jeu, capture du son du jeu),
+une vraie partie, et la compilation sur GitHub.

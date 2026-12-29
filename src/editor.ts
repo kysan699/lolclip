@@ -13,31 +13,36 @@ import { clampTrd, canTransition, trState, TR_ESSENTIAL, TR_MAX } from "./transi
 import { registerCmds, unregisterCmds, type Cmd } from "./cmd";
 import swordUrl from "./assets/sword.png";
 import { resolveCasts, deadSpans, type CastEnv, type CastMode, type SkillSnap } from "./casts";
-import { HUD_KEYS } from "./hud";
-import { calText, cancelScan, loadCal, loadResult, openCalibration, runScan, saveCal, saveResult, scan as hudScan, statLine, type HudResult, type SavedCal } from "./hudui";
+import { AZERTY_LABELS, cancelScan, emptyData, fixLegacy, loadData, mergeScreen, readScreen, scan, type InputLike, type ScreenData, type Span } from "./screen";
 import { iconCandidates, phaseCount, phaseLabel, recastOf } from "./spells";
-import { allPresets, applyMontage, captureStyle, getAuto, TR_MIXED, type MEnv, type MEvent, type MontagePreset, type MState } from "./montage";
+import { allPresets, applyMontage, captureStyle, getAuto, planCut, TAG as MONT, TR_MIXED, type MEnv, type MEvent, type MontagePreset, type MState, type PFrame, type PMusic, type POverlay } from "./montage";
 import { panelMontage, resetMontageUi, type MHost } from "./montageui";
 
 export interface EdGame extends LGame {
   title?: string | null;
+  /** Images par seconde de la video source (absent = 60). */
+  fps?: number | null;
   id: string; video: string; duration: number; champion: string; events: (LEv & { video_time: number })[];
   hp_log?: { t: number; hp: number }[]; skill_log?: SkillSnap[];
   inputs?: { t: number; k: string; x?: number }[]; loadout?: { champion_id: string; spell_d: string; spell_f: string; item_log: { t: number; items: { slot: number; id: number }[] }[] };
+  /** Lettres imprimees sur les touches ecoutees (parties recentes) ; absent = enregistrement d'avant la lecture par position. */
+  keys?: Record<string, string> | null;
 }
 export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
 interface Box { x: number; y: number; w: number; h: number }
 interface Seg { zf?: Zf; sp?: Sp; off?: boolean; s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
 interface Cap { off?: boolean; s: number; e: number; t: string }
-interface Aud { off?: boolean; path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
+interface Aud { off?: boolean; tag?: string; path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
 interface Ovl { off?: boolean; path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
 interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
 /** Overlay d'actions (sorts, objets, touches) : reglages memorises. */
 interface Kb { on: boolean; x: number; y: number; scale: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean; cats: Record<ActCat, boolean>; v?: number;
   /** Sorts retenus : 0 = tous les appuis, 1 = lancers reels (conseille), 2 = strict. `ghost` : montrer les appuis ecartes (grises) dans la frise. */
   cast: CastMode; ghost: boolean;
-  /** Utiliser la lecture des icones de sorts a l'ecran (apres calibrage et analyse de la partie). */
-  hud?: boolean }
+  /** Lire les sorts directement dans la video (barre de sorts) : automatique. */
+  screen: boolean;
+  /** Lettres affichees : celles du clavier (A Z E R) ou les noms Q W E R. */
+  letters: "me" | "qwerty" }
 /** Categories de la frise d'actions (filtres). */
 type ActCat = "spell" | "aa" | "item" | "clutch" | "event";
 /** Une action de la partie (temps = temps VIDEO source). */
@@ -62,6 +67,8 @@ type Kind = "txt" | "stk" | "aud" | "cap" | "ovl" | "fx";
 type Sel = { k: Kind; i: number } | null;
 
 export const isEditorOpen = () => alive;
+/** Fichiers deposes sur la fenetre pendant l'edition : ajoutes a la mediatheque. */
+export const editorImport = (paths: string[]) => (alive ? importPaths(paths) : Promise.resolve());
 let W = 540, H = 960, OW = 1080, OH = 1920;   // apercu = moitie de la sortie
 const MAXT = 180;
 const ASP: Record<string, [number, number]> = { "9:16": [1080, 1920], "16:9": [1920, 1080], "1:1": [1080, 1080], "4:5": [1080, 1350] };
@@ -90,10 +97,11 @@ const TABS: [string, string][] = [["pre", "Presets"], ["seq", "Séquences"], ["l
 const VEXT = ["mp4", "mov", "webm", "mkv", "m4v"], AEXT = ["mp3", "wav", "ogg", "m4a", "aac", "flac"];
 
 let cpFn: (() => void) | null = null, alive = false, g: EdGame, ctx: Ctx, v: HTMLVideoElement, cv: CanvasRenderingContext2D, tc: CanvasRenderingContext2D, fxc: CanvasRenderingContext2D, fxg: CanvasRenderingContext2D, bg: CanvasRenderingContext2D, cvEl: HTMLCanvasElement;
+let SFPS = 60;   // images par seconde de la video source (pas « image par image »)
 let SW = 1920, SH = 1080, layout: Layout = "blur", boxes: Record<K, Box>, active: K = "A", pipTop = true, pipRatio = 0.35, tab = "seq";
 let segs: Seg[] = [], sel = 0, ci = 0, cursor = 0, starts: number[] = [], lens: number[] = [], total = 0;
 let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] = [], stks: Stk[] = [], auds: Aud[] = [], ovls: Ovl[] = [], mainVol = 1;
-let lib: Lib[] = [], safe = localStorage.getItem("vsafe") === "1", unl2: UnlistenFn | null = null;
+let lib: Lib[] = [], safe = localStorage.getItem("vsafe") === "1";
 let style: Style = { ...DEF }, selItem: Sel = null, dirty = true, raf = 0, exporting = false, dragO = false;
 let asp = "9:16", mz = "fit", tool: "sel" | "razor" = "sel", tz = 1, ro: ResizeObserver | null = null;
 /* calques du moniteur programme (mise en page « Fond flouté ») : deux rectangles libres posés sur le cadre de sortie */
@@ -105,8 +113,12 @@ let rects: Record<LayerKey, Rect> = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, 
 let bgCrop: Box = { x: 0, y: 0, w: 1, h: 1 };                     // zone de la vidéo source montrée dans le fond (le gameplay utilise boxes.A)
 let blurSigma = 5, cropMode = false, selectedLayer: LayerKey | null = "gameplay";
 let layerLock: Record<LayerKey, boolean> = { gameplay: true, background: true };
-const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 30, opacity: 1, dur: 4, hist: 5, rc: false, v: 2, cast: 1, ghost: false, cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
-let kb: Kb = { ...DEFKB, cats: { ...DEFKB.cats } }, actsCache: Act[] | null = null, actEd: Record<string, ActEdit> = {}, actSel = new Set<string>(), itemNames: Record<number, string> = {}, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [], champCd: number[][] = [], castIgnored = 0, castWhy: Record<string, number> = {}, hudCal: SavedCal | null = null, hudRes: HudResult | null = null;
+const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 30, opacity: 1, dur: 4, hist: 5, rc: false, v: 2, cast: 1, ghost: false, screen: true, letters: "me", cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
+let kb: Kb = { ...DEFKB, cats: { ...DEFKB.cats } }, actsCache: Act[] | null = null, actEd: Record<string, ActEdit> = {}, actSel = new Set<string>(), itemNames: Record<number, string> = {}, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [], champCd: number[][] = [], castIgnored = 0, castWhy: Record<string, number> = {};
+/** Lecture a l'ecran de la video ouverte (voir screen.ts). `ownEvents` : evenements enregistres avec la partie (sinon on prend ceux lus au score). */
+let scr: ScreenData = emptyData(), scrErr = "", scrStop = false, scrTimer = 0, azerty = false, ownEvents: EdGame["events"] = [];
+/** En dessous de cette duree la video est lue en entier ; au-dela (partie complete) seulement les sequences du montage. */
+const SHORT_VIDEO = 600;
 const imgs = new Map<string, HTMLImageElement>();
 let tipEl: HTMLElement | null = null, fsFn: (() => void) | null = null;
 let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
@@ -118,6 +130,7 @@ const lenOf = (s: Seg) => (s.e - s.s) / s.speed;
 const tdur = (i: number, cur: number) => segs[i].tr !== "cut" && canTransition(segs[i - 1]?.off, segs[i].off) ? clampTrd(segs[i].trd, cur, lens[i]) : 0;
 function lay() {
   kbCache = null;   // l'overlay d'actions depend de la timeline
+  if (alive && g.duration > SHORT_VIDEO) scheduleScreen(1500);
   lens = segs.map(lenOf); starts = [0]; let cur = lens[0];
   for (let i = 1; i < segs.length; i++) { const d = tdur(i, cur); starts[i] = cur - d; cur += lens[i] - d; }
   total = cur;
@@ -165,8 +178,8 @@ const champKey = (n: string) => n.replace(/[^A-Za-z]/g, "");
 async function ensureKbData() {
   try {
     if (!ddv) { const vs: string[] = await (await fetch("https://ddragon.leagueoflegends.com/api/versions.json")).json(); ddv = vs[0]; }
-    const id = g.loadout?.champion_id || champKey(g.champion);
-    const j = await (await fetch(`https://ddragon.leagueoflegends.com/cdn/${ddv}/data/en_US/champion/${id}.json`)).json();
+    const id = champId0();   // inconnu (video importee) : les icones relevees dans la video serviront
+    const j = id ? await (await fetch(`https://ddragon.leagueoflegends.com/cdn/${ddv}/data/en_US/champion/${id}.json`)).json() : {};
     const spl: { image: { full: string }; cooldown?: number[] }[] = j.data?.[id]?.spells ?? [];
     champSp = spl.map(sp => sp.image.full); champCd = spl.map(sp => (Array.isArray(sp.cooldown) ? sp.cooldown.filter(x => Number.isFinite(x)) : []));
   } catch { /* hors ligne : les cartes affichent la touche sans icone */ }
@@ -255,26 +268,39 @@ function castEnv(): CastEnv {
   const cd: NonNullable<CastEnv["cd"]> = {};
   (["Q", "W", "E", "R"] as const).forEach((k, i) => { if (champCd[i]?.length) cd[k] = champCd[i]; });
   const deaths = g.events.filter(e => e.mine && e.kind === "death").map(e => e.video_time);
-  return { champ: champId0(), cd, summ: { D: g.loadout?.spell_d, F: g.loadout?.spell_f }, skills: g.skill_log, dead: deadSpans(g.hp_log, deaths), hud: kb.hud && hudRes ? hudRes.verdicts : undefined };
+  return { champ: champId0(), cd, summ: { D: g.loadout?.spell_d, F: g.loadout?.spell_f }, skills: g.skill_log, dead: deadSpans(g.hp_log, deaths) };
+}
+/** Lettres imprimees sur les touches : celles de la partie ; sans elles (ancienne partie, video importee), celles du clavier de ce PC. */
+function keyLetter(k: string): string {
+  return kb.letters === "me" ? g.keys?.[k] ?? (azerty ? AZERTY_LABELS[k] : undefined) ?? k : k;
 }
 function getActs(): Act[] {
   if (actsCache) return actsCache;
-  const out: Act[] = [], inputs = g.inputs ?? [], cid = champId0();
-  const rc = resolveCasts(inputs, castEnv(), { mode: kb.cast, force: i => !!actEd[`spell:${inputs[i].k}:${inputs[i].t.toFixed(2)}`]?.force });
+  const out: Act[] = [], cid = champId0(), leg = fixLegacy(g.inputs ?? [], azerty, !!g.keys);
+  const m = kb.screen ? mergeScreen(leg.inputs, scr, cid) : { inputs: leg.inputs as InputLike[], hud: [], extra: [] };
+  const inputs = m.inputs;
+  const rc = resolveCasts(inputs, { ...castEnv(), hud: m.hud }, { mode: kb.cast, force: i => !!actEd[`spell:${inputs[i].ko ?? inputs[i].k}:${inputs[i].t.toFixed(2)}`]?.force });
   castIgnored = 0; castWhy = {};
   for (let n = 0; n < inputs.length; n++) {
-    const e = inputs[n], ic = kbIcon(e.k, e.t); if (ic.skip) continue;
-    // instant du lancer lu a l'ecran (icone assombrie) quand il est connu ; l'identifiant reste celui de l'appui (retouches conservees)
-    const mk = (cat: ActCat, label: string, name: string): Act => ({ id: `${cat}:${e.k}:${e.t.toFixed(2)}`, cat, key: e.k, label, name, icon: ic.url, glyph: ic.glyph, t: cat === "spell" ? rc[n].at ?? e.t : e.t });
+    const e = inputs[n], ic = kbIcon(e.k, e.t), x = m.extra[n]; if (ic.skip) continue;
+    const letter = e.k.length === 1 && "QWERDF".includes(e.k) ? keyLetter(e.k) : e.k;
+    // instant du lancer lu a l'ecran quand il est connu ; l'identifiant reste celui de l'appui (retouches conservees)
+    const mk = (cat: ActCat, label: string, name: string): Act => ({ id: `${cat}:${e.ko ?? e.k}:${e.t.toFixed(2)}`, cat, key: e.k, label, name, icon: ic.url, glyph: cat === "spell" ? letter : ic.glyph, t: cat === "spell" ? rc[n].at ?? e.t : e.t, ...(x?.est ? { est: true } : {}) });
     if (e.k.length === 1 && "QWERDF".includes(e.k) && !rc[n].keep) {   // appui sans effet (recharge, sort pas appris, double appui)
-      castIgnored++; { const w = rc[n].why ?? "sans effet"; castWhy[w] = (castWhy[w] ?? 0) + 1; } if (kb.ghost) out.push({ ...mk("spell", e.k, `Appui ignoré — ${rc[n].why ?? "sans effet"}`), ghost: true, why: rc[n].why });
+      castIgnored++; { const w = rc[n].why ?? "sans effet"; castWhy[w] = (castWhy[w] ?? 0) + 1; } if (kb.ghost) out.push({ ...mk("spell", letter, `Appui ignoré — ${rc[n].why ?? "sans effet"}`), ghost: true, why: rc[n].why });
       continue;
     }
-    if (e.k.length === 1 && "QWER".includes(e.k) && recastOf(cid, e.k)) {   // sort a phases : une icone par phase, la phase est deduite des touches
-      const np = phaseCount(recastOf(cid, e.k)), icons = Array.from({ length: np }, (_, ph) => phaseIcon(e.k, ph, ic.url)), ph = Math.min(rc[n].ph, np - 1);
-      out.push({ ...mk("spell", phaseLabel(e.k, ph), ph ? `Sort ${e.k} (réactivation ${ph + 1})` : `Sort ${e.k}`), icon: icons[ph], ph, icons });
-    } else if (e.k.length === 1 && "QWERDF".includes(e.k)) out.push(mk("spell", e.k, e.k === "D" || e.k === "F" ? `Sort d'invocateur (${e.k})` : `Sort ${e.k}`));
-    else if (e.k === "A") out.push(mk("aa", "AA", "Attaque-déplacement (touche A)"));
+    if (e.k.length === 1 && "QWER".includes(e.k) && recastOf(cid, e.k)) {   // sort a phases : une icone par phase
+      const np = phaseCount(recastOf(cid, e.k)), icons = Array.from({ length: np }, (_, p) => phaseIcon(e.k, p, ic.url)), ph = Math.min(rc[n].ph, np - 1);
+      if (ph > 0 && x?.art && icons[ph] === ic.url) icons[ph] = x.art;   // pas d'icone officielle : celle vue dans ta video
+      if (!icons[ph] && x?.seen) icons[ph] = x.seen;
+      out.push({ ...mk("spell", phaseLabel(letter, ph), ph ? `Sort ${letter} (réactivation ${ph + 1})` : `Sort ${letter}`), icon: icons[ph], ph, icons });
+    } else if (e.k.length === 1 && "QWERDF".includes(e.k)) {
+      const summ = e.k === "D" || e.k === "F";
+      const seen = x?.art ?? (ic.url ? undefined : x?.seen);   // ultime vole / forme, ou icone officielle indisponible (champion inconnu, hors ligne)
+      out.push({ ...mk("spell", letter, summ ? `Sort d'invocateur (${letter})` : `Sort ${letter}${x?.art ? (cid === "Sylas" && e.k === "R" ? " (ultime volé)" : " (icône vue en jeu)") : ""}`), ...(seen ? { icon: seen } : {}) });
+    }
+    else if (e.k === "A") out.push(mk("aa", "AA", `Auto-attaque (touche ${g.keys?.A ?? "A"})`));
     else if (e.k === "RC") out.push(mk("aa", "RC", "Clic droit"));
     else if (/^[1-7]$/.test(e.k) && ic.item && !ITEM_NOISE.has(ic.item)) out.push(mk("item", e.k, `${itemName(ic.item)} (touche ${e.k})`));
   }
@@ -290,37 +316,57 @@ function kbActions(overlay = true): KAct[] {
     const ed = actEd[a.id]; if (ed?.del) continue;
     const k = segs.findIndex(sg => a.t >= sg.s && a.t < sg.e); if (k < 0) continue;
     if (a.icons && ed?.ph !== undefined && ed.ph !== a.ph) {   // phase corrigee a la main (clic droit) : icone, libelle et nom suivent
-      const ph = clamp(Math.round(ed.ph), 0, a.icons.length - 1); a = { ...a, ph, icon: a.icons[ph], label: phaseLabel(a.key, ph), name: ph ? `Sort ${a.key} (réactivation ${ph + 1})` : `Sort ${a.key}` };
+      const ph = clamp(Math.round(ed.ph), 0, a.icons.length - 1), base = a.label.replace(/\d+$/, ""); a = { ...a, ph, icon: a.icons[ph], label: phaseLabel(base, ph), name: ph ? `Sort ${base} (réactivation ${ph + 1})` : `Sort ${base}` };
     }
     out.push({ ...a, T: Math.max(0, starts[k] + (a.t - segs[k].s) / segs[k].speed + (ed?.ds ?? 0)), len: Math.max(0.3, ed?.len ?? kb.dur) });
   }
   return out.sort((x, y) => x.T - y.T);
 }
 function loadActEd() { try { actEd = JSON.parse(localStorage.getItem(`vacts:${g.id}`) ?? "{}") ?? {}; } catch { actEd = {}; } actSel = new Set(); actsCache = null; }
-/** Lecture des icones de sorts : calibrage memorise + resultat de CETTE partie (s'il correspond encore au calibrage et aux touches). */
-function loadHud() { hudCal = loadCal(); hudRes = loadResult(g.id, hudCal?.cal ?? null, g.inputs ?? []); if (!hudRes && kb.hud) kb.hud = false; actsCache = null; }
-function hudRefresh() {
-  const el = document.getElementById("hudprog");
-  if (hudScan.running && el) el.textContent = `Analyse… ${hudScan.done} / ${hudScan.total}`;
+/* ---- lecture des sorts a l'ecran : automatique (voir screen.ts) ---- */
+/** Zones a lire : la video entiere si elle est courte (clips, videos importees), sinon les sequences du montage. */
+function screenWant(): Span[] {
+  const d = g.duration; if (!(d > 0)) return [];
+  if (d <= SHORT_VIDEO) return [[0, d]];
+  return segs.filter(x => !x.off).map(x => [Math.max(0, x.s - 1), Math.min(d, x.e + 1)] as Span);
+}
+function scheduleScreen(ms = 900) { clearTimeout(scrTimer); scrTimer = window.setTimeout(() => void runScreen(), ms); }
+/** Lit les zones qui manquent, puis met la frise et l'overlay a jour. */
+async function runScreen(): Promise<void> {
+  if (!alive || !kb.screen || scrErr || scrStop) return;
+  if (scan.running) { scheduleScreen(2000); return; }
+  const gid = g.id, before = scr;
+  try {
+    const next = await readScreen(gid, g.video, screenWant(), before, scrRefresh);
+    if (!alive || g.id !== gid || next === before) return;
+    scr = next; applyScreen();
+    scheduleScreen();   // les sequences ont pu changer pendant la lecture
+  } catch (e) {
+    if (!alive || g.id !== gid) return;
+    const m = String(e).replace(/^Error: /, "");
+    if (m.includes("Annulé")) scrStop = true; else { scrErr = m; ctx.toast("Lecture des sorts impossible : " + m); }
+    scrRefresh();
+  }
+}
+/** Attend une lecture complete (montage automatique). */
+async function readScreenNow(): Promise<void> {
+  const gid = g.id;
+  for (let i = 0; i < 4 && alive && g.id === gid && kb.screen && !scrErr && !scrStop; i++) {
+    while (scan.running) await new Promise(res => window.setTimeout(res, 250));
+    const before = scr; await runScreen();
+    if (scr === before) break;
+  }
+}
+function applyScreen() {
+  if (!ownEvents.length) g.events = scr.events.map(e => ({ ...e })) as EdGame["events"];
+  actsCache = null; kbCache = null; dirty = true;
+  const ids = new Set(getActs().map(a => a.id)); actSel = new Set([...actSel].filter(id => ids.has(id)));
+  drawMaster(); if (tab === "kb") renderPanel();
+}
+function scrRefresh() {
+  const el = document.getElementById("scrprog");
+  if (scan.running && el) el.textContent = `Lecture de la vidéo… ${scan.pct} %`;
   else if (alive && tab === "kb") renderPanel();
-}
-/** Analyse la partie ouverte : lit les icones dans la video, garde le resultat et l'applique au filtre de sorts. */
-async function hudRun() {
-  const hc = hudCal; if (!hc || hudScan.running) return;
-  const gid = g.id, inputs = g.inputs ?? [];
-  const out = await runScan(g, inputs, hc.cal, hudRefresh);
-  if (!out.ok) { if (alive && !out.cancelled) ctx.toast(out.msg); return; }
-  saveResult(gid, hc.cal, inputs, out.res);
-  if (!alive || g.id !== gid) return;
-  const nOk = Object.values(out.res.stats).filter(x => x.reliable).length;
-  hudRes = out.res; kb.hud = nOk > 0; saveKb(); actsCache = null; kbCache = null; actSel = new Set(); drawMaster(); dirty = true; if (tab === "kb") renderPanel();
-  ctx.toast(nOk ? `Sorts lus à l'écran : ${nOk} touche${nOk > 1 ? "s" : ""} fiable${nOk > 1 ? "s" : ""}.` : "Lecture impossible : le calibrage ne semble pas bon. Refais-le en cliquant le centre de chaque icône (icônes claires).");
-}
-async function hudCalibrate() {
-  const r = await openCalibration({ video: g.video, duration: g.duration, at: g.duration * 0.25, prev: hudCal });
-  if (!r || !alive) return;
-  hudCal = r; saveCal(r); hudRes = loadResult(g.id, r.cal, g.inputs ?? []); kb.hud = !!hudRes; saveKb(); actsCache = null; kbCache = null; renderPanel();
-  void hudRun();
 }
 function saveActEd() { try { localStorage.setItem(`vacts:${g.id}`, JSON.stringify(actEd)); } catch { /* stockage local indisponible */ } }
 const actsTouched = () => { kbCache = null; saveActEd(); drawMaster(); if (tab === "kb") renderPanel(); dirty = true; };
@@ -391,10 +437,10 @@ function paintCard(c: CanvasRenderingContext2D, cx: number, cy: number, k: KInst
 }
 /** Aperçu de placement (jamais exporte) : sans touches enregistrees, on montre l'overlay avec des actions d'exemple pour pouvoir le placer et le dimensionner. */
 function drawKbDemo() {
-  const G = kbGeom(), f = W / OW, keys = ["Q", "W", "E", "R", "D", "F", "A", "1"];
+  const G = kbGeom(), f = W / OW, keys = ["Q", "W", "E", "R", "D", "F", "A", "1"], me = (k: string) => (k === "A" ? "AA" : kb.letters === "me" && azerty ? AZERTY_LABELS[k] ?? k : k);
   for (let j = 0; j < G.N; j++) {
     const x = G.horiz ? kb.x * OW + ((G.N - 1) / 2 - j) * G.pitch : kb.x * OW, y = G.horiz ? kb.y * OH : kb.y * OH + ((G.N - 1) / 2 - j) * G.pitch, key = keys[(G.N - 1 - j) % keys.length];
-    paintCard(cv, x * f, y * f, { col: key === "D" || key === "F" ? KC.summ : key === "A" ? KC.aa : KC.spell, chev: j > 0 ? 2 : 0, cs: G.cs, key, icon: key === "A" ? SWORD_ID : "", glyph: key, ts: 0, te: 0, slide: 0, fi: 0, fo: 0, x0: x, y0: y, x1: x, y1: y, S: G.S, cardH: G.cardH }, kb.opacity * 0.55, f);
+    paintCard(cv, x * f, y * f, { col: key === "D" || key === "F" ? KC.summ : key === "A" ? KC.aa : KC.spell, chev: j > 0 ? 2 : 0, cs: G.cs, key: me(key), icon: key === "A" ? SWORD_ID : "", glyph: me(key), ts: 0, te: 0, slide: 0, fi: 0, fo: 0, x0: x, y0: y, x1: x, y1: y, S: G.S, cardH: G.cardH }, kb.opacity * 0.55, f);
   }
   cv.save(); cv.font = `${Math.max(10, 11 * f * 2)}px "Segoe UI"`; cv.textAlign = "center"; cv.textBaseline = "top"; cv.fillStyle = "rgba(255,255,255,.75)"; cv.shadowColor = "#000"; cv.shadowBlur = 4;
   cv.fillText("Aperçu — aucune touche enregistrée pour cette partie", kb.x * W, Math.min(H - 16, (kb.y * OH + G.bh / 2) * f + 6)); cv.restore();
@@ -649,13 +695,10 @@ function panelFx(pn: HTMLElement) {
     : `<p class="hint">Clique un effet de la piste « Effets » pour régler sa durée et son intensité.</p>`;
   pn.innerHTML = `${insp}<div class="grp"><div class="lbl">Bibliothèque de presets</div>
     <p class="hint">Clique un preset pour l'appliquer à la tête de lecture, ou glisse-le sur la timeline.</p>
-    ${PRESET_GROUPS.map(([gid, gname, list]) => `<div class="plbl">${gname}</div><div class="pgrid">${list.map(p => `<button class="pcard" draggable="true" data-p="${p.id}" title="${esc(p.sub)}"><i>${p.ico}</i><b>${esc(p.name)}</b><small>${esc(p.sub)}</small></button>`).join("")}</div>${gid === "time" ? `
+    ${PRESET_GROUPS.map(([gid, gname, list]) => `<div class="plbl">${gname}</div><div class="pgrid">${list.map(p => `<button class="pcard" data-p="${p.id}" title="${esc(p.sub)}"><i>${p.ico}</i><b>${esc(p.name)}</b><small>${esc(p.sub)}</small></button>`).join("")}</div>${gid === "time" ? `
       <div class="popt">${row(`Zone autour de la tête de lecture : <b id="pwv">${pWin.toFixed(1)} s</b>`, `<input id="pw" type="range" min="0.6" max="8" step="0.2" value="${pWin}">`)}
       <label class="chk"><input id="pwh" type="checkbox"${pWhole ? " checked" : ""}><span>Appliquer à toute la séquence</span></label></div>` : ""}${gid === "cam" ? `<div class="edrow"><button class="btn s" id="pkill">Zoom punch sur tous mes kills</button></div>` : ""}`).join("")}</div>`;
-  pn.querySelectorAll<HTMLElement>(".pcard").forEach(b => {
-    b.onclick = () => applyFxPreset(b.dataset.p!);
-    b.addEventListener("dragstart", e => { e.dataTransfer?.setData("text/lolclip-preset", b.dataset.p!); if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy"; });
-  });
+  pn.querySelectorAll<HTMLElement>(".pcard").forEach(dragPreset);
   const pw = pn.querySelector<HTMLInputElement>("#pw"); if (pw) pw.oninput = () => { pWin = Number(pw.value); $("#pwv").textContent = `${pWin.toFixed(1)} s`; };
   const ph = pn.querySelector<HTMLInputElement>("#pwh"); if (ph) ph.onchange = () => { pWhole = ph.checked; };
   const pk = pn.querySelector<HTMLElement>("#pkill"); if (pk) pk.onclick = punchKills;
@@ -668,6 +711,33 @@ function panelFx(pn: HTMLElement) {
     pn.querySelector<HTMLElement>("#fxdup")!.onclick = () => { const len = sf.e - sf.s; fxs.push({ ...sf, s: sf.e, e: sf.e + len }); selItem = { k: "fx", i: fxs.length - 1 }; touch(); renderPanel(); };
     pn.querySelector<HTMLElement>("#fxdel")!.onclick = () => { fxs.splice(i, 1); selItem = null; touch(); renderPanel(); };
   }
+}
+
+/** Glisser un preset d'effet : gere a la souris, car l'application Windows bloque le glisser-deposer HTML (reserve aux fichiers). */
+let fxDrop: ((x: number, y: number, id: string | null) => void) | null = null;
+function dragPreset(b: HTMLElement) {
+  let dragged = false;
+  b.onclick = () => { if (!dragged) applyFxPreset(b.dataset.p!); };
+  b.onpointerdown = e => {
+    if (e.button !== 0) return;
+    let ghost: HTMLElement | null = null;
+    const move = (ev: PointerEvent) => {
+      if (!ghost) {
+        if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 6) return;
+        ghost = b.cloneNode(true) as HTMLElement; ghost.classList.add("pghost"); document.body.appendChild(ghost);
+      }
+      ghost.style.left = `${ev.clientX + 12}px`; ghost.style.top = `${ev.clientY + 12}px`;
+      fxDrop?.(ev.clientX, ev.clientY, null);
+    };
+    const up = (ev: PointerEvent) => {
+      removeEventListener("pointermove", move); removeEventListener("pointerup", up); removeEventListener("pointercancel", up);
+      if (!ghost) return;   // simple clic : applique a la tete de lecture
+      ghost.remove(); dragged = true; window.setTimeout(() => { dragged = false; }, 0);
+      if (ev.type === "pointerup") fxDrop?.(ev.clientX, ev.clientY, b.dataset.p!);
+      showSnap(null);
+    };
+    addEventListener("pointermove", move); addEventListener("pointerup", up); addEventListener("pointercancel", up);
+  };
 }
 
 /* ================= selection multiple + menu contextuel (clic droit) ================= */
@@ -1249,15 +1319,18 @@ function bindGizmo() {
 }
 
 /* ================= ouverture / fermeture ================= */
-export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null = null) {
+export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null = null, auto: AutoMontage | null = null) {
   closeEditor(); restoreNext = restore; resetMontageUi();
-  g = game; ctx = c; alive = true; layout = "blur"; active = "A"; tab = "seq"; tool = "sel"; tz = 1; rects = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, background: { x: 0, y: 0, w: 1, h: 1 } }; bgCrop = { x: 0, y: 0, w: 1, h: 1 }; blurSigma = 5; cropMode = false; layerLock = { gameplay: true, background: true }; selectedLayer = "gameplay";
+  g = game; ctx = c; alive = true; SFPS = game.fps && game.fps > 0 ? game.fps : 60; layout = "blur"; active = "A"; tab = "seq"; tool = "sel"; tz = 1; rects = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, background: { x: 0, y: 0, w: 1, h: 1 } }; bgCrop = { x: 0, y: 0, w: 1, h: 1 }; blurSigma = 5; cropMode = false; layerLock = { gameplay: true, background: true }; selectedLayer = "gameplay";
   peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true; fxs = []; wave = null; loadActEd(); loadFx(); loadTrk(); void loadWave(); kbSel = false;
   try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
   try { const sv = JSON.parse(localStorage.getItem("vkb") ?? "{}"); if ((sv.v ?? 1) < 2) { delete sv.gap; delete sv.dur; delete sv.hist; }   /* nouveau design : espacement, duree et nombre d'actions par defaut */
     kb = { ...DEFKB, ...sv, cats: { ...DEFKB.cats, ...(sv.cats ?? {}) }, v: 2 }; } catch { kb = { ...DEFKB, cats: { ...DEFKB.cats } }; }
-  kbSel = false; dragKb = false; kbCache = null; champSp = []; loadHud();
+  kbSel = false; dragKb = false; kbCache = null; champSp = []; champCd = []; actsCache = null;
+  scr = loadData(g.id) ?? emptyData(); scrErr = ""; scrStop = false; ownEvents = g.events ?? [];
+  g = { ...g, events: ownEvents.length ? ownEvents : (scr.events.map(e => ({ ...e })) as EdGame["events"]) };
+  void invoke<boolean>("kb_azerty").then(a => { if (a === azerty) return; azerty = a; if (alive) { actsCache = null; kbCache = null; drawMaster(); dirty = true; if (tab === "kb") renderPanel(); } }).catch(() => { /* hors de l'application */ });
   setAspect(localStorage.getItem("vasp") ?? "9:16", true); mz = localStorage.getItem("vmz") ?? "fit";
   const s0 = Math.max(0, g.duration ? Math.min(at, g.duration - 3) : at);
   segs = [{ s: s0, e: g.duration ? Math.min(g.duration, s0 + 30) : s0 + 30, speed: 1, zoom: 1, anim: false, tr: "fade", trd: 0.4 }];
@@ -1270,7 +1343,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   host.innerHTML = `
   <div class="ed" id="ed">
     <header class="edbar">
-      <button class="back" id="eback" title="Retour : ferme l'éditeur">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.title || g.champion)}</small><span class="sp"></span>
+      <button class="back" id="eback" title="Retour : ferme l'éditeur">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.title || g.champion || "Partie récupérée")}</small><span class="sp"></span>
       ${indicator("ed")}<button class="btn s" id="emont" title="Presets de montage : applique une recette en un clic" aria-haspopup="menu">⚡ Presets ▾</button><button class="btn s" id="ever" title="Versions du montage : points de sauvegarde, aperçu, restauration">Versions</button>
       <div class="prog" id="eprog" hidden><div id="ebar"></div><span id="epct">0 %</span><button class="btn s" id="ecan">Annuler</button></div>
       <button class="btn pri" id="eexp" title="Exporter le Short en MP4 (60 fps)">Exporter</button>
@@ -1323,12 +1396,21 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   tc = mkc(); fxc = mkc(); fxg = mkc(); bg = document.createElement("canvas").getContext("2d")!; bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
   v.volume = gameVol();
   v.src = convertFileSrc(g.video);
+  v.onerror = () => ctx.toast("Impossible de lire la vidéo : fichier introuvable ou abîmé.");
   v.onloadedmetadata = () => {
     SW = v.videoWidth || 1920; SH = v.videoHeight || 1080;
     if (!g.duration) { g.duration = v.duration; const s0b = clamp(segs[0].s, 0, Math.max(0, g.duration - 3)); segs[0].s = s0b; segs[0].e = Math.min(g.duration, s0b + 30); }
+    // memoire de lecture d'une AUTRE video au meme nom (clip supprime puis reimporte) : on repart de zero
+    if (scr.dur !== undefined && Math.abs(scr.dur - v.duration) > 0.5) { scr = emptyData(); g.events = ownEvents; actsCache = null; }
+    if (Number.isFinite(v.duration)) scr.dur = v.duration;
     resetBoxes(); loadComposition(); buildBoxes(); lay(); layoutSource(); layoutMonitor(); seekOut(0); update(); histReset();
-    if (restoreNext) { const r = restoreNext; restoreNext = null; if (applyProject(r)) ctx.toast("Brouillon restauré"); else ctx.toast("Brouillon illisible : ignoré"); }
-    else { const ap = allPresets().find(x => x.id === getAuto()); if (ap) runMontage({ ...ap, export: false }); }   // preset choisi « a l'ouverture » (jamais d'export automatique)
+    if (restoreNext) { const r = restoreNext; restoreNext = null; if (applyProject(r)) ctx.toast("Brouillon restauré"); else ctx.toast("Brouillon illisible : ignoré"); scheduleScreen(300); }
+    else if (auto) void autoMontage(auto);
+    else {   // preset choisi « a l'ouverture » (jamais d'export automatique) ; sans evenements (video importee), on lit d'abord le score
+      const ap = allPresets().find(x => x.id === getAuto());
+      if (ap && ap.cut.on && !g.events.length && kb.screen) void autoMontage({ preset: ap, export: false });
+      else { if (ap) runMontage({ ...ap, export: false }); scheduleScreen(300); }
+    }
   };
   v.onseeked = () => { dirty = true; if (seekPend !== null) { const t = seekPend; seekPend = null; v.currentTime = t; } };
   v.onplay = () => { $("#eplay").textContent = "Pause"; };
@@ -1352,7 +1434,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   autoSnapT = window.setInterval(() => { const j = projectJson(); if (j && j !== autoKey && !prevBak) { autoKey = j; void snapNow("auto", "Auto " + new Date().toLocaleTimeString(), j).catch(() => {}); } }, 300000);
   $("#eplay").onclick = togglePlay; v.onclick = togglePlay; $("#pfs").onclick = togglePreviewFs;
   $("#edws").addEventListener("pointerdown", e => setActivePanel((e.target as HTMLElement).closest(".pnl")), true); setActivePanel($("#pm")); bindTips();
-  $("#fbk").onclick = () => { v.pause(); seekOut(cursor - 1 / 60); }; $("#ffw").onclick = () => { v.pause(); seekOut(cursor + 1 / 60); };
+  $("#fbk").onclick = () => { v.pause(); seekOut(cursor - 1 / SFPS); }; $("#ffw").onclick = () => { v.pause(); seekOut(cursor + 1 / SFPS); };
   $("#splitb").onclick = splitAtCursor; $("#delb").onclick = () => deleteSel(); $("#addb").onclick = addSeg;
   $("#mk").onclick = addMarker; $("#pk").onclick = detect;
   $("#tmore").onclick = e => contextMenu(e, [{ label: "Ajouter un marqueur", hint: "M", run: addMarker }, { label: "Détecter les pics audio", hint: "moments forts d'après le son", run: () => void detect() }]);
@@ -1365,7 +1447,6 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   const zsel = $<HTMLSelectElement>("#mzoom"); zsel.onchange = () => { mz = zsel.value; localStorage.setItem("vmz", mz); layoutMonitor(); zsel.blur(); };
   bindMonitorView();
   $("#safeb").onclick = () => { safe = !safe; localStorage.setItem("vsafe", safe ? "1" : "0"); applySafe(); }; applySafe();
-  listen<{ paths: string[] }>("tauri://drag-drop", e => { if (alive) importPaths(e.payload.paths ?? []); }).then(u => { if (alive) unl2 = u; else u(); });
   $("#eexp").onclick = exportNow; $("#ecan").onclick = () => invoke("cancel_export");
   $("#tabs").onclick = e => { const t = (e.target as HTMLElement).closest<HTMLElement>("button[data-t]")?.dataset.t; if (t) { tab = t; if (t === "kb" && kb.on) { kbSel = true; selItem = null; } else if (t !== "kb") kbSel = false; renderPanel(); dirty = true; } };
   bindOverview(); bindMaster(); bindCanvas(); bindGizmo();
@@ -1394,9 +1475,9 @@ export function closeEditor() {
   if (!alive) return;
   unregisterCmds("editor");
   cancelPreview(); document.querySelector(".vdrawer")?.remove(); clearInterval(autoSnapT); stopDraft(g.video);
-  alive = false; cancelAnimationFrame(raf);
+  alive = false; cancelAnimationFrame(raf); clearTimeout(scrTimer);
+  if (scan.running && scan.id === g.id) cancelScan();
   auds.forEach(a => { a.el.pause(); a.el.removeAttribute("src"); }); ovls.forEach(o => { o.el.pause(); o.el.removeAttribute("src"); });
-  unl2?.(); unl2 = null;
   if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
   if (keyFn) document.removeEventListener("keydown", keyFn);
   if (cpFn) { for (const ev of ["pointerup", "click", "keyup", "change"]) document.removeEventListener(ev, cpFn); for (const ev of ["pointerdown", "keydown"]) document.removeEventListener(ev, checkpoint, true); cpFn = null; }
@@ -1512,7 +1593,7 @@ function focusAt(t: number) {
   if (setSeg(sel, { s, e: s + len })) { update(); seekOut(starts[sel]); renderPanel(); }
 }
 function nudge(k: string) {
-  const [w, d] = k.split(":"), dd = d === "f" ? 1 / 60 : d === "-f" ? -1 / 60 : Number(d);
+  const [w, d] = k.split(":"), dd = d === "f" ? 1 / SFPS : d === "-f" ? -1 / SFPS : Number(d);
   if (!setSeg(sel, w === "s" ? { s: segs[sel].s + dd } : { e: segs[sel].e + dd })) return;
   update(); seekOut(w === "s" ? starts[sel] : starts[sel] + lens[sel] - 0.02); v.pause();
 }
@@ -1540,10 +1621,10 @@ function onKey(e: KeyboardEvent) {
   else if (k === "i") trimIn();
   else if (k === "o") trimOut();
   else if (k === "m") addMarker();
-  else if (k === "arrowleft") { e.preventDefault(); if (mod) seekOut(cursor - 5); else if (e.shiftKey) { v.pause(); seekOut(cursor - 1 / 60); } else seekOut(cursor - 1); }   // Ctrl : 5 s · Maj : 1 image (comme le Replay)
-  else if (k === "arrowright") { e.preventDefault(); if (mod) seekOut(cursor + 5); else if (e.shiftKey) { v.pause(); seekOut(cursor + 1 / 60); } else seekOut(cursor + 1); }
-  else if (k === ",") { v.pause(); seekOut(cursor - 1 / 60); }
-  else if (k === ";" || k === ".") { v.pause(); seekOut(cursor + 1 / 60); }
+  else if (k === "arrowleft") { e.preventDefault(); if (mod) seekOut(cursor - 5); else if (e.shiftKey) { v.pause(); seekOut(cursor - 1 / SFPS); } else seekOut(cursor - 1); }   // Ctrl : 5 s · Maj : 1 image (comme le Replay)
+  else if (k === "arrowright") { e.preventDefault(); if (mod) seekOut(cursor + 5); else if (e.shiftKey) { v.pause(); seekOut(cursor + 1 / SFPS); } else seekOut(cursor + 1); }
+  else if (k === ",") { v.pause(); seekOut(cursor - 1 / SFPS); }
+  else if (k === ";" || k === ".") { v.pause(); seekOut(cursor + 1 / SFPS); }
   // ---- V2 : touches ajoutees (aucune des precedentes n'est modifiee) ----
   else if (k === "k" && !mod) togglePlay();
   else if (k === "j" && !mod) seekOut(cursor - 5);
@@ -1571,7 +1652,7 @@ async function quickVersion() {
 /** Palette de commandes (Ctrl+Maj+P) : tout ce que l'editeur sait faire, retrouvable par son nom. Les raccourcis affiches sont ceux de `onKey`. */
 function registerEditorCmds() {
   const M = "Montage", N = "Navigation", P = "Projet", click = (q: string) => () => document.querySelector<HTMLElement>(q)?.click();
-  const seek = (d: number) => () => seekOut(cursor + d), frame = (d: number) => () => { v.pause(); seekOut(cursor + d / 60); };
+  const seek = (d: number) => () => seekOut(cursor + d), frame = (d: number) => () => { v.pause(); seekOut(cursor + d / SFPS); };
   const list: Cmd[] = [
     { id: "e.cut", group: M, label: "Couper à la tête de lecture", keys: "C · Ctrl+K", kw: "scinder diviser rasoir", run: () => cutTargets(!msel.size && !selItem) },
     { id: "e.sel", group: M, label: "Outil Sélection", keys: "V", run: () => setTool("sel") }, { id: "e.rz", group: M, label: "Outil Rasoir", keys: "Maj+C", run: () => setTool("razor") },
@@ -1920,11 +2001,17 @@ function drawMaster() {
   const on = (k: Kind, i: number) => ((selItem && selItem.k === k && selItem.i === i) || msel.has(`${k}:${i}`) ? " sel" : "") + (itemsOf(k)[i]?.off ? " off" : "");
   const LH = 20, pps = wpx / T, laneEnd: number[] = [];
   // anti-spam : memes cat+nom dans 0,3 s = 1 marqueur ; au dezoom, les epees (auto-attaques) se regroupent par paquets de 16 px
-  const A2 = groupNear(kbActions(false), a => a.cat === "aa" ? "aa" : `${a.cat}|${a.key}|${a.name}|${a.ghost ? 1 : 0}`, a => a.cat === "aa" ? Math.max(0.3, 16 / pps) : 0.3);
-  const lanes = A2.map(g => { let l = laneEnd.findIndex(en => en <= g.T + 0.001); if (l < 0) { l = laneEnd.length; laneEnd.push(0); } laneEnd[l] = g.first.T + g.first.len; return Math.min(l, 3); });
-  const actH = Math.max(1, Math.min(4, laneEnd.length)) * LH + 6;
+  const A2 = groupNear(kbActions(false), a => a.cat === "aa" ? "aa" : `${a.cat}|${a.key}|${a.name}|${a.ghost ? 1 : 0}`, a => a.cat === "aa" ? Math.max(0.3, 40 / pps) : 0.3);
+  // un couloir se libere a la fin du bloc AFFICHE (groupe compris) ; jusqu'a 6 couloirs pour que les combos restent lisibles
+  const lanes = A2.map(g => {
+    let l = laneEnd.findIndex(en => en <= g.T + 0.001);
+    if (l < 0) l = laneEnd.length < 6 ? laneEnd.push(0) - 1 : laneEnd.indexOf(Math.min(...laneEnd));   // tout occupe : le couloir qui se libere le plus tot
+    laneEnd[l] = g.T + Math.max(g.items.length > 1 ? g.end - g.T : g.first.len, g.first.cat === "aa" ? 40 / pps : 0);
+    return l;
+  });
+  const actH = Math.max(1, laneEnd.length) * LH + 6;
   const actsHtml = A2.map((g, i) => { const a = g.first, n = g.items.length; if (!inV(g.T, g.end)) return ""; const sword = a.cat === "aa";
-    return `<div class="blk act c-${a.cat}${sword ? " sword" : ""}${a.ghost ? " ghost" : ""}${n > 1 ? " grp" : ""}${actSel.has(a.id) ? " sel" : ""}${a.est ? " est" : ""}" data-k="act" data-id="${esc(a.id)}"${n > 1 ? ` data-ids="${esc(g.items.map(x => x.id).join("|"))}"` : ""} title="${esc(grpTitle(g, fmt1))}${a.est ? " (estimé)" : ""}" style="left:${pc(g.T)}%;width:${Math.max(sword ? 0 : 0.8, pc(n > 1 ? g.end - g.T : a.len))}%;top:${lanes[i] * LH + 3}px;height:${LH - 2}px"><i class="rl"></i>${sword ? SWORD : a.icon ? `<img src="${esc(iconSrc(a.icon))}" alt="">` : a.glyph !== a.label ? `<em>${esc(a.glyph)}</em>` : ""}${sword ? "" : `<span>${esc(a.label)}</span>`}${n > 1 ? `<u>×${n}</u>` : ""}<i class="rz"></i></div>`; }).join("");
+    return `<div class="blk act c-${a.cat}${sword ? " sword" : ""}${a.ghost ? " ghost" : ""}${n > 1 ? " grp" : ""}${actSel.has(a.id) ? " sel" : ""}${a.est ? " est" : ""}" data-k="act" data-id="${esc(a.id)}"${n > 1 ? ` data-ids="${esc(g.items.map(x => x.id).join("|"))}"` : ""} title="${esc(grpTitle(g, fmt1))}${a.est ? " (estimé)" : ""}" style="left:${pc(g.T)}%;width:${Math.max(sword ? 0 : 0.8, pc(n > 1 ? g.end - g.T : a.len))}%;top:${lanes[i] * LH + 3}px;height:${LH - 2}px"><i class="rl"></i>${sword ? SWORD : a.icon ? `<img src="${esc(iconSrc(a.icon))}" alt="">` : a.glyph !== a.label ? `<em>${esc(a.glyph)}</em>` : ""}<span${sword ? ' class="aat"' : ""}>${esc(a.label)}</span>${n > 1 ? `<u>×${n}</u>` : ""}<i class="rz"></i></div>`; }).join("");
   const fxLaneEnd: number[] = [], fxLane: number[] = [];   // effets qui se chevauchent : empiles sur plusieurs couloirs
   fxs.map((f, i) => [f, i] as const).sort((x, y) => x[0].s - y[0].s).forEach(([f, i]) => { let l = fxLaneEnd.findIndex(en => en <= f.s + 0.001); if (l < 0) { l = fxLaneEnd.length; fxLaneEnd.push(0); } fxLaneEnd[l] = f.e; fxLane[i] = Math.min(l, 2); });
   const fxH = Math.max(1, Math.min(3, fxLaneEnd.length)) * 26 + 4;
@@ -2026,13 +2113,12 @@ function bindMaster() {
     const hd = t.closest<HTMLElement>(".th .tn, .th .tg");
     if (hd) openInspector((hd.closest(".th") as HTMLElement).dataset.th as TrkId);
   });
-  // glisser-deposer d'un preset depuis la bibliotheque d'effets : applique a l'endroit du depot
-  el.addEventListener("dragover", e => { if (e.dataTransfer?.types.includes("text/lolclip-preset")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; showSnap(tAt(e.clientX)); } });
-  el.addEventListener("dragleave", () => showSnap(null));
-  el.addEventListener("drop", e => {
-    const id = e.dataTransfer?.getData("text/lolclip-preset"); if (!id) return;
-    e.preventDefault(); showSnap(null); const T = tAt(e.clientX); seekOut(T); applyFxPreset(id, T);
-  });
+  // preset glisse depuis la bibliotheque d'effets : applique a l'endroit du depot (`id` nul = simple survol)
+  fxDrop = (x, y, id) => {
+    const r = el.getBoundingClientRect(), over = x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    showSnap(over && !id ? tAt(x) : null);
+    if (over && id) { const T = tAt(x); seekOut(T); applyFxPreset(id, T); }
+  };
   el.addEventListener("contextmenu", e => { if ((e.target as HTMLElement).closest("#mtr")) timelineMenu(e, tAt); });
   el.onpointerdown = e => {
     if (e.button !== 0) return;
@@ -2281,14 +2367,44 @@ function runMontage(p: MontagePreset) {
   const r = applyMontage(p, montState(), montEnv()), s = r.state;
   if (p.format.on) { if (s.aspect !== asp) setAspect(s.aspect); if (s.layout !== layout) setLayoutTo(s.layout as Layout); }
   segs = s.segs as Seg[]; fxs = s.fxs as Fx[]; txts = s.txts as Txt[];
-  if (p.actions.on) { kb.on = s.kb.on; kb.scale = s.kb.scale; saveKb(); }
+  if (p.frame) {
+    if (p.frame.asp === asp && p.frame.layout === layout) applyPreset({ name: "", ...p.frame });
+    else r.notes.push("Cadrage du preset ignoré : son format ou sa mise en page a changé (« Actualiser » dans le preset)");
+  }
+  if (p.actions.on) { kb.on = s.kb.on; kb.scale = s.kb.scale; }
+  if (p.overlay) { const { cats, ...look } = p.overlay; kb = { ...kb, ...look, cats: { ...kb.cats, ...cats } }; actsCache = null; }
+  if (p.actions.on || p.overlay) saveKb();
+  lay();
+  setMusic(p.music);
   sel = 0; selItem = null; msel = new Set(); saveFx(); lay(); update(); seekOut(0); renderPanel(); drawMaster(); dirty = true;
   checkpoint();   // tout le preset = une seule etape d'annulation
   ctx.toast(`Preset « ${p.name} » appliqué : ${segs.length} séquence${segs.length > 1 ? "s" : ""} · ${total.toFixed(1)} s · ${r.stats.fx} effet${r.stats.fx > 1 ? "s" : ""}${r.notes.length ? " — " + r.notes.join(" ; ") : ""} (Ctrl+Z pour annuler)`);
   if (r.export) void exportNow();
 }
+/** Musique du preset : posee en boucle sur toute la duree (remplace celle d'un preset precedent ; les autres pistes ne bougent pas). */
+function setMusic(m: PMusic | undefined) {
+  auds.filter(a => a.tag === MONT).forEach(a => a.el.pause());
+  auds = auds.filter(a => a.tag !== MONT);
+  if (!m || total <= 0) return;
+  const len = m.dur > 0.5 ? m.dur : total;
+  for (let at = 0; at < total - 0.3 && auds.length < 40; at += len)
+    auds.push({ tag: MONT, path: m.path, name: m.name, at, src_in: 0, len: Math.min(len, total - at), fdur: len, vol: m.vol, fi: at === 0 ? 0.4 : 0, fo: at + len >= total ? Math.min(1.5, total - at) : 0, duck: true, el: mkAudio(m.path) });
+}
+const currentFrame = (): PFrame => ({ layout, asp, A: { ...boxes.A }, B: { ...boxes.B }, pipTop, pipRatio, rects: { gameplay: { ...rects.gameplay }, background: { ...rects.background } }, bgCrop: { ...bgCrop }, blurSigma });
+const currentOverlay = (): POverlay => ({ x: kb.x, y: kb.y, orient: kb.orient, gap: kb.gap, opacity: kb.opacity, dur: kb.dur, hist: kb.hist, rc: kb.rc, letters: kb.letters, cats: { ...kb.cats } });
+async function pickMusic(): Promise<PMusic | null> {
+  const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
+  if (typeof p !== "string") return null;
+  const d = await probeDur(p, "audio");
+  if (!d) { ctx.toast("Ce fichier audio est illisible."); return null; }
+  return { path: p, name: p.split(/[\\/]/).pop() ?? p, dur: d, vol: 0.5 };
+}
 const montHost: MHost = {
-  apply: runMontage, capture: name => captureStyle(montState(), { events: montEnv().events, duration: dur() }, name), toast: m => ctx.toast(m),
+  apply: runMontage, toast: m => ctx.toast(m), frame: currentFrame, overlay: currentOverlay, pickMusic,
+  capture: name => {
+    const music = auds.find(a => !a.off);
+    return { ...captureStyle(montState(), { events: montEnv().events, duration: dur() }, name), frame: currentFrame(), overlay: currentOverlay(), ...(music ? { music: { path: music.path, name: music.name, dur: music.fdur, vol: music.vol } } : {}) };
+  },
   fxList: () => (Object.entries(FXD) as [FxKind, FxDef][]).map(([k, d]) => [k, `${d.ico} ${d.name}`] as [string, string]),
   transList: () => [...TRANS, [TR_MIXED, "Variées (alternées)"]], changed: () => registerEditorCmds(), redraw: () => renderPanel(),
 };
@@ -2297,6 +2413,36 @@ function montMenu(e: MouseEvent) {
   const list = allPresets();
   contextMenu(e, [...list.map(p => ({ label: `${p.ico}  ${p.name}`, hint: getAuto() === p.id ? "auto" : undefined, run: () => runMontage(p) })), { sep: true, label: "" },
     { label: "Gérer mes presets…", run: () => { tab = "pre"; resetMontageUi(); renderPanel(); } }]);
+}
+
+/* ---- montage en un geste : lire la video (sorts, score), appliquer le preset, exporter ---- */
+export interface AutoMontage { preset: MontagePreset; export: boolean }
+async function autoMontage({ preset, export: doExport }: AutoMontage) {
+  const gid = g.id, still = () => alive && g.id === gid;
+  let stop = false;
+  const host = $("#ed");
+  host.querySelector("#autom")?.remove();
+  host.insertAdjacentHTML("afterbegin", `<div id="autom" class="autom" role="status"><b>⚡ Montage auto</b><span class="am"></span><span class="sp"></span><button class="btn s">Arrêter</button></div>`);
+  const box = host.querySelector<HTMLElement>("#autom")!, say = (m: string) => { box.querySelector(".am")!.textContent = `${preset.name} — ${m}`; };
+  box.querySelector("button")!.addEventListener("click", () => { stop = true; scrStop = true; cancelScan(); if (exporting) void invoke("cancel_export"); box.remove(); });
+  const done = () => { if (box.isConnected) box.remove(); };
+  if (g.duration <= SHORT_VIDEO) { segs = [{ ...segs[0], s: 0, e: Math.min(g.duration, MAXT) }]; sel = 0; lay(); update(); drawMaster(); }
+  if (!ownEvents.length || g.duration <= SHORT_VIDEO) { say("lecture de ta vidéo (sorts et score)…"); await readScreenNow(); }   // longue partie enregistree : seules les sequences du montage seront lues
+  if (!still() || stop) return done();
+  if (g.duration > SHORT_VIDEO && preset.cut.on && !planCut(preset.cut, montEnv().events, dur(), [0, dur()], MAXT, 30).spans.length) {
+    done(); return ctx.toast("Montage auto : aucun moment fort trouvé dans cette partie. Choisis les passages à la main, puis applique ton preset.");
+  }
+  say("montage avec ton preset…");
+  runMontage({ ...preset, export: false });
+  await readScreenNow();   // partie complete : les nouvelles sequences sont lues avant l'export
+  if (!still() || stop) return done();
+  if (!doExport) return done();
+  say("export de la vidéo…");
+  await new Promise(res => window.setTimeout(res, 100));   // l'apercu est a jour avant de calculer l'overlay
+  const out = still() && !stop ? await exportNow() : null;
+  if (!still()) return;
+  if (out) { box.querySelector("b")!.textContent = "✅ Montage auto terminé"; say("ta vidéo est prête."); box.querySelector("button")!.textContent = "Fermer"; box.querySelector("button")!.addEventListener("click", () => box.remove()); }
+  else done();
 }
 
 /* ================= panneaux ================= */
@@ -2515,7 +2661,7 @@ function overlayRows(pn: HTMLElement) {
     (r.querySelector(".szr") as HTMLInputElement).oninput = ev => { it.size = Number((ev.target as HTMLInputElement).value); dirty = true; };
   });
 }
-const KCATS: [ActCat, string, string][] = [["spell", "Sorts", "Q W E R et sorts d'invocateur D / F"], ["aa", "Auto-attaques", "touche A (attaque-déplacement)"], ["item", "Objets activables", "Zhonya, Ceinture-fusée, Rédemption, Solari, Youmuu, Éviscérateur…"], ["clutch", "Objets clutch (estimé)", "Arc-bouclier, Sterak, Ange gardien, Malmortius"], ["event", "Événements (frise seule)", "kills, morts, objectifs"]];
+const KCATS: [ActCat, string, string][] = [["spell", "Sorts", "Q W E R et sorts d'invocateur D / F"], ["aa", "Auto-attaques (AA)", "ta touche d'auto-attaque (réglable dans les réglages)"], ["item", "Objets activables", "Zhonya, Ceinture-fusée, Rédemption, Solari, Youmuu, Éviscérateur…"], ["clutch", "Objets clutch (estimé)", "Arc-bouclier, Sterak, Ange gardien, Malmortius"], ["event", "Événements (frise seule)", "kills, morts, objectifs"]];
 function panelKb(pn: HTMLElement) {
   const n = g.inputs?.length ?? 0, all = getActs().filter(a => !a.ghost), alive2 = (a: Act) => !actEd[a.id]?.del;
   const cnt = (c: ActCat) => all.filter(a => a.cat === c && alive2(a)).length, nDel = all.filter(a => !alive2(a)).length;
@@ -2525,20 +2671,22 @@ function panelKb(pn: HTMLElement) {
     : one ? `<div class="lbl">${esc(one.name)}${one.est ? " · estimé" : ""}</div>
       <div class="lgrid"><label>Début (s)<input id="as" type="number" step="0.05" min="0" value="${f2(one.T)}"></label><label>Fin (s)<input id="ae" type="number" step="0.05" min="0" value="${f2(one.T + one.len)}"></label></div>`
     : `<div class="lbl">${sA.length} actions sélectionnées</div><div class="edrow"><span class="mu">Décaler</span>${[[-1, "−1 s"], [-0.1, "−0,1"], [0.1, "+0,1"], [1, "+1 s"]].map(([d, l]) => `<button class="btn s" data-nd="${d}">${l}</button>`).join("")}</div>`;
+  const legacy = fixLegacy(g.inputs ?? [], azerty, !!g.keys).fixed, spells = all.filter(a => a.cat === "spell").length;
   pn.innerHTML = `<div class="grp"><label class="chk"><input type="checkbox" id="kbon"${kb.on ? " checked" : ""}> Afficher l'overlay des actions sur la vidéo</label>
-    <p class="hint">${n ? `${n} touches enregistrées. Riot ne fournit ni les sorts réellement lancés ni les auto-attaques : sorts, attaque-déplacement et objets activables viennent des touches pressées ; les objets clutch sont estimés d'après ta vie.` : "Aucune touche enregistrée pour cette partie (les nouvelles parties les enregistrent). L'aperçu grisé sert à placer et dimensionner l'overlay : sa position et sa taille sont mémorisées pour tes prochaines parties."}</p></div>
+    <p class="hint">${n || scr.casts.length ? `Sorts : lus directement dans la vidéo. Auto-attaques (AA), objets et heure exacte : d'après les touches enregistrées${n ? "" : " (aucune pour cette vidéo)"} ; les objets clutch sont estimés d'après ta vie.` : "Aucune action pour l'instant. L'aperçu grisé sert à placer et dimensionner l'overlay : sa position et sa taille sont mémorisées pour tes prochaines vidéos."}</p></div>
+    <div class="grp"><div class="lbl">Lecture des sorts à l'écran</div>
+    <label class="chk"><input type="checkbox" id="scrtg"${kb.screen ? " checked" : ""}><span>Lire les sorts dans la vidéo (conseillé)</span></label>
+    ${!kb.screen ? "" : scan.running && scan.id === g.id ? `<div class="mu" id="scrprog">Lecture de la vidéo… ${scan.pct} %</div><div class="edrow"><button class="btn s" id="scrcx">Annuler</button></div>`
+      : scrErr ? `<div class="mu">${esc(scrErr)}</div><div class="edrow"><button class="btn s" id="scrgo">Réessayer</button></div>`
+      : `<div class="mu">${spells ? `<b>${spells}</b> sort${spells > 1 ? "s" : ""} dans la frise.` : scr.spans.length ? "Aucun sort lancé dans les zones lues." : "Pas encore lu."}</div>${scrStop || !scr.spans.length ? `<div class="edrow"><button class="btn s" id="scrgo">Lire maintenant</button></div>` : ""}`}
+    <p class="hint">Une recharge qui apparaît sur ta barre de sorts = un lancer. Un appui sans effet (recharge, pas de mana) n'apparaît pas. Rien à régler : marche aussi sur une vidéo importée.${legacy ? " Partie enregistrée avant cette mise à jour : tes touches AZERTY sont réinterprétées (A = 1er sort) ; la touche C n'était pas écoutée, donc pas d'AA ici." : ""}</p>
+    ${row("Lettres affichées", `<div class="seg" id="klet">${([["me", "Mon clavier"], ["qwerty", "Q W E R"]] as const).map(([c, l]) => `<button data-l="${c}" class="${kb.letters === c ? "on" : ""}">${l}</button>`).join("")}</div>`)}</div>
     ${n ? `<div class="grp"><div class="lbl">Sorts retenus</div>
       <div class="seg" id="kcast">${([[0, "Tous les appuis"], [1, "Lancers réels"], [2, "Strict"]] as [CastMode, string][]).map(([c, l]) => `<button data-c="${c}" class="${kb.cast === c ? "on" : ""}">${l}</button>`).join("")}</div>
-      <div class="mu castinfo">${kb.cast === 0 ? "Chaque appui sur Q W E R D F est affiché." : `<b>${castIgnored}</b> appui${castIgnored > 1 ? "s" : ""} sans effet écarté${castIgnored > 1 ? "s" : ""}${castIgnored ? ` — ${esc(Object.entries(castWhy).sort((a, b) => b[1] - a[1]).map(([w, c]) => `${c} × ${w}`).join(" · "))}` : ""}.`} ${g.skill_log?.length ? "Recharge exacte (rangs enregistrés)." : "Recharge estimée avec prudence."}</div>
+      <div class="mu castinfo">${kb.cast === 0 ? "Chaque appui sur Q W E R D F est affiché." : `<b>${castIgnored}</b> appui${castIgnored > 1 ? "s" : ""} sans effet écarté${castIgnored > 1 ? "s" : ""}${castIgnored ? ` — ${esc(Object.entries(castWhy).sort((a, b) => b[1] - a[1]).map(([w, c]) => `${c} × ${w}`).join(" · "))}` : ""}.`} ${kb.screen && scr.spans.length ? "D'après ta barre de sorts à l'écran." : g.skill_log?.length ? "Recharge exacte (rangs enregistrés)." : "Recharge estimée avec prudence."}</div>
       <label class="chk"><input type="checkbox" id="kghost"${kb.ghost ? " checked" : ""}><span>Montrer les appuis écartés (grisés)</span></label>
-      <p class="hint">Riot n'indique pas si une touche a vraiment lancé le sort. « Lancers réels » écarte les appuis en recharge, sur un sort pas appris, en double, avec Ctrl (montée de niveau), pendant que le chat est ouvert ou quand tu es mort ; « Strict » est plus sévère. Un appui écarté à tort : clic droit dessus dans la frise, « Compter comme un lancer ».</p>
-      <div class="hudbox"><div class="lbl">Lecture des sorts à l'écran <span class="beta">bêta</span></div>
-      <div class="mu">${esc(calText(hudCal, SH ? SW / SH : 0))} ${hudCal ? (hudRes ? "Partie analysée." : "Cette partie n'est pas encore analysée.") : ""}</div>
-      ${hudScan.running ? `<div class="mu" id="hudprog">Analyse… ${hudScan.done} / ${hudScan.total}</div><div class="edrow"><button class="btn s" id="hudcx">Annuler</button></div>`
-        : `<div class="edrow"><button class="btn s" id="hudcal">${hudCal ? "Recalibrer" : "Calibrer"}</button>${hudCal ? `<button class="btn s" id="hudgo">${hudRes ? "Relancer l'analyse" : "Analyser cette partie"}</button>` : ""}</div>`}
-      ${hudRes ? `<label class="chk"><input type="checkbox" id="hudtg"${kb.hud ? " checked" : ""}><span>Utiliser la lecture à l'écran</span></label>
-        <ul class="hudst">${HUD_KEYS.filter(k => hudRes!.stats[k]?.presses).map(k => { const l = statLine(k, hudRes!.stats[k]); return `<li class="${l.ok ? "ok" : "no"}">${esc(l.txt)}</li>`; }).join("")}</ul>` : ""}
-      <p class="hint">Facultatif. Lit la barre de sorts de ta vidéo : une icône qui s'assombrit = sort vraiment lancé ; une icône déjà sombre = appui pendant la recharge. Calibrage une seule fois (tu cliques tes icônes). Une touche mal lue n'est jamais utilisée : elle retombe sur le calcul de recharge.</p></div></div>` : ""}
+      <p class="hint">« Lancers réels » : la barre de sorts de la vidéo fait foi ; hors des zones lues, les appuis en recharge, sur un sort pas appris, en double, avec Ctrl, pendant le chat ou mort sont écartés. « Strict » est plus sévère, « Tous les appuis » montre tout. Un appui écarté à tort : clic droit dessus dans la frise, « Compter comme un lancer ».</p>
+      </div>` : ""}
     <div class="grp"><div class="lbl">Afficher dans la frise et l'overlay</div>
     ${KCATS.map(([c, l, d]) => `<label class="chk kc" title="${esc(d)}"><input type="checkbox" data-cat="${c}"${kb.cats[c] ? " checked" : ""}><span class="kdot c-${c}"></span><span>${l} <b class="mu">${cnt(c)}</b></span></label>`).join("")}
     ${row("Inclure les clics droits (RC)", `<input type="checkbox" id="kbrc"${kb.rc ? " checked" : ""}>`)}</div>
@@ -2560,8 +2708,9 @@ function panelKb(pn: HTMLElement) {
   pn.querySelectorAll<HTMLElement>("#kcast button").forEach(b => (b.onclick = () => { kb.cast = Number(b.dataset.c) as CastMode; actsCache = null; actSel = new Set(); touch(); renderPanel(); }));
   const kg = pn.querySelector<HTMLInputElement>("#kghost"); if (kg) kg.onchange = () => { kb.ghost = kg.checked; actsCache = null; touch(); renderPanel(); };
   const hb = (id: string, f: () => void) => { const b = pn.querySelector<HTMLElement>(id); if (b) b.onclick = f; };
-  hb("#hudcal", () => void hudCalibrate()); hb("#hudgo", () => void hudRun()); hb("#hudcx", cancelScan);
-  const ht = pn.querySelector<HTMLInputElement>("#hudtg"); if (ht) ht.onchange = () => { kb.hud = ht.checked; actsCache = null; actSel = new Set(); touch(); renderPanel(); };
+  hb("#scrgo", () => { scrErr = ""; scrStop = false; void runScreen(); }); hb("#scrcx", () => { scrStop = true; cancelScan(); });
+  const st = pn.querySelector<HTMLInputElement>("#scrtg"); if (st) st.onchange = () => { kb.screen = st.checked; scrStop = false; actsCache = null; actSel = new Set(); touch(); renderPanel(); if (kb.screen) scheduleScreen(0); };
+  pn.querySelectorAll<HTMLElement>("#klet button").forEach(b => (b.onclick = () => { kb.letters = b.dataset.l as "me" | "qwerty"; actsCache = null; touch(); renderPanel(); }));
   $("#kbon").onchange = () => { kb.on = ($("#kbon") as HTMLInputElement).checked; if (!kb.on) kbSel = false; touch(); };
   $("#kbrc").onchange = () => { kb.rc = ($("#kbrc") as HTMLInputElement).checked; touch(); };
   pn.querySelectorAll<HTMLInputElement>("input[data-cat]").forEach(c => (c.onchange = () => { kb.cats[c.dataset.cat as ActCat] = c.checked; actSel = new Set([...actSel].filter(id => kbActions(false).some(a => a.id === id))); touch(); renderPanel(); }));
@@ -2587,7 +2736,7 @@ function panelKb(pn: HTMLElement) {
     touch();
   }));
   $("#kbc").onclick = () => { kb.x = 0.5; touch(); };
-  $("#kbr").onclick = () => { kb = { ...DEFKB, on: kb.on, cast: kb.cast, ghost: kb.ghost, hud: kb.hud, cats: { ...kb.cats } }; touch(); renderPanel(); };
+  $("#kbr").onclick = () => { kb = { ...DEFKB, on: kb.on, cast: kb.cast, ghost: kb.ghost, screen: kb.screen, letters: kb.letters, cats: { ...kb.cats } }; touch(); renderPanel(); };
 }
 function panelText(pn: HTMLElement) {
   pn.innerHTML = `<div class="grp"><div class="lbl">Texte libre</div>
@@ -2722,9 +2871,10 @@ async function emojiPng(emoji: string): Promise<number[]> {
   const blob = await new Promise<Blob | null>(r => c.toBlob(r, "image/png"));
   return blob ? Array.from(new Uint8Array(await blob.arrayBuffer())) : [];
 }
-async function exportNow() {
-  if (exporting) return;
-  if (total > MAXT) return ctx.toast(`Durée maximale : ${MAXT} s`);
+async function exportNow(): Promise<string | null> {
+  if (exporting) return null;
+  if (total > MAXT) { ctx.toast(`Durée maximale : ${MAXT} s`); return null; }
+  if (document.querySelector("#rec.live")) ctx.toast("Partie en cours d'enregistrement : l'export peut faire baisser tes images par seconde en jeu.");
   exporting = true; v.pause(); $("#eprog").hidden = false;
   const btn = $<HTMLButtonElement>("#eexp"), pg = $("#eprog");
   btn.disabled = true; pg.hidden = false; $("#ebar").style.width = "0%"; $("#epct").textContent = "0 %";
@@ -2743,6 +2893,7 @@ async function exportNow() {
     };
     const p = await invoke<string>("render_vertical", { spec });
     ctx.toast(`Short exporté (${OW}×${OH}, 60 fps)`, p); ctx.changed?.();
-  } catch (e) { ctx.toast(String(e)); }
-  exporting = false; btn.disabled = false; pg.hidden = true;
+    return p;
+  } catch (e) { ctx.toast(String(e)); return null; }
+  finally { exporting = false; btn.disabled = false; pg.hidden = true; }
 }

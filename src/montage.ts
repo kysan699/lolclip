@@ -25,9 +25,20 @@ export interface MontagePreset {
   actions: { on: boolean; visible: boolean; scale: number };
   title: { on: boolean; text: string; dur: number };
   export: boolean;
+  /** Cadrage memorise (zones de capture, mise en page) : applique tel quel si le format correspond. */
+  frame?: PFrame;
+  /** Style de l'overlay d'actions (position, orientation, espacement...). La taille reste dans `actions.scale`. */
+  overlay?: POverlay;
+  /** Musique de fond ajoutee au montage (en boucle jusqu'a la fin, attenuee quand le jeu fait du bruit). */
+  music?: PMusic;
   /** Type de montage choisi a la creation (voir TYPES) et nom genere automatiquement tant que `autoName` est vrai. */
   type?: string; autoName?: boolean;
 }
+
+export interface PBox { x: number; y: number; w: number; h: number }
+export interface PFrame { layout: "center" | "blur" | "split"; asp: string; A: PBox; B: PBox; pipTop: boolean; pipRatio: number; rects?: { gameplay: PBox; background: PBox }; bgCrop?: PBox; blurSigma?: number }
+export interface POverlay { x: number; y: number; orient: "h" | "v"; gap: number; opacity: number; dur: number; hist: number; rc: boolean; letters: "me" | "qwerty"; cats: Record<string, boolean> }
+export interface PMusic { path: string; name: string; dur: number; vol: number }
 
 /** Elements de travail : memes champs que ceux de l'editeur (structurellement compatibles). */
 export interface WSeg { s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number; zf?: Zf; sp?: Sp; off?: boolean }
@@ -51,6 +62,32 @@ export const TR_MIXED = "mix";
 const num = (x: unknown, d: number, lo: number, hi: number) => (typeof x === "number" && Number.isFinite(x) ? Math.min(hi, Math.max(lo, x)) : d);
 const str = (x: unknown, d: string, max: number) => (typeof x === "string" ? x.slice(0, max) : d);
 const bool = (x: unknown, d: boolean) => (typeof x === "boolean" ? x : d);
+const obj = (x: unknown): Record<string, unknown> | null => (x && typeof x === "object" ? (x as Record<string, unknown>) : null);
+const box = (x: unknown): PBox | null => {
+  const b = obj(x); if (!b || ![b.x, b.y, b.w, b.h].every(v => typeof v === "number" && Number.isFinite(v))) return null;
+  return (b.w as number) > 0 && (b.h as number) > 0 ? { x: num(b.x, 0, -8, 8), y: num(b.y, 0, -8, 8), w: num(b.w, 1, 0.001, 8), h: num(b.h, 1, 0.001, 8) } : null;
+};
+function frameOf(x: unknown): PFrame | null {
+  const f = obj(x); if (!f) return null;
+  const A = box(f.A), B = box(f.B); if (!A || !B || !LAYOUTS.includes(f.layout as string) || !ASPECTS.includes(f.asp as string)) return null;
+  const r = obj(f.rects), g = box(r?.gameplay), bg = box(r?.background), crop = box(f.bgCrop);
+  return {
+    layout: f.layout as PFrame["layout"], asp: f.asp as string, A, B, pipTop: bool(f.pipTop, true), pipRatio: num(f.pipRatio, 0.35, 0.1, 0.6),
+    ...(g && bg ? { rects: { gameplay: g, background: bg } } : {}), ...(crop ? { bgCrop: crop } : {}),
+    ...(typeof f.blurSigma === "number" && Number.isFinite(f.blurSigma) ? { blurSigma: num(f.blurSigma, 5, 0, 60) } : {}),
+  };
+}
+function overlayOf(x: unknown): POverlay | null {
+  const o = obj(x); if (!o) return null;
+  const cats: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(obj(o.cats) ?? {}).slice(0, 8)) if (/^[a-z]{2,8}$/.test(k) && typeof v === "boolean") cats[k] = v;
+  return { x: num(o.x, 0.5, 0, 1), y: num(o.y, 0.86, 0, 1), orient: o.orient === "v" ? "v" : "h", gap: num(o.gap, 30, 0, 120), opacity: num(o.opacity, 1, 0.1, 1),
+    dur: num(o.dur, 4, 0.3, 20), hist: Math.round(num(o.hist, 5, 1, 8)), rc: bool(o.rc, false), letters: o.letters === "qwerty" ? "qwerty" : "me", cats };
+}
+function musicOf(x: unknown): PMusic | null {
+  const m = obj(x); if (!m || typeof m.path !== "string" || !m.path || m.path.length > 500) return null;
+  return { path: m.path, name: str(m.name, "Musique", 120), dur: num(m.dur, 0, 0, 36000), vol: num(m.vol, 0.5, 0, 2) };
+}
 const kinds = (x: unknown, d: Target[]): Target[] => (Array.isArray(x) ? TARGETS.map(t => t[0]).filter(k => x.includes(k)) : d);
 
 /* ---------- preset : creation, validation ---------- */
@@ -85,6 +122,9 @@ export function sanitizePreset(raw: unknown): MontagePreset | null {
     fx, trans: { on: bool(to.on, true), kind: /^[a-z]{2,14}$/.test(str(to.kind, "", 14)) ? (to.kind as string) : "fade", dur: num(to.dur, 0.4, 0.1, TR_MAX) },
     actions: { on: bool(ao.on, false), visible: bool(ao.visible, true), scale: num(ao.scale, 100, 40, 250) }, title: { on: bool(io.on, false), text: str(io.text, b.title.text, 80), dur: num(io.dur, 3, 0.5, 20) },
     export: bool((raw as { export?: unknown }).export, false),
+    ...((f => (f ? { frame: f } : {}))(frameOf((raw as { frame?: unknown }).frame))),
+    ...((o => (o ? { overlay: o } : {}))(overlayOf((raw as { overlay?: unknown }).overlay))),
+    ...((m => (m ? { music: m } : {}))(musicOf((raw as { music?: unknown }).music))),
     ...(TYPES.some(t => t.id === (raw as { type?: unknown }).type) ? { type: (raw as { type: string }).type } : {}),
     ...((raw as { autoName?: unknown }).autoName === true ? { autoName: true } : {}),
   };
@@ -397,3 +437,10 @@ export function savePresets(list: MontagePreset[]) { try { localStorage.setItem(
 export const allPresets = () => [...BUILTIN, ...loadPresets()];
 export const getAuto = () => { try { return localStorage.getItem(KEY_AUTO) ?? ""; } catch { return ""; } };
 export function setAuto(id: string) { try { if (id) localStorage.setItem(KEY_AUTO, id); else localStorage.removeItem(KEY_AUTO); } catch { /* stockage indisponible */ } }
+/** Preset du « Montage auto » (une video deposee, un clic) : celui choisi, sinon celui applique a l'ouverture, sinon « Short kills ». */
+const KEY_ONE = "vmont:one";
+export const getOne = () => { try { return localStorage.getItem(KEY_ONE) ?? ""; } catch { return ""; } };
+export function setOne(id: string) { try { localStorage.setItem(KEY_ONE, id); } catch { /* stockage indisponible */ } }
+export function onePreset(): MontagePreset { const l = allPresets(); return l.find(p => p.id === getOne()) ?? l.find(p => p.id === getAuto()) ?? l[0]; }
+/** Preset a partager : sans la musique (chemin d'un fichier de ce PC). */
+export function shareable(p: MontagePreset): MontagePreset { const c = structuredClone(p); delete c.music; return c; }

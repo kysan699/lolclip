@@ -24,6 +24,20 @@ fn parse(json: &str) -> Result<serde_json::Value, String> {
 }
 
 #[derive(Serialize, Deserialize)] struct Draft { video: String, saved_at: u64, state: serde_json::Value }
+
+/// Un clip renomme garde ses versions de montage et son brouillon.
+pub fn moved(root: &Path, from: &Path, to: &Path) {
+    let (a, b) = (key(&from.to_string_lossy()), key(&to.to_string_lossy()));
+    if a == b { return; }
+    let v = root.join("Projets").join("versions");
+    if v.join(&a).is_dir() && !v.join(&b).exists() { let _ = std::fs::rename(v.join(&a), v.join(&b)); }
+    let d = root.join("Projets").join("brouillons");
+    let (fa, fb) = (d.join(format!("{a}.json")), d.join(format!("{b}.json")));
+    if fb.exists() { return; }
+    let Some(mut draft) = std::fs::read(&fa).ok().and_then(|x| serde_json::from_slice::<Draft>(&x).ok()) else { return };
+    draft.video = to.to_string_lossy().into_owned();
+    if serde_json::to_vec(&draft).ok().is_some_and(|x| write_atomic(&fb, &x).is_ok()) { let _ = std::fs::remove_file(fa); }
+}
 #[derive(Serialize)] pub struct DraftInfo { video: String, saved_at: u64 }
 
 #[tauri::command]
@@ -124,6 +138,18 @@ mod tests {
     use super::*;
     #[test]
     fn cle_sure() { assert_eq!(key("/a/b/Partie 12:3.mp4"), "Partie_12_3"); assert_eq!(key("..."), "projet"); assert_eq!(key(""), "projet"); }
+    #[test]
+    fn suit_le_renommage() {
+        let d = std::env::temp_dir().join(format!("lolclip_proj_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        write_atomic(&d.join("Projets/versions/a/1.json"), b"{}").unwrap();
+        write_atomic(&d.join("Projets/brouillons/a.json"), br#"{"video":"C/a.mp4","saved_at":1,"state":{}}"#).unwrap();
+        moved(&d, Path::new("C/a.mp4"), Path::new("C/b b.mp4"));
+        assert!(d.join("Projets/versions/b_b/1.json").is_file() && !d.join("Projets/versions/a").exists());
+        let s = std::fs::read_to_string(d.join("Projets/brouillons/b_b.json")).unwrap();
+        assert!(s.contains("b b.mp4") && !d.join("Projets/brouillons/a.json").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn purge() {
         let mk = |i: u64, k: &str| SnapMeta { id: format!("{i}_{}", &k[..1]), name: "n".into(), kind: k.into(), at: i };

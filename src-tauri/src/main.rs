@@ -1,17 +1,22 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod applog;
 mod clip;
 mod ffmpeg;
 mod fsutil;
 mod hud;
+mod import;
 mod library;
 mod lol;
 mod models;
 mod prefs;
 mod project;
+mod recovery;
 mod share;
 mod recorder;
 mod shorts;
+mod storage;
+mod system;
 mod tray;
 
 use std::{path::PathBuf, sync::{atomic::AtomicBool, Arc, OnceLock, RwLock}};
@@ -32,14 +37,18 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             library::list_games, library::get_game, library::list_clips, library::get_auto, library::set_auto,
             library::delete_game, library::delete_clip, library::rename_game, library::rename_clip, library::delete_media, shorts::render_vertical, shorts::cancel_export, shorts::detect_peaks, project::draft_save, project::draft_clear, project::draft_list, project::draft_load, project::snap_save, project::snap_list, project::snap_load, project::snap_delete, prefs::get_prefs, prefs::set_prefs, prefs::reset_prefs, share::share_prepare, share::share_cancel, library::get_settings, library::set_settings, library::get_status,
-            clip::export_clip, clip::export_clips, clip::clip_cancel, clip::reveal, clip::waveform, library::clip_meta, hud::hud_scan, hud::hud_cancel
+            clip::export_clip, clip::export_clips, clip::clip_cancel, clip::reveal, clip::waveform, library::clip_meta, hud::hud_read, hud::hud_cancel, import::import_video, lol::input::kb_azerty,
+            library::set_favorite, lol::session::rec_state, storage::storage_info, storage::cleanup_preview, storage::cleanup_now, storage::clear_shares,
+            storage::backup_save, storage::backup_read, storage::backup_age, system::get_autostart, system::set_autostart, system::get_diag
         ])
         .setup(|app| {
             let dir = app.path().video_dir()?.join("LoLClip");
             std::fs::create_dir_all(&dir)?;
-            let auto = Arc::new(AtomicBool::new(true));
+            applog::init(&dir);
+            applog::line(&format!("LoL Clip {} démarré", env!("CARGO_PKG_VERSION")));
             let loaded: Settings = std::fs::read(dir.join("settings.cfg")).ok()
                 .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let auto = Arc::new(AtomicBool::new(loaded.auto));
             let settings = Arc::new(RwLock::new(loaded));
             app.manage(AppState { auto: auto.clone(), dir: dir.clone(), settings: settings.clone(), auto_item: OnceLock::new() });
             tray::init(app.handle())?;

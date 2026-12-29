@@ -1,7 +1,10 @@
 import { confirmDialog, contextMenu, inlineRename } from "./dialog";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openEditor, closeEditor, isEditorOpen, endDraft, EdGame } from "./editor";
+import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, EdGame } from "./editor";
+import { allPresets, onePreset, setOne } from "./montage";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open } from "@tauri-apps/plugin-dialog";
 import { indicator } from "./autosave";
 import { label } from "./labels";
 import { prefs, savePrefs, resetPrefs, loadPrefs, applyPrefs, setSize, defaults, NAVS, PANELS, SIZE_BOUNDS } from "./prefs";
@@ -10,6 +13,8 @@ import { notify, jobStart, jobUpdate, jobEnd, jobRunning, bindActivity, openActi
 import { registerCmds, unregisterCmds, allCmds, wirePalette, type Cmd } from "./cmd";
 import { ROLL_MODES, MAX_ROLL, rollFor, spanOf, mergeSpans, bestEvent, clipName, type RollMode, type Roll } from "./clipplan";
 import { type View, zoomView, panView, centerView, outsideCore, fitView, scrubTime, snapTo, snapThreshold, rulerTicks, rulerLabel, groupMarks, timeAt, fracOf, viewLen } from "./scrub";
+import { pickGames, pickClips, matches, bytes, GAME_FILTERS, GAME_SORTS, CLIP_KINDS, CLIP_SORTS, type GameFilter, type GameSort, type ClipKind, type ClipSort } from "./listing";
+import { QUALITY, storageHtml, autostartHtml, diagHtml, bindAdmin, refreshAdmin, autoBackup, loadDiag, diagNow, unseenError, type Settings, type AdminCtx } from "./admin";
 import "@fontsource-variable/cinzel/wght.css";
 import "./style.css";
 
@@ -17,7 +22,8 @@ type Kind = "kill" | "death" | "assist" | "dragon" | "baron" | "herald" | "turre
 interface Ev { kind: Kind; game_time: number; video_time: number; mine: boolean; detail?: string | null; killer?: string | null; victim?: string | null }
 interface Game { title?: string | null; id: string; video: string; started_at: number; duration: number; champion: string;
   kills: number; deaths: number; assists: number; result?: string | null; events: Ev[];
-  players?: { name: string; champion: string; team: string }[]; my_team?: string | null }
+  players?: { name: string; champion: string; team: string }[]; my_team?: string | null;
+  favorite?: boolean; recovered?: boolean; fps?: number | null; size?: number }
 interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean }
 type Page = "games" | "clips" | "editor" | "settings";
 interface QItem { a: number; b: number; name?: string }
@@ -47,14 +53,19 @@ const FIX: Record<string, string> = { wukong: "MonkeyKing", nunuwillump: "Nunu",
   leblanc: "Leblanc", belveth: "Belveth", kaisa: "Kaisa", chogath: "Chogath", khazix: "Khazix", velkoz: "Velkoz" };
 function champId(n: string) { const s = n.replace(/[^A-Za-z]/g, ""); return FIX[s.toLowerCase()] ?? s; }
 function avatar(g: Game, cls = "") {
-  const img = ddv ? `<img alt="" src="https://ddragon.leagueoflegends.com/cdn/${ddv}/img/champion/${champId(g.champion)}.png">` : "";
-  return `<span class="av ${cls}">${esc(g.champion.charAt(0).toUpperCase())}${img}</span>`;
+  const img = ddv && g.champion ? `<img alt="" src="https://ddragon.leagueoflegends.com/cdn/${ddv}/img/champion/${champId(g.champion)}.png">` : "";
+  return `<span class="av ${cls}">${esc(g.champion.charAt(0).toUpperCase() || "?")}${img}</span>`;
 }
 const fixImgs = (root: ParentNode) => root.querySelectorAll("img").forEach(i => (i.onerror = () => i.remove()));
 
 /* ---- Etat ---- */
 let games: Game[] = [], clips: ClipInfo[] = [], auto = true;
 let page: Page = "games", cur: Game | null = null;
+let recState = { recording: false, since: 0 }, recTimer = 0;
+/* recherche, filtres et tri des listes : gardes tant que l'application est ouverte ; le tri est memorise */
+const savedSort = <T extends string>(k: string, list: [T, string][]) => list.find(x => x[0] === localStorage.getItem(k))?.[0] ?? list[0][0];
+let gq = "", cq = "", gf: GameFilter = "all", ck: ClipKind = "all";
+let gsort: GameSort = savedSort("gsort", GAME_SORTS), csort: ClipSort = savedSort("csort", CLIP_SORTS);
 let v: HTMLVideoElement, tIn: number | null = null, tOut: number | null = null;
 const shown = new Set<string>(["k", "d", "o"]);
 const dur = () => cur?.duration || v?.duration || 1;
@@ -92,7 +103,17 @@ function leaveReplay() {
   detachPlayer(); if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
   cur = null; unregisterCmds("replay");
 }
-const paintRec = () => { $("#rec").classList.toggle("on", auto); $("#rect").textContent = auto ? "Enregistrement auto activé" : "Enregistrement auto coupé"; };
+/** Indicateur du menu : enregistrement en cours (avec sa duree), sinon enregistrement automatique actif ou non. */
+function paintRec() {
+  const el = $("#rec");
+  el.classList.toggle("on", auto); el.classList.toggle("live", recState.recording);
+  $("#rect").textContent = recState.recording ? `Enregistrement en cours · ${fmt(Date.now() / 1000 - (recState.since || Date.now() / 1000))}` : auto ? "Enregistrement auto activé" : "Enregistrement auto coupé";
+}
+function setRec(st: { recording: boolean; since: number }) {
+  recState = st; clearInterval(recTimer);
+  if (st.recording) recTimer = window.setInterval(paintRec, 1000);
+  paintRec();
+}
 function go(p: Page) {
   closeEditor();
   if (cur && v) detachPlayer();
@@ -104,57 +125,102 @@ function go(p: Page) {
   if (p === "games") renderGames(); else if (p === "clips") renderClips(); else if (p === "editor") renderEditorHome(); else renderSettings();
 }
 
+/* ---- Listes : recherche, filtres, tri (seules les lignes sont redessinees : le champ garde le focus) ---- */
+const chip = (k: string, l: string, sel: string) => `<button class="chip${k === sel ? " on" : ""}" data-f="${k}" aria-pressed="${k === sel}">${l}</button>`;
+const sortSelect = (id: string, name: string, list: [string, string][], sel: string) => `<select id="${id}" aria-label="${name}">${list.map(([k, l]) => `<option value="${k}"${k === sel ? " selected" : ""}>${l}</option>`).join("")}</select>`;
+function wireBar(q: string, f: string, so: string, setQ: (v: string) => void, setF: (v: string) => void, setS: (v: string) => void, draw: () => void) {
+  const input = $<HTMLInputElement>("#" + q), sel = $<HTMLSelectElement>("#" + so), chips = [...document.querySelectorAll<HTMLElement>(`#${f} .chip`)];
+  input.oninput = () => { setQ(input.value); draw(); };
+  input.onkeydown = e => { if (e.key === "Escape" && input.value) { e.stopPropagation(); input.value = ""; setQ(""); draw(); } };
+  chips.forEach(b => (b.onclick = () => { setF(b.dataset.f!); chips.forEach(x => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b)); }); draw(); }));
+  sel.onchange = () => { setS(sel.value); draw(); };
+}
+const focusSearch = (id: string) => { const i = document.querySelector<HTMLInputElement>("#" + id); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } };
+const noMatch = `<div class="empty"><b>Rien ne correspond</b><button class="btn" data-reset>Effacer la recherche et les filtres</button></div>`;
+
 /* ---- Page Parties ---- */
+const ffmpegWarn = () => diagNow() && !diagNow()!.ffmpeg
+  ? `<p class="warnbox" role="alert">⚠ <b>ffmpeg.exe est introuvable</b> : aucune partie ne peut être enregistrée. Remets ffmpeg.exe (il est dans le zip téléchargé) dans le même dossier que lolclip.exe, puis relance l'application.</p>` : "";
 function renderGames() {
   const pg = $("#page");
   if (!games.length) {
-    pg.innerHTML = `<div class="empty"><b>Aucune partie pour l'instant</b>Lance League of Legends : l'enregistrement démarre tout seul au début de la partie et s'arrête à la fin.</div>`;
+    pg.innerHTML = `${ffmpegWarn()}<div class="empty"><b>Aucune partie pour l'instant</b>Lance League of Legends : l'enregistrement démarre tout seul au début de la partie et s'arrête à la fin.</div>`;
     return;
   }
   const wins = games.filter(g => g.result === "Win").length, decided = games.filter(g => g.result).length;
   const K = games.reduce((s, g) => s + g.kills, 0), D = games.reduce((s, g) => s + g.deaths, 0), A = games.reduce((s, g) => s + g.assists, 0);
-  const total = games.reduce((s, g) => s + g.duration, 0);
+  const total = games.reduce((s, g) => s + g.duration, 0), size = games.reduce((s, g) => s + (g.size ?? 0), 0);
+  const typing = document.activeElement?.id === "gq";
   pg.innerHTML = `
-    <h1>Tes parties</h1><p class="sub">Clique sur une partie pour la revoir et créer un clip.</p>
+    <h1>Tes parties</h1><p class="sub">Clique sur une partie pour la revoir et créer un clip.</p>${ffmpegWarn()}
     <div class="stats">
       <div class="stat"><b>${games.length}</b><span>Parties enregistrées</span></div>
       <div class="stat win"><b>${decided ? Math.round((wins / decided) * 100) : 0}%</b><span>Victoires</span></div>
       <div class="stat"><b>${((K + A) / Math.max(1, D)).toFixed(2)}</b><span>KDA moyen</span></div>
-      <div class="stat"><b>${(total / 3600).toFixed(1)} h</b><span>De vidéo</span></div>
+      <div class="stat"><b>${(total / 3600).toFixed(1)} h</b><span>De vidéo${size ? " · " + bytes(size) : ""}</span></div>
     </div>
-    <div class="rows">${games.map(g => `
-      <div class="row ${rc(g)}" role="button" tabindex="0" data-id="${esc(g.id)}">
+    <div class="lbar" role="search">
+      <input type="search" id="gq" placeholder="Champion, nom, date…" aria-label="Rechercher une partie" value="${esc(gq)}">
+      <div class="chips" id="gf">${GAME_FILTERS.map(([k, l]) => chip(k, l, gf)).join("")}</div>
+      ${sortSelect("gs", "Trier les parties", GAME_SORTS, gsort)}
+    </div>
+    <div class="rows" id="grows"></div>`;
+  wireBar("gq", "gf", "gs", x => { gq = x; }, x => { gf = x as GameFilter; }, x => { gsort = x as GameSort; lsSet("gsort", x); }, drawGameRows);
+  drawGameRows();
+  if (typing) focusSearch("gq");
+}
+const gameSub = (g: Game) => [when(g.started_at), g.title && g.champion ? esc(g.champion) : "", g.size === 0 ? `<em class="bad">vidéo introuvable</em>` : g.size ? bytes(g.size) : "", g.recovered ? `<em class="tag">récupérée</em>` : ""].filter(Boolean).join(" · ");
+function drawGameRows() {
+  const box = $("#grows"), list = pickGames(games, gq, gf, gsort);
+  box.innerHTML = list.length ? list.map(g => `
+      <div class="row gm ${rc(g)}" role="button" tabindex="0" data-id="${esc(g.id)}">
         <span class="bar"></span>${avatar(g)}
-        <span class="name"><b title="Double-clic pour renommer">${esc(gname(g))}</b><small>${when(g.started_at)}${g.title ? " · " + esc(g.champion) : ""}</small></span>
+        <span class="name"><b title="Double-clic pour renommer">${esc(gname(g))}</b><small>${gameSub(g)}</small></span>
         <span class="res ${rc(g)}">${rt(g)}</span>
         <span class="n right">${fmt(g.duration)}</span>
         <span class="kda right">${g.kills} / ${g.deaths} / ${g.assists}<small>${g.events.filter(e => e.kind === "kill").length} kills</small></span>
-        ${ACTS("la partie")}
-      </div>`).join("")}</div>`;
-  fixImgs(pg);
-  pg.querySelectorAll<HTMLElement>(".row").forEach(r => {
+        ${ACTS("la partie", !!g.favorite)}
+      </div>`).join("") : noMatch;
+  fixImgs(box);
+  box.querySelector<HTMLElement>("[data-reset]")?.addEventListener("click", () => { gq = ""; gf = "all"; renderGames(); });
+  box.querySelectorAll<HTMLElement>(".row").forEach(r => {
     const g = games.find(x => x.id === r.dataset.id)!;
     r.onclick = () => openGame(g);
     r.onkeydown = e => { if (e.key === "Enter" && e.target === r) openGame(g); };
     r.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDelete(g); };
-    r.addEventListener("keydown", e => { if (e.key === "Delete" && e.target === r) askDelete(g); });
+    r.querySelector<HTMLElement>(".fav")!.onclick = e => { e.stopPropagation(); void toggleFav(g); };
+    r.addEventListener("keydown", e => {
+      if (e.target !== r) return;
+      if (e.key === "Delete") askDelete(g); else if (e.key.toLowerCase() === "f" && !e.ctrlKey && !e.altKey && !e.metaKey) { e.preventDefault(); void toggleFav(g); }
+    });
     wireRename(r, () => renameGameUi(r, g));
-    r.oncontextmenu = e => contextMenu(e, [{ label: "Ouvrir", run: () => openGame(g) }, { label: "Renommer", run: () => renameGameUi(r, g) }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
+    r.oncontextmenu = e => contextMenu(e, [{ label: "Ouvrir", run: () => openGame(g) }, { label: "Renommer", run: () => renameGameUi(r, g) },
+      { label: g.favorite ? "Retirer des favoris" : "Ajouter aux favoris", run: () => void toggleFav(g) }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
   });
+}
+/** Un favori n'est jamais supprime par la limite d'espace. */
+async function toggleFav(g: Game) {
+  const on = !g.favorite;
+  try { await invoke("set_favorite", { id: g.id, on }); } catch (e) { return toast("Favori impossible : " + String(e), undefined, "err"); }
+  g.favorite = on; toast(on ? "Ajoutée aux favoris : jamais supprimée automatiquement" : "Retirée des favoris");
+  if (page !== "games" || cur) return;
+  drawGameRows(); document.querySelector<HTMLElement>(`.row[data-id="${CSS.escape(g.id)}"]`)?.focus();
 }
 
 const PENCIL = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-3-3L5 17z M14.5 7.5l3 3"/></svg>';
 /** Crayon (renommer) + poubelle (supprimer), visibles au survol. */
-const ACTS = (what: string) => `<span class="racts"><button class="edt" title="Renommer ${what} (F2)" aria-label="Renommer ${what}">${PENCIL}</button><button class="del" title="Supprimer ${what}" aria-label="Supprimer ${what}">${TRASH}</button></span>`;
-const gname = (g: { title?: string | null; champion: string }) => g.title || g.champion;
+const STAR = (on: boolean) => `<button class="fav${on ? " on" : ""}" title="${on ? "Retirer des favoris (F)" : "Mettre en favori (F) : jamais supprimée automatiquement"}" aria-label="Favori" aria-pressed="${on}">${on ? "★" : "☆"}</button>`;
+const ACTS = (what: string, fav?: boolean) => `<span class="racts">${fav === undefined ? "" : STAR(fav)}<button class="edt" title="Renommer ${what} (F2)" aria-label="Renommer ${what}">${PENCIL}</button><button class="del" title="Supprimer ${what}" aria-label="Supprimer ${what}">${TRASH}</button></span>`;
+const gname = (g: { title?: string | null; champion: string }) => g.title || g.champion || "Partie récupérée";
 const stem = (n: string) => n.replace(/\.mp4$/i, "");
 const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const TRASH = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
 
 /* ---- Renommage (crayon, double-clic sur le titre, clic droit, F2) ---- */
 /** Les retouches d'editeur d'un clip sont rangees sous son nom de fichier : on les suit quand il change. */
+const EDIT_KEYS = ["vcomp:", "vacts:", "vfx:", "vtrk:", "vhud:", "vscr:"];   // composition, actions, effets, pistes, lecture des sorts
 function moveEdits(from: string, to: string) {
-  for (const p of ["vcomp:", "vacts:"]) { const v = localStorage.getItem(p + from); if (v !== null) { localStorage.setItem(p + to, v); localStorage.removeItem(p + from); } }
+  for (const p of EDIT_KEYS) { const v = localStorage.getItem(p + from); if (v !== null) { localStorage.setItem(p + to, v); localStorage.removeItem(p + from); } }
 }
 /** Une partie garde son fichier `game_<n>.mp4` ; seul son titre (metadonnee) change. Nom vide = nom du champion. */
 function renameGameUi(row: HTMLElement, g: Game) {
@@ -185,15 +251,15 @@ function wireRename(row: HTMLElement, start: () => void) {
 }
 
 /* ---- Suppression (confirmation, puis fichier efface ; l'interface se met a jour aussitot) ---- */
-/** Oublie les retouches d'editeur d'une video supprimee (composition, actions). */
-const forgetEdits = (id: string) => { for (const k of [`vcomp:${id}`, `vacts:${id}`]) localStorage.removeItem(k); };
+/** Oublie les retouches d'editeur d'une video supprimee. */
+const forgetEdits = (id: string) => { for (const p of EDIT_KEYS) localStorage.removeItem(p + id); };
 /** Redessine la vue affichee (Replays, Clips ou accueil de l'Edition). */
 function repaint() {
   if (page === "games") renderGames(); else if (page === "clips") renderClips(); else if (page === "editor" && !isEditorOpen()) void renderEditorHome();
 }
 async function askDelete(g: Game) {
   const r = await confirmDialog({
-    title: "Supprimer cette partie ?", body: `<b>${esc(gname(g))}</b> · ${when(g.started_at)} · ${g.kills} / ${g.deaths} / ${g.assists}`,
+    title: g.favorite ? "Supprimer cette partie favorite ?" : "Supprimer cette partie ?", body: `<b>${esc(gname(g))}</b> · ${when(g.started_at)} · ${g.kills} / ${g.deaths} / ${g.assists}`,
     note: "La vidéo et ses moments forts seront effacés définitivement du disque. Les clips déjà créés sont conservés.",
   });
   if (!r.ok) return;
@@ -211,7 +277,7 @@ async function askDeleteClip(c: ClipInfo) {
 }
 
 /* ---- Detail d'une partie : lecteur + decoupage precis ---- */
-const FPS = 60;
+let FPS = 60;   // images par seconde de la partie ouverte (qualite « Legere » : 30)
 const SVG = (d: string) => `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">${d}</svg>`;
 const I = {
   play: SVG('<path d="M8 5v14l11-7z"/>'), pause: SVG('<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>'),
@@ -263,6 +329,7 @@ function loupeUi(t: number) {
 const schedLoupe = () => { if (!loupeQ) loupeQ = requestAnimationFrame(() => { loupeQ = 0; drawLoupe(); }); };
 
 function openGame(g: Game) {
+  FPS = g.fps && g.fps > 0 ? g.fps : 60;
   cur = g; tIn = tOut = null; previewing = false; queue = []; vw = { a: 0, b: g.duration || 1 }; uiTxt = uiW = uiL = uiP = ""; lv = centerView(0, loupeLen, g.duration || 1);
   const pg = $("#page");
   const nudgeRow = (w: "in" | "out", name: string) => `
@@ -273,6 +340,7 @@ function openGame(g: Game) {
   pg.innerHTML = `
     <button class="back" id="back">← Retour aux parties</button>
     <div class="head">${avatar(g, "sm")}<h1 title="Double-clic pour renommer">${esc(gname(g))}</h1>
+      <button class="btn s favb" id="rfav"></button>
       <button class="btn s" id="pnl" title="Afficher / masquer les panneaux">Panneaux ▾</button><span class="kda">${g.kills} / ${g.deaths} / ${g.assists}</span><span class="res ${rc(g)}">${rt(g)}</span></div>
     <div class="detail">
       <section>
@@ -360,6 +428,13 @@ function openGame(g: Game) {
     }, { max: 80 });
   }
   $("#back").onclick = () => go("games");
+  const paintFav = () => {
+    const b = $("#rfav"), on = !!g.favorite;
+    b.textContent = on ? "★ Favori" : "☆ Favori"; b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on));
+    b.title = on ? "Retirer des favoris" : "Mettre en favori : cette partie ne sera jamais supprimée automatiquement";
+  };
+  $("#rfav").onclick = async () => { await toggleFav(g); paintFav(); };
+  paintFav();
 
   v = $<HTMLVideoElement>("#v");
   v.src = convertFileSrc(g.video);
@@ -771,7 +846,9 @@ async function doExport(a = tIn, b = tOut, edit = false) {
   const g = cur, name = autoName(a, b), btns = [...document.querySelectorAll<HTMLButtonElement>("#export, #expedit, #cexp")];
   btns.forEach(x => (x.disabled = true));
   jobStart(CLIP, precise ? "Clip précis en cours…" : "Clip en cours…", cancelClips);
-  if (precise) toast("Export précis en cours…");
+  // un seul message a la fois : l'avertissement « partie en cours » prime sur celui du mode precis
+  if (recState.recording) toast("Partie en cours d'enregistrement : créer un clip maintenant peut faire baisser tes images par seconde en jeu.", undefined, "warn");
+  else if (precise) toast("Export précis en cours…");
   try {
     const path = await invoke<string>("export_clip", { video: g.video, start: a, end: b, precise, name });
     jobEnd(CLIP); lastClip = { path, name: baseName(path) };
@@ -783,28 +860,92 @@ async function doExport(a = tIn, b = tOut, edit = false) {
 }
 /** La liste des parties est « legere » (sans touches, vie ni objets) : le detail complet est lu au moment d'ouvrir l'editeur. */
 const fullGame = async (g: Game): Promise<EdGame> => (await invoke<EdGame | null>("get_game", { id: g.id }).catch(() => null)) ?? (g as EdGame);
+/** Donnees d'un clip pour l'editeur : celles de sa partie quand elles existent (video importee : aucune). */
+async function clipData(c: { path: string; name: string }): Promise<EdGame> {
+  const meta = await invoke<EdGame | null>("clip_meta", { path: c.path }).catch(() => null);
+  return { events: [], ...(meta ?? {}), id: c.name, video: c.path, duration: 0, champion: meta?.champion ?? "", title: stem(c.name) } as EdGame;
+}
 /** Ouvre un clip dans l'editeur 9:16 avec les donnees de sa partie (la frise d'actions s'affiche des l'ouverture). Depuis le lecteur : « Retour » y revient. */
 async function editClip(c: { path: string; name: string }) {
-  const g = cur, meta = await invoke<EdGame | null>("clip_meta", { path: c.path }).catch(() => null);
+  const g = cur, data = await clipData(c);
   if (g) { if (cur !== g) return; leaveReplay(); }
-  openEditor({ events: [], ...(meta ?? {}), id: c.name, video: c.path, duration: 0, champion: meta?.champion || stem(c.name), title: stem(c.name) } as EdGame,
-    { toast, back: g ? () => openGame(g) : () => go(page === "editor" ? "editor" : page), changed: () => { refresh(); } }, 0);
+  openEditor(data, { toast, back: g ? () => openGame(g) : () => go(page === "editor" ? "editor" : page), changed: () => { refresh(); } }, 0);
+}
+
+/* ---- Montage auto : une video -> le preset choisi -> le short exporte ---- */
+const VIDEO_EXT = ["mp4", "mov", "webm", "mkv", "m4v"];
+function autoOpen(data: EdGame) {
+  go("editor");
+  openEditor(data, { toast, back: () => go("editor"), changed: () => { refresh(); } }, 0, null, { preset: onePreset(), export: true });
+}
+const autoClip = async (c: { path: string; name: string }) => autoOpen(await clipData(c));
+const autoGame = async (g: Game) => autoOpen(await fullGame(g));
+let importing = false;
+/** Videos deposees ou choisies : deja dans la bibliotheque, elles sont montees directement ; sinon elles y sont copiees d'abord. */
+async function montageFromFiles(paths: string[]) {
+  const videos = paths.filter(p => VIDEO_EXT.includes((p.split(".").pop() ?? "").toLowerCase()));
+  if (!videos.length) return toast("Dépose une vidéo (MP4, MOV, WebM ou MKV).", undefined, "warn");
+  if (videos.length > 1) toast("Une vidéo à la fois : seule la première est montée.", undefined, "info");
+  if (importing) return;
+  const p = videos[0], same = (x: string) => x.toLowerCase() === p.toLowerCase();
+  importing = true;
+  try {
+    [games, clips] = await Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
+    const clip = clips.find(c => same(c.path)), game = games.find(g => same(g.video));
+    if (clip) return await autoClip(clip);
+    if (game) return await autoGame(game);
+    jobStart("import", "Import de la vidéo");
+    const path = await invoke<string>("import_video", { path: p });
+    await autoClip({ path, name: fileName(path) });
+  } catch (e) { toast("Import impossible : " + String(e), undefined, "err"); }
+  finally { importing = false; jobEnd("import"); }
+}
+/** Glisser-deposer d'un fichier sur la fenetre : montage auto, ou ajout a la mediatheque si l'editeur est ouvert. */
+function bindDrop() {
+  const ov = document.createElement("div");
+  ov.className = "dropov"; ov.hidden = true; ov.innerHTML = `<div><b></b><small></small></div>`;
+  document.body.appendChild(ov);
+  try {
+    void getCurrentWebview().onDragDropEvent(e => {
+      const d = e.payload;
+      if (d.type === "enter") {
+        const ed = isEditorOpen();
+        ov.querySelector("b")!.textContent = ed ? "Ajouter à la médiathèque" : "⚡ Montage auto";
+        ov.querySelector("small")!.textContent = ed ? "Sons et vidéos pour ce montage" : `Preset « ${onePreset().name} »`;
+        ov.hidden = false;
+      } else if (d.type === "leave") ov.hidden = true;
+      else if (d.type === "drop") { ov.hidden = true; if (isEditorOpen()) void editorImport(d.paths); else void montageFromFiles(d.paths); }
+    }).catch(() => { /* glisser-deposer indisponible */ });
+  } catch { /* hors de l'application */ }
 }
 
 /* ---- Page Clips ---- */
 function renderClips() {
-  const pg = $("#page");
+  const pg = $("#page"), typing = document.activeElement?.id === "cq";
   pg.innerHTML = `<h1>Tes clips</h1><p class="sub">Les clips créés depuis tes parties.</p>` + (clips.length
-    ? `<div class="rows">${clips.map((c, i) => `
-        <div class="row clip" role="button" tabindex="0" data-i="${i}" style="grid-template-columns:4px 1fr 110px 90px 70px">
+    ? `<div class="lbar" role="search">
+        <input type="search" id="cq" placeholder="Nom, date…" aria-label="Rechercher un clip" value="${esc(cq)}">
+        <div class="chips" id="cf">${CLIP_KINDS.map(([k, l]) => chip(k, l, ck)).join("")}</div>
+        ${sortSelect("cs", "Trier les clips", CLIP_SORTS, csort)}
+      </div><div class="rows" id="crows"></div>`
+    : `<div class="empty"><b>Pas encore de clip</b>Ouvre une partie, puis clique sur « Clip » à côté d'un moment fort.</div>`);
+  if (!clips.length) return;
+  wireBar("cq", "cf", "cs", x => { cq = x; }, x => { ck = x as ClipKind; }, x => { csort = x as ClipSort; lsSet("csort", x); }, drawClipRows);
+  drawClipRows();
+  if (typing) focusSearch("cq");
+}
+function drawClipRows() {
+  const box = $("#crows"), list = pickClips(clips, cq, ck, csort);
+  box.innerHTML = list.length ? list.map(c => `
+        <div class="row clip" role="button" tabindex="0" data-p="${esc(c.path)}" style="grid-template-columns:4px 1fr 110px 90px 70px">
           <span class="bar" style="background:var(--ac)"></span>
           <span class="name"><b title="Double-clic pour renommer">${esc(stem(c.name))}</b><small>${when(c.created)}${c.short ? " · Short 9:16" : ""}</small></span>
           <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Lire</span>
           ${ACTS("le clip")}
-        </div>`).join("")}</div>`
-    : `<div class="empty"><b>Pas encore de clip</b>Ouvre une partie, puis clique sur « Clip » à côté d'un moment fort.</div>`);
-  pg.querySelectorAll<HTMLElement>(".row.clip").forEach(r => {
-    const c = clips[+r.dataset.i!];
+        </div>`).join("") : noMatch;
+  box.querySelector<HTMLElement>("[data-reset]")?.addEventListener("click", () => { cq = ""; ck = "all"; renderClips(); });
+  box.querySelectorAll<HTMLElement>(".row.clip").forEach(r => {
+    const c = clips.find(x => x.path === r.dataset.p)!;
     r.onclick = () => playClip(c);
     r.onkeydown = e => { if (e.target !== r) return; if (e.key === "Enter") playClip(c); else if (e.key === "Delete") askDeleteClip(c); };
     r.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDeleteClip(c); };
@@ -813,17 +954,22 @@ function renderClips() {
   });
 }
 function playClip(c: ClipInfo, share = false) {
+  const from = document.activeElement as HTMLElement | null;
   const m = document.createElement("div");
   m.className = "modal";
-  m.innerHTML = `<div class="box"><div class="top"><b>${esc(c.name)}</b>
-    <span><button class="btn" id="mr">Afficher le fichier</button> <button class="btn" id="mc">Fermer</button></span></div>
+  m.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-label="${esc(c.name)}"><div class="top"><b>${esc(c.name)}</b>
+    <span><button class="btn" id="mr">Afficher le fichier</button> <button class="btn" id="mc" title="Fermer (Échap)">Fermer</button></span></div>
     <video controls autoplay src="${convertFileSrc(c.path)}"></video><div id="shr"></div></div>`;
   const stopShare = mountShare(m.querySelector<HTMLElement>("#shr")!, c, share);
-  const close = () => { stopShare(); m.remove(); };
+  // Echap ferme le lecteur, sauf si une autre fenetre (confirmation, menu, commandes, activite) est par-dessus
+  const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !document.querySelector(".modal.confirm, .ctxm, .ckov, #axp")) { e.preventDefault(); e.stopPropagation(); close(); } };
+  const close = () => { document.removeEventListener("keydown", onKey, true); stopShare(); m.remove(); if (from?.isConnected) from.focus(); };
+  document.addEventListener("keydown", onKey, true);
   m.onclick = e => { if (e.target === m) close(); };
   document.body.appendChild(m);
   m.querySelector<HTMLElement>("#mc")!.onclick = close;
   m.querySelector<HTMLElement>("#mr")!.onclick = () => invoke("reveal", { path: c.path });
+  m.querySelector<HTMLVideoElement>("video")!.focus();
 }
 
 /* ---- Page Editeur : choix de la video source ---- */
@@ -832,25 +978,36 @@ async function renderEditorHome() {
   if (page !== "editor" || isEditorOpen()) return;
   const pg = $("#page"), src = clips.filter(c => !c.short);
   const ctx = { toast, back: () => go("editor"), changed: () => { refresh(); } };
+  const one = onePreset().id, AUTO = `<button class="btn s os-b" title="Montage auto : applique ton preset et exporte">⚡ Auto</button>`;
   pg.innerHTML = `<h1>Éditeur vertical</h1>
     <p class="sub">Choisis une vidéo : elle s'ouvre dans l'éditeur 9:16 (recadrage, sous-titres, export TikTok / Shorts / Reels).</p>
+    <section class="oneshot" aria-label="Montage auto">
+      <div class="os-t"><b>⚡ Montage auto</b><small>Dépose une vidéo n'importe où dans la fenêtre : ton preset est appliqué et le short est exporté.</small></div>
+      <label class="os-p">Preset <select id="osp">${allPresets().map(p => `<option value="${esc(p.id)}"${p.id === one ? " selected" : ""}>${esc(p.ico)} ${esc(p.name)}</option>`).join("")}</select></label>
+      <button class="btn pri" id="osf">Choisir une vidéo…</button>
+    </section>
+    ${src.length + games.length > 6 ? `<div class="lbar" role="search"><input type="search" id="eq" placeholder="Filtrer les vidéos…" aria-label="Filtrer les vidéos"></div>` : ""}
     <h3 class="sec">Clips (${src.length})</h3>
     ${src.length ? `<div class="rows">${src.map((c, i) => `
-      <div class="row" role="button" tabindex="0" data-c="${i}" style="grid-template-columns:4px 1fr 100px 90px 70px">
+      <div class="row" role="button" tabindex="0" data-c="${i}" style="grid-template-columns:4px 1fr 100px 60px auto 70px">
         <span class="bar" style="background:var(--ac)"></span>
         <span class="name"><b title="Double-clic pour renommer">${esc(stem(c.name))}</b><small>${when(c.created)}</small></span>
-        <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Éditer</span>
+        <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Éditer</span>${AUTO}
         ${ACTS("le clip")}
       </div>`).join("")}</div>` : `<p class="hint">Aucun clip. Crée-en depuis une partie : il apparaîtra ici automatiquement.</p>`}
     <h3 class="sec">Parties enregistrées (${games.length})</h3>
     ${games.length ? `<div class="rows">${games.map((g, i) => `
-      <div class="row ${rc(g)}" role="button" tabindex="0" data-g="${i}" style="grid-template-columns:4px 48px 1fr 100px 90px 70px">
+      <div class="row ${rc(g)}" role="button" tabindex="0" data-g="${i}" style="grid-template-columns:4px 48px 1fr 100px 60px auto 70px">
         <span class="bar"></span>${avatar(g)}
-        <span class="name"><b title="Double-clic pour renommer">${esc(gname(g))}</b><small>${when(g.started_at)}${g.title ? " · " + esc(g.champion) : ""}</small></span>
-        <span class="right">${fmt(g.duration)}</span><span class="right" style="color:var(--ac2)">Éditer</span>
+        <span class="name"><b title="Double-clic pour renommer">${esc(gname(g))}</b><small>${when(g.started_at)}${g.title && g.champion ? " · " + esc(g.champion) : ""}</small></span>
+        <span class="right">${fmt(g.duration)}</span><span class="right" style="color:var(--ac2)">Éditer</span>${AUTO}
         ${ACTS("la partie")}
       </div>`).join("")}</div>` : `<p class="hint">Aucune partie enregistrée pour l'instant.</p>`}`;
   fixImgs(pg);
+  pg.querySelector<HTMLSelectElement>("#osp")!.onchange = e => setOne((e.target as HTMLSelectElement).value);
+  pg.querySelector<HTMLElement>("#osf")!.onclick = async () => { const p = await open({ multiple: false, filters: [{ name: "Vidéos", extensions: VIDEO_EXT }] }); if (typeof p === "string") void montageFromFiles([p]); };
+  const eq = pg.querySelector<HTMLInputElement>("#eq");
+  if (eq) eq.oninput = () => pg.querySelectorAll<HTMLElement>(".row").forEach(r => (r.hidden = !matches(eq.value, r.textContent ?? "")));
   pg.querySelectorAll<HTMLElement>("[data-c]").forEach(b => {
     const c = src[+b.dataset.c!];
     // un clip cree par l'app est accompagne des donnees de sa partie (touches, objets, vie, evenements) : la frise d'actions s'affiche des l'ouverture
@@ -858,8 +1015,9 @@ async function renderEditorHome() {
     b.onclick = edit;
     b.onkeydown = e => { if (e.target !== b) return; if (e.key === "Enter") edit(); else if (e.key === "Delete") askDeleteClip(c); };
     b.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDeleteClip(c); };
+    b.querySelector<HTMLElement>(".os-b")!.onclick = e => { e.stopPropagation(); void autoClip(c); };
     wireRename(b, () => renameClipUi(b, c));
-    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "Renommer", run: () => renameClipUi(b, c) }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
+    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "⚡ Montage auto", run: () => void autoClip(c) }, { label: "Renommer", run: () => renameClipUi(b, c) }, { label: "Supprimer le clip…", danger: true, run: () => askDeleteClip(c) }]);
   });
   pg.querySelectorAll<HTMLElement>("[data-g]").forEach(b => {
     const g = games[+b.dataset.g!], k = g.events.find(e => e.mine && e.kind === "kill");
@@ -867,38 +1025,50 @@ async function renderEditorHome() {
     b.onclick = edit;
     b.onkeydown = e => { if (e.target !== b) return; if (e.key === "Enter") edit(); else if (e.key === "Delete") askDelete(g); };
     b.querySelector<HTMLElement>(".del")!.onclick = e => { e.stopPropagation(); askDelete(g); };
+    b.querySelector<HTMLElement>(".os-b")!.onclick = e => { e.stopPropagation(); void autoGame(g); };
     wireRename(b, () => renameGameUi(b, g));
-    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "Renommer", run: () => renameGameUi(b, g) }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
+    b.oncontextmenu = e => contextMenu(e, [{ label: "Éditer", run: edit }, { label: "⚡ Montage auto", run: () => void autoGame(g) }, { label: "Renommer", run: () => renameGameUi(b, g) }, { label: "Supprimer la partie…", danger: true, run: () => askDelete(g) }]);
   });
 }
 
 /* ---- Page Reglages ---- */
-interface Settings { audio: "game" | "global"; colors: "exact" | "fast"; capture: "window" | "screen" }
-let settings: Settings = { audio: "game", colors: "exact", capture: "window" };
-const ENC: Record<string, string> = { Nvenc: "NVIDIA NVENC", Amf: "AMD AMF", Qsv: "Intel QuickSync", Software: "Processeur (x264)" };
+let settings: Settings = { audio: "game", colors: "exact", capture: "window", quality: "high", auto: true, cap_gb: 0, attack_key: "" };
+/** Clavier AZERTY : les sorts sont sur A Z E R et l'auto-attaque sur C (voir input.rs). */
+let azertyKb = false;
+const adminCtx: AdminCtx = {
+  toast,
+  settings: () => settings,
+  save: async patch => { const next = { ...settings, ...patch }; await invoke("set_settings", { settings: next }); settings = next; },
+  changed: () => { void refresh(); },
+};
 const seg = (k: keyof Settings, opts: [string, string][]) =>
-  `<div class="seg" data-k="${k}">${opts.map(([val, l]) => `<button data-v="${val}" class="${settings[k] === val ? "on" : ""}">${l}</button>`).join("")}</div>`;
+  `<div class="seg" data-k="${k}">${opts.map(([val, l]) => `<button data-v="${val}" class="${settings[k] === val ? "on" : ""}" aria-pressed="${settings[k] === val}">${l}</button>`).join("")}</div>`;
+/** Ouvre les Reglages sur une section (stockage, diagnostic). */
+const showSection = (sel: string) => { go("settings"); document.querySelector(sel)?.previousElementSibling?.scrollIntoView({ block: "start" }); };
 
-async function renderSettings() {
-  const pg = $("#page");
-  const st = await invoke<{ encoder: string | null; window_capture: boolean | null }>("get_status");
-  pg.innerHTML = `<h1>Réglages</h1><p class="sub">Les changements s'appliquent dès la prochaine partie, sans redémarrer l'app.</p>
+function renderSettings() {
+  const pg = $("#page"), [, , qDetail, qBytes] = QUALITY.find(x => x[0] === settings.quality) ?? QUALITY[0];
+  pg.innerHTML = `<h1>Réglages</h1><p class="sub">Les changements s'appliquent dès la prochaine partie, sans redémarrer l'app.</p>${ffmpegWarn()}
+    <h3 class="sec">Enregistrement</h3>
     <div class="card">
       <div class="set"><div><b>Enregistrement automatique</b><small>Filme chaque partie dès qu'elle commence.</small></div>
         <button class="switch ${auto ? "on" : ""}" id="sw" aria-label="Enregistrement automatique" aria-pressed="${auto}"></button></div>
+      <div class="set"><div><b>Qualité vidéo</b><small>${qDetail} · ≈ ${bytes(qBytes)} pour une partie de 30 min.</small></div>
+        ${seg("quality", QUALITY.map(([k, n]) => [k, n]))}</div>
       <div class="set"><div><b>Source audio</b><small>« Jeu uniquement » ignore Discord, le navigateur et les autres sons.</small></div>
         ${seg("audio", [["game", "Jeu uniquement"], ["global", "Audio du PC"]])}</div>
       <div class="set"><div><b>Zone capturée</b><small>La fenêtre du jeu seule, ou l'écran entier.</small></div>
         ${seg("capture", [["window", "Fenêtre du jeu"], ["screen", "Écran entier"]])}</div>
       <div class="set"><div><b>Couleurs</b><small>« Exactes » : conversion Rec.709 précise (léger coût CPU). « Rapide » : tout sur le GPU.</small></div>
         ${seg("colors", [["exact", "Exactes"], ["fast", "Rapide (GPU)"]])}</div>
-      <div class="set"><div><b>Dossier des vidéos</b><small>Dans Vidéos\\LoLClip</small></div>
-        <button class="btn" id="fold">Ouvrir</button></div>
+      <div class="set"><div><b>Touche d'auto-attaque</b><small>Ta touche « attaquer-déplacer » en jeu : elle s'affiche « AA » sur la frise. Vide = automatique (${azertyKb ? "C" : "A"}).</small></div>
+        <input type="text" id="akey" maxlength="1" value="${esc(settings.attack_key ?? "")}" placeholder="${azertyKb ? "C" : "A"}" aria-label="Touche d'auto-attaque" autocomplete="off" spellcheck="false" style="width:56px;text-align:center;text-transform:uppercase"></div>
     </div>
-    <div class="card"><div class="set"><div><b>État de la capture</b>
-      <small>Encodeur : ${st.encoder ? ENC[st.encoder] ?? st.encoder : "détection en cours…"}<br>
-      Capture de la fenêtre du jeu : ${st.window_capture === null ? "vérification…" : st.window_capture ? "disponible" : "indisponible (l'écran entier sera utilisé)"}</small></div></div></div>
+    <h3 class="sec">Stockage</h3>
+    <div class="card" id="stor">${storageHtml(settings)}</div>
+    <h3 class="sec">Application</h3>
     <div class="card" id="uic">
+      <div id="astart">${autostartHtml()}</div>
       <div class="set"><div><b>Thème</b><small>Sombre, clair, ou « Auto » (suit Windows). L'éditeur reste sombre.</small></div>
         <div class="seg" data-u="theme">${[["dark", "Sombre"], ["light", "Clair"], ["auto", "Auto"]].map(([v2, l]) => `<button data-v="${v2}" class="${prefs.theme === v2 ? "on" : ""}">${l}</button>`).join("")}</div></div>
       <div class="set"><div><b>Mode épuré</b><small>Masque les astuces et textes secondaires.</small></div>
@@ -916,6 +1086,7 @@ async function renderSettings() {
         <input type="text" id="slt" placeholder="https://…/{name}" value="${esc(prefs.share.template)}" ${prefs.share.link_mode === "template" ? "" : "hidden"} style="width:220px"></span></div>
       <div class="set"><div><b>Réinitialiser le layout</b><small>Rétablit menu, panneaux et tailles (l'accessibilité et le partage ne changent pas).</small></div><button class="btn danger" id="urst">Réinitialiser</button></div>
     </div>
+    <h3 class="sec">Accessibilité</h3>
     <div class="card" id="a11y">
       <div class="set"><div><b>Échelle de l'interface</b><small>Agrandit ou réduit tout (texte compris) : ${prefs.a11y.scale} %.</small></div>
         <input type="range" id="asc" min="80" max="160" step="10" value="${prefs.a11y.scale}" aria-label="Échelle de l'interface" style="width:180px"></div>
@@ -928,13 +1099,14 @@ async function renderSettings() {
       <div class="set"><div><b>Raccourcis clavier</b><small>Alt+1 à 4 : pages · Ctrl+Maj+P : palette de commandes · ? : liste des raccourcis · flèches : menu et séparateurs.</small></div><button class="btn" id="akeys">Voir la liste</button></div>
       <div class="set"><div><b>Tout réinitialiser</b><small>Rétablit aussi thème, accessibilité et partage.</small></div><button class="btn danger" id="uall">Tout réinitialiser</button></div>
     </div>
+    <h3 class="sec">Diagnostic</h3>
+    <div class="card" id="diag">${diagHtml()}</div>
     <ul class="tips">
       <li>Dans League of Legends, règle Vidéo → Mode fenêtre sur « Sans bordure ».</li>
       <li>Fermer cette fenêtre ne coupe pas l'enregistrement : l'app reste dans la barre des tâches.</li>
       <li>Pour quitter complètement : clic droit sur l'icône près de l'horloge → Quitter.</li>
     </ul>`;
-  $("#sw").onclick = async () => { auto = !auto; await invoke("set_auto", { on: auto }); go("settings"); };
-  $("#fold").onclick = () => invoke("reveal", { path: "" });
+  $("#sw").onclick = () => void toggleAuto();
   const ui = $("#uic"), persist = async (msg = "Préférence enregistrée") => { if (await savePrefs()) toast(msg); else toast("Enregistrement impossible"); renderSettings(); };
   ui.querySelectorAll<HTMLElement>(".seg[data-u] button").forEach(b => b.onclick = () => { prefs.theme = b.dataset.v === "light" ? "light" : b.dataset.v === "auto" ? "auto" : "dark"; void persist(); });
   $("#uclean").onclick = () => { prefs.clean = !prefs.clean; void persist(); };
@@ -959,13 +1131,27 @@ async function renderSettings() {
   $("#aacr").onclick = () => { A.accent = ""; void persist(); };
   document.querySelectorAll<HTMLElement>("[data-ak]").forEach(b => b.onclick = () => { const k = b.dataset.ak as "big_targets" | "thick_focus" | "reduce_motion" | "autosave"; A[k] = !A[k]; void persist(); });
   $("#akeys").onclick = showKeys;
-  document.querySelectorAll<HTMLElement>(".seg button").forEach(b => (b.onclick = async () => {
-    const k = (b.parentElement as HTMLElement).dataset.k as keyof Settings;
-    (settings as any)[k] = b.dataset.v;
-    await invoke("set_settings", { settings });
+  pg.querySelectorAll<HTMLElement>(".seg[data-k] button").forEach(b => (b.onclick = async () => {
+    const k = (b.parentElement as HTMLElement).dataset.k as keyof Settings, next = { ...settings, [k]: b.dataset.v } as Settings;
+    try { await invoke("set_settings", { settings: next }); settings = next; toast("Réglage enregistré : actif dès la prochaine partie."); }
+    catch (e) { toast("Réglage non enregistré : " + String(e), undefined, "err"); }
     renderSettings();
-    toast("Réglage enregistré : actif dès la prochaine partie.");
   }));
+  $<HTMLInputElement>("#akey").onchange = e => void setAttackKey((e.target as HTMLInputElement).value);
+  bindAdmin(pg, adminCtx);
+  void refreshAdmin(adminCtx);
+}
+/** Une lettre ou un chiffre qui ne sert pas deja a un sort ou a un objet (vide = automatique). */
+async function setAttackKey(value: string) {
+  const k = value.trim().toUpperCase(), used = (azertyKb ? "AZERDF" : "QWERDF") + "1234567";
+  if (k && !/^[A-Z0-9]$/.test(k)) toast("Indique une seule lettre ou un chiffre.", undefined, "warn");
+  else if (k && used.includes(k)) toast(`La touche « ${k} » sert déjà à un sort ou un objet.`, undefined, "warn");
+  else {
+    const next = { ...settings, attack_key: k };
+    try { await invoke("set_settings", { settings: next }); settings = next; toast("Réglage enregistré : actif dès la prochaine partie."); }
+    catch (err) { toast("Réglage non enregistré : " + String(err), undefined, "err"); }
+  }
+  renderSettings();
 }
 
 /* ---- Raccourcis ---- */
@@ -1027,6 +1213,9 @@ function registerApp() {
     { id: "a.keys", group: G, label: "Voir tous les raccourcis clavier", keys: "?", kw: "aide", run: showKeys },
     { id: "a.fold", group: G, label: "Ouvrir le dossier des vidéos", kw: "explorateur fichiers", run: () => void invoke("reveal", { path: "" }) },
     { id: "a.auto", group: G, label: `Enregistrement automatique : ${auto ? "couper" : "activer"}`, kw: "capture record", run: () => void toggleAuto() },
+    { id: "a.find", group: G, label: "Rechercher une partie", kw: "champion filtre favori", run: () => { go("games"); focusSearch("gq"); } },
+    { id: "a.stor", group: G, label: "Stockage : espace disque et limite", kw: "supprimer taille sauvegarde restaurer", run: () => showSection("#stor") },
+    { id: "a.diag", group: G, label: "Diagnostic et journal", kw: "erreur probleme ffmpeg encodeur aide rapport", run: () => showSection("#diag") },
     { id: "a.th.d", group: "Apparence", label: "Thème sombre", run: () => void setTheme("dark") },
     { id: "a.th.l", group: "Apparence", label: "Thème clair", run: () => void setTheme("light") },
     { id: "a.th.a", group: "Apparence", label: "Thème automatique (suit Windows)", run: () => void setTheme("auto") },
@@ -1071,12 +1260,13 @@ function registerReplay() {
     { id: "r.lp", group: Z, label: "Vue précise (loupe sous la barre) : afficher / masquer", keys: "V", kw: "loupe image precision", run: click("#lpon") },
     ...LP_SIZES.map((n): Cmd => ({ id: "r.lp" + n, group: Z, label: `Vue précise : ± ${n / 2} s`, kw: "loupe largeur", run: () => { const e = document.querySelector<HTMLSelectElement>("#lpw"); if (e) { e.value = String(n); e.dispatchEvent(new Event("change")); } } })),
     { id: "r.mag", group: Z, label: "Aimant sur les moments forts : activer / couper", kw: "magnetisme snap", run: () => setMagnet(!magnet) },
+    { id: "r.fav", group: L, label: "Partie : ajouter / retirer des favoris", kw: "etoile garder", run: click("#rfav") },
     { id: "r.back", group: "Aller à", label: "Retour aux parties", run: click("#back") },
   ]);
 }
 
 /* ---- Accessibilite : navigation clavier ---- */
-const KEYS: [string, string][] = [["Alt + 1 à 4", "Aller à Parties / Clips / Éditeur / Réglages"], ["Tab / Maj+Tab", "Parcourir les contrôles"], ["↑ ↓ dans le menu", "Changer de page"], ["← → sur un séparateur", "Redimensionner un panneau (Maj : plus grand)"],
+const KEYS: [string, string][] = [["Alt + 1 à 4", "Aller à Parties / Clips / Éditeur / Réglages"], ["Tab / Maj+Tab", "Parcourir les contrôles"], ["↑ ↓ dans le menu", "Changer de page"], ["← → sur un séparateur", "Redimensionner un panneau (Maj : plus grand)"], ["F · F2 · Suppr", "Liste des parties : favori · renommer · supprimer"],
   ["Espace · K", "Lecture / pause"], ["← →  (Maj)", "±5 s (image par image)"], ["I · O · P · E", "Début · fin · aperçu · créer le clip"], ["Ctrl+Z · Ctrl+Y", "Annuler · rétablir (éditeur)"], ["Ctrl+Maj+P", "Palette de commandes : retrouver n'importe quelle action"], ["?", "Cette liste"], ["Échap", "Fermer une fenêtre"]];
 function showKeys() {
   const dyn = new Map<string, string[][]>(), known = new Set(KEYS.map(k => k[0]));   // raccourcis reels de la page ouverte, lus dans le registre : l'aide ne peut plus diverger du code
@@ -1118,16 +1308,8 @@ async function refresh() {
   [games, clips] = await Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
   if (!cur && !isEditorOpen()) go(page);
 }
-wirePalette();
-// les appels independants partent ensemble (listes, etat, preferences) : un seul aller-retour d'attente au lieu de quatre
-const lists = Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
-const [autoOn, cfg] = await Promise.all([invoke<boolean>("get_auto"), invoke<Settings>("get_settings"), loadPrefs()]);
-auto = autoOn; settings = cfg;
-[games, clips] = await lists;
-go(page);
-void recover();
-await listen("game-saved", refresh);
-await listen<BatchEv>("clip-batch", e => {
+/** Avancement d'un lot de clips (tache de fond). */
+function onBatch(e: { payload: BatchEv }) {
   const d = e.payload;
   if (d.path) { lastClip = { path: d.path, name: baseName(d.path) }; batchOk++; }
   if (jobRunning(BATCH)) jobUpdate(BATCH, { pct: d.total ? d.done / d.total : null, text: `${d.done} / ${d.total} terminé${plural(d.done)}${d.error ? " · 1 erreur" : ""}` });
@@ -1142,9 +1324,43 @@ await listen<BatchEv>("clip-batch", e => {
     notify(batchOk === d.total ? `${d.total} clip${plural(d.total)} créé${plural(d.total)}` : `${batchOk} clip${plural(batchOk)} créé${plural(batchOk)} sur ${d.total}`, { level: batchOk === d.total ? "ok" : "warn", acts: lastActs() });
     void refresh();
   } else if (!d.error) notify(`Clip ${d.done}/${d.total} créé…`, { level: "info", log: false, quiet: true });
+}
+wirePalette();
+// les ecouteurs d'abord : la reprise d'une video interrompue peut finir tres tot apres le demarrage
+const subs = Promise.all([
+  listen("game-saved", refresh),
+  listen<BatchEv>("clip-batch", onBatch),
+  listen("audio-fallback", () => toast("Audio du jeu isolé indisponible : l'audio global a été enregistré.")),
+  listen<{ recording: boolean; since: number }>("rec-state", e => setRec(e.payload)),
+  listen<string>("rec-error", e => { toast(e.payload, [{ label: "Voir le diagnostic", run: () => showSection("#diag") }], "err"); void loadDiag(); }),
+  listen<boolean>("auto-changed", e => {   // bascule depuis l'icone pres de l'horloge
+    if (e.payload === auto) return;
+    auto = settings.auto = e.payload; paintRec(); registerApp(); if (page === "settings" && !cur) renderSettings();
+  }),
+  listen<number>("recovered", e => { const n = e.payload; toast(`${n} partie${plural(n)} interrompue${plural(n)} récupérée${plural(n)}`, undefined, "ok"); void refresh(); }),
+  listen<{ count: number; freed: string; ids?: string[] }>("cleanup", e => { const n = e.payload.count; e.payload.ids?.forEach(forgetEdits); toast(`Limite d'espace : ${n} ancienne${plural(n)} partie${plural(n)} supprimée${plural(n)} (${e.payload.freed} libérés)`, undefined, "info"); void refresh(); }),
+]);
+// les appels independants partent ensemble (listes, etat, preferences) : un seul aller-retour d'attente au lieu de quatre
+const lists = Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
+const [autoOn, cfg] = await Promise.all([invoke<boolean>("get_auto"), invoke<Settings>("get_settings"), loadPrefs()]);
+auto = autoOn; settings = { ...settings, ...cfg };
+[games, clips] = await lists;
+go(page);
+bindDrop();
+void recover();
+void invoke<boolean>("kb_azerty").then(a => { azertyKb = !!a; if (azertyKb && page === "settings" && !cur) renderSettings(); }).catch(() => { /* hors de l'application */ });
+void invoke<{ recording: boolean; since: number } | null>("rec_state").then(st => { if (st) setRec(st); }).catch(() => {});
+void loadDiag().then(d => {
+  if (!d) return;
+  if (unseenError(d)) {
+    toast(`Un enregistrement a posé problème : ${d.last_error!.msg}`, [{ label: "Voir le diagnostic", run: () => showSection("#diag") }], "warn");
+    localStorage.setItem("errSeen", String(d.last_error!.at));
+  }
+  if (!d.ffmpeg && !cur && !isEditorOpen()) repaint();   // bandeau « ffmpeg introuvable »
 });
+setTimeout(() => void autoBackup(), 5000);
 // lecteur hors de vue (fenetre reduite / onglet masque) : pause, la boucle d'animation s'arrete d'elle-meme
 document.addEventListener("visibilitychange", () => { if (document.hidden && v && !v.paused) v.pause(); });
-await listen("audio-fallback", () => toast("Audio du jeu isolé indisponible : l'audio global a été enregistré."));
+await subs;
 fetch("https://ddragon.leagueoflegends.com/api/versions.json").then(r => r.json())
   .then((vs: string[]) => { ddv = vs[0]; if (!cur && page === "games") renderGames(); }).catch(() => {});

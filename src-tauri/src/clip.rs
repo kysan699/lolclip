@@ -50,9 +50,9 @@ fn clip_meta_for(base: &GameMeta, clip: &Path, off: f64, dur: f64) -> Option<Gam
     Some(GameMeta {
         id: clip.file_stem()?.to_string_lossy().into_owned(), title: None, video: clip.to_string_lossy().into_owned(),
         started_at: base.started_at, duration: dur, champion: base.champion.clone(), kills: base.kills, deaths: base.deaths, assists: base.assists,
-        result: base.result.clone(), events, players: base.players.clone(), my_team: base.my_team.clone(), inputs,
+        result: base.result.clone(), events, players: base.players.clone(), my_team: base.my_team.clone(), inputs, keys: base.keys.clone(),
         loadout: Loadout { champion_id: base.loadout.champion_id.clone(), spell_d: base.loadout.spell_d.clone(), spell_f: base.loadout.spell_f.clone(), item_log: log },
-        hp_log, skill_log,
+        hp_log, skill_log, fps: base.fps, ..Default::default()
     })
 }
 
@@ -217,7 +217,7 @@ mod tests_cut {
             inputs: (0..60).map(|i| InputEv { t: i as f64, k: "Q".into(), x: 0 }).collect(), hp_log: (0..60).map(|i| HpSample { t: i as f64, hp: 1.0 }).collect(),
             skill_log: vec![SkillSnap { t: 2.0, q: 1, w: 0, e: 0, r: 0, haste: 0.0 }, SkillSnap { t: 12.0, q: 1, w: 1, e: 0, r: 0, haste: 0.0 }, SkillSnap { t: 20.0, q: 2, w: 1, e: 1, r: 0, haste: 10.0 }, SkillSnap { t: 90.0, q: 5, w: 5, e: 5, r: 3, haste: 20.0 }],
             loadout: Loadout { champion_id: "Ahri".into(), spell_d: "D".into(), spell_f: "F".into(),
-                item_log: vec![ItemSnap { t: 0.0, items: vec![ItemSlot { slot: 0, id: 1 }] }, ItemSnap { t: 15.0, items: vec![ItemSlot { slot: 0, id: 2 }] }, ItemSnap { t: 35.0, items: vec![ItemSlot { slot: 0, id: 3 }] }] } }
+                item_log: vec![ItemSnap { t: 0.0, items: vec![ItemSlot { slot: 0, id: 1 }] }, ItemSnap { t: 15.0, items: vec![ItemSlot { slot: 0, id: 2 }] }, ItemSnap { t: 35.0, items: vec![ItemSlot { slot: 0, id: 3 }] }] }, ..Default::default() }
     }
     #[test]
     fn meta_du_clip_recalee() {

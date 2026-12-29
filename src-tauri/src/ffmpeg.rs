@@ -25,6 +25,14 @@ pub async fn info(src: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&o.stderr).into_owned())
 }
 
+/// Duree annoncee par `info` (« Duration: 00:31:12.34 »). None : absente ou « N/A ».
+pub fn duration(info: &str) -> Option<f64> {
+    let s = info.split("Duration:").nth(1)?.split(',').next()?.trim();
+    let mut parts = s.split(':');
+    let (h, m, sec) = (parts.next()?.parse::<f64>().ok()?, parts.next()?.parse::<f64>().ok()?, parts.next()?.parse::<f64>().ok()?);
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
 /// Resultat d'une execution ffmpeg interruptible.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Run { Done, Failed, Cancelled }
@@ -37,5 +45,17 @@ pub async fn run_cancellable(mut cmd: tokio::process::Command, cancelled: impl F
             st = child.wait() => return if st.map(|s| s.success()).unwrap_or(false) { Run::Done } else { Run::Failed },
             _ = tokio::time::sleep(Duration::from_millis(100)) => if cancelled() { let _ = child.kill().await; return Run::Cancelled; },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn duree_annoncee() {
+        assert_eq!(duration("  Duration: 00:31:12.50, start: 0.000000, bitrate: 1 kb/s"), Some(1872.5));
+        assert_eq!(duration("Duration: 01:00:00.00,"), Some(3600.0));
+        assert_eq!(duration("Duration: N/A, bitrate: N/A"), None);
+        assert_eq!(duration("rien"), None);
     }
 }

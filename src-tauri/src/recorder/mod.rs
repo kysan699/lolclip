@@ -20,7 +20,8 @@ pub struct RecorderConfig {
 
 impl RecorderConfig {
     pub fn from_settings(s: &Settings) -> Self {
-        Self { fps: 60, bitrate_k: 12_000, monitor: 0, audio: s.audio, colors: s.colors, capture: s.capture }
+        let (fps, bitrate_k) = s.quality.video();
+        Self { fps, bitrate_k, monitor: 0, audio: s.audio, colors: s.colors, capture: s.capture }
     }
 }
 
@@ -168,7 +169,7 @@ impl Recorder {
         // Source audio choisie dans les reglages, ouverte pour CET enregistrement.
         let (mode, p) = (c.audio, pid);
         let audio = tokio::task::spawn_blocking(move || AudioCapture::open(mode, p)).await?
-            .map_err(|e| eprintln!("[audio] desactive : {e:#}")).ok();
+            .map_err(|e| crate::applog::line(&format!("audio désactivé : {e:#}"))).ok();
 
         // Tentatives, de la plus precise a la plus sure.
         let mut attempts = Vec::new();
@@ -196,12 +197,16 @@ impl Recorder {
                 return Ok(Self { child, started, log, audio });
             }
             last = std::fs::read_to_string(&log).unwrap_or_default();
-            eprintln!("[rec] tentative {cap:?}/{colors:?} echouee : {last}");
+            crate::applog::line(&format!("capture {cap:?}/{colors:?} échouée : {}", last.trim()));
         }
-        bail!("ffmpeg n'a pas demarre ({}) : {}", log.display(), last)
+        bail!("ffmpeg n'a pas démarré ({}) : {}", log.display(), last.trim())
     }
 
     pub fn elapsed(&self) -> Duration { self.started.elapsed() }
+    /// ffmpeg tourne-t-il encore ? Il peut mourir en cours de partie (pilote, disque, capture perdue).
+    pub fn alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
+    /// Dernieres lignes du journal de ffmpeg (a lire avant `stop`, qui l'efface).
+    pub fn log_tail(&self) -> String { crate::applog::tail(&self.log, 600).trim().to_string() }
     pub fn started(&self) -> Instant { self.started }
 
     /// Some(true) = audio du jeu isole ; Some(false) = repli sur l'audio global ; None = pas d'audio.

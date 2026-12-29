@@ -1,5 +1,8 @@
-//! Enregistrement PASSIF des touches de jeu (Q W E R D F, A, 1-7, clic droit) pendant une partie.
+//! Enregistrement PASSIF des touches de jeu (sorts, invocateurs, attaque-deplacement, objets 1-7, clic droit) pendant une partie.
 //!
+//! - Les sorts sont lus par la POSITION des touches : sur un clavier AZERTY ce sont A Z E R, sur QWERTY Q W E R.
+//!   Ils gardent les noms logiques Q W E R ; `keys` memorise les lettres reellement utilisees.
+//! - L'attaque-deplacement (nom logique « A ») est la touche reglee par l'utilisateur (automatique : C en AZERTY, A sinon).
 //! - Aucune injection, aucun hook : simple lecture de l'etat des touches (GetAsyncKeyState), comme un overlay d'entrees.
 //! - Rien n'est lu tant que League of Legends n'est pas la fenetre active : la frappe dans un autre logiciel n'est jamais vue.
 //! - Seules les touches de la liste ci-dessous sont gardees (jamais de texte libre).
@@ -7,15 +10,41 @@
 //!   Rien n'est supprime ici : l'editeur decide (voir `src/casts.ts`), donc une erreur de detection reste rattrapable.
 //! - Limite : impossible de savoir si une touche a reellement lance un sort (recharge, mana).
 //!   L'editeur ecarte ensuite les appuis sans effet (etat du joueur, recharge Data Dragon, lecture des icones a l'ecran) : voir `src/casts.ts`.
-use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use std::{collections::BTreeMap, sync::{atomic::{AtomicBool, Ordering}, Arc}, thread::{self, JoinHandle}, time::{Duration, Instant}};
 use crate::models::{InputEv, INPUT_CHAT, INPUT_CTRL};
 
-/// (code touche virtuel, nom) : lettres des sorts, D/F invocateur, A attaque-deplacement, 1-7 objets, clic droit.
-const KEYS: &[(i32, &str)] = &[
-    (0x51, "Q"), (0x57, "W"), (0x45, "E"), (0x52, "R"), (0x44, "D"), (0x46, "F"), (0x41, "A"),
-    (0x31, "1"), (0x32, "2"), (0x33, "3"), (0x34, "4"), (0x35, "5"), (0x36, "6"), (0x37, "7"),
-    (0x02, "RC"),
+/// Codes physiques (« scan codes ») des sorts, invocateurs et objets.
+const PHYSICAL: &[(u32, &str)] = &[
+    (0x10, "Q"), (0x11, "W"), (0x12, "E"), (0x13, "R"), (0x20, "D"), (0x21, "F"),
+    (0x02, "1"), (0x03, "2"), (0x04, "3"), (0x05, "4"), (0x06, "5"), (0x07, "6"), (0x08, "7"),
 ];
+/// Code virtuel QWERTY de chaque position ci-dessus : secours si la disposition est illisible.
+const QWERTY: &[u8] = b"QWERDF1234567";
+const VK_RBUTTON: i32 = 0x02;
+
+type Keys = Vec<(i32, &'static str)>;
+/// Lettre du clavier pour chaque nom logique (affichee sur la frise).
+pub type Labels = BTreeMap<String, String>;
+
+/// Touches a surveiller (code virtuel, nom logique) et leur lettre, d'apres la disposition `vk_of(scan)` (0 = inconnue).
+/// `attack` : touche d'attaque-deplacement choisie (vide = automatique : C en AZERTY, A sinon).
+fn keymap(vk_of: impl Fn(u32) -> u32, attack: &str) -> (Keys, Labels) {
+    let (mut keys, mut labels) = (Keys::new(), Labels::new());
+    for (&(scan, name), &fallback) in PHYSICAL.iter().zip(QWERTY) {
+        let vk = match vk_of(scan) { 0 => fallback as u32, v => v };
+        keys.push((vk as i32, name));
+        let label = char::from_u32(vk).filter(char::is_ascii_alphanumeric).map_or_else(|| name.to_string(), String::from);
+        labels.insert(name.to_string(), label);
+    }
+    let auto = if vk_of(0x10) == b'A' as u32 { 'C' } else { 'A' };
+    let a = attack.trim().chars().next().filter(char::is_ascii_alphanumeric).map_or(auto, |c| c.to_ascii_uppercase());
+    if !keys.iter().any(|k| k.0 == a as i32) {   // un sort garde la priorite sur une touche en double
+        keys.push((a as i32, "A"));
+        labels.insert("A".to_string(), a.to_string());
+    }
+    keys.push((VK_RBUTTON, "RC"));
+    (keys, labels)
+}
 
 /// Touches de controle suivies sans etre enregistrees : Ctrl, Entree (ouvre / envoie le chat), Echap (ferme le chat).
 const VK_CTRL: i32 = 0x11;
@@ -44,8 +73,28 @@ mod sys {
         pub fn GetAsyncKeyState(vkey: i32) -> i16;
         pub fn GetForegroundWindow() -> isize;
         pub fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        pub fn GetKeyboardLayout(thread: u32) -> isize;
+        pub fn MapVirtualKeyExW(code: u32, map_type: u32, layout: isize) -> u32;
     }
 }
+
+/// Disposition du clavier du fil `thread` (0 = l'application) : code physique -> code virtuel.
+#[cfg(windows)]
+fn layout(thread: u32) -> impl Fn(u32) -> u32 {
+    let hkl = unsafe { sys::GetKeyboardLayout(thread) };
+    move |scan| unsafe { sys::MapVirtualKeyExW(scan, 1 /* MAPVK_VSC_TO_VK */, hkl) }
+}
+#[cfg(not(windows))]
+fn layout(_: u32) -> impl Fn(u32) -> u32 { |_| 0 }
+/// Fil de la fenetre active (celui du jeu quand on lit ses touches).
+#[cfg(windows)]
+fn foreground_thread() -> u32 { unsafe { sys::GetWindowThreadProcessId(sys::GetForegroundWindow(), std::ptr::null_mut()) } }
+#[cfg(not(windows))]
+fn foreground_thread() -> u32 { 0 }
+
+/// Vrai si le clavier de ce PC est AZERTY (les parties enregistrees avant la lecture par position se corrigent a l'affichage).
+#[tauri::command]
+pub fn kb_azerty() -> bool { layout(0)(0x10) == b'A' as u32 }
 
 #[cfg(windows)]
 fn foreground_is(pid: u32) -> bool {
@@ -64,15 +113,16 @@ fn foreground_is(_: u32) -> bool { false }
 #[cfg(not(windows))]
 fn is_down(_: i32) -> bool { false }
 
-pub struct InputLog { stop: Arc<AtomicBool>, th: Option<JoinHandle<Vec<InputEv>>> }
+pub struct InputLog { stop: Arc<AtomicBool>, th: Option<JoinHandle<(Vec<InputEv>, Option<Labels>)>> }
 
 impl InputLog {
-    /// `base` = instant de demarrage de l'enregistrement ; `pid` = processus du jeu.
-    pub fn start(base: Instant, pid: u32) -> Self {
+    /// `base` = instant de demarrage de l'enregistrement ; `pid` = processus du jeu ; `attack` = touche d'attaque-deplacement ("" = auto).
+    pub fn start(base: Instant, pid: u32, attack: String) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let th = thread::spawn(move || {
-            let mut prev = vec![false; KEYS.len()];
+            let mut map: Option<(Keys, Labels)> = None;   // connue a la premiere image ou le jeu est au premier plan
+            let mut prev: Vec<bool> = Vec::new();
             let mut out: Vec<InputEv> = Vec::new();
             let (mut last_rc, mut chat, mut enter_prev, mut esc_prev) = (-1.0f64, Chat::default(), false, false);
             while !flag.load(Ordering::Relaxed) {
@@ -83,7 +133,9 @@ impl InputLog {
                 if enter && !enter_prev { chat.enter(now); }
                 if esc && !esc_prev { chat.close(); }
                 enter_prev = enter; esc_prev = esc;
-                for (i, (vk, name)) in KEYS.iter().enumerate() {
+                let keys = &map.get_or_insert_with(|| keymap(layout(foreground_thread()), &attack)).0;
+                prev.resize(keys.len(), false);
+                for (i, (vk, name)) in keys.iter().enumerate() {
                     let down = is_down(*vk);
                     if down && !prev[i] {
                         if *name == "RC" { chat.close(); }   // cliquer dans le jeu ferme la zone de saisie
@@ -96,12 +148,12 @@ impl InputLog {
                     prev[i] = down;
                 }
             }
-            out
+            (out, map.map(|m| m.1))
         });
         Self { stop, th: Some(th) }
     }
 
-    pub fn finish(mut self) -> Vec<InputEv> {
+    pub fn finish(mut self) -> (Vec<InputEv>, Option<Labels>) {
         self.stop.store(true, Ordering::Relaxed);
         self.th.take().map(|t| t.join().unwrap_or_default()).unwrap_or_default()
     }
@@ -134,6 +186,21 @@ mod tests {
         assert!(!c.is_open(10.0 + CHAT_MAX + 0.5), "la detection ne doit jamais bloquer la capture indefiniment");
         c.enter(40.0);
         assert!(c.is_open(41.0), "une nouvelle Entree rouvre normalement");
+    }
+    #[test]
+    fn disposition_azerty_et_qwerty() {
+        // AZERTY : les positions Q et W donnent A et Z ; attaque-deplacement automatique sur C
+        let azerty = |sc| match sc { 0x10 => b'A' as u32, 0x11 => b'Z' as u32, 0x12 => b'E' as u32, 0x13 => b'R' as u32, _ => 0 };
+        let (keys, labels) = keymap(azerty, "");
+        assert!(keys.contains(&(0x41, "Q")) && keys.contains(&(0x5A, "W")) && keys.contains(&(0x43, "A")) && keys.contains(&(VK_RBUTTON, "RC")), "{keys:?}");
+        assert_eq!((labels["Q"].as_str(), labels["W"].as_str(), labels["A"].as_str(), labels["1"].as_str()), ("A", "Z", "C", "1"));
+        // QWERTY (disposition illisible = QWERTY) : A pour l'attaque-deplacement
+        let (keys, labels) = keymap(|_| 0, "");
+        assert!(keys.contains(&(0x51, "Q")) && keys.contains(&(0x57, "W")) && keys.contains(&(0x41, "A")));
+        assert_eq!(labels["A"], "A");
+        // touche choisie ; une touche deja prise par un sort est ignoree
+        assert_eq!(keymap(azerty, " v ").1["A"], "V");
+        assert!(!keymap(azerty, "e").0.iter().any(|k| k.1 == "A"));
     }
     #[test]
     fn circonstances_en_bits() {

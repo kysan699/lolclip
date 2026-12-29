@@ -352,9 +352,30 @@ fn bundled_icon(root: &Path, url: &str) -> Option<PathBuf> {
     Some(p)
 }
 
+/// Icone relevee dans la video (ultime vole, E2...) : `data:image/png;base64,` de taille modeste, ecrite dans le cache.
+fn inline_icon(root: &Path, url: &str) -> Option<PathBuf> {
+    let data = url.strip_prefix("data:image/png;base64,")?;
+    if data.len() > 90_000 { return None; }
+    let (mut bytes, mut acc, mut bits) = (Vec::with_capacity(data.len() * 3 / 4), 0u32, 0u32);
+    for c in data.bytes().take_while(|&c| c != b'=') {
+        let v = match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 { bits -= 8; bytes.push((acc >> bits) as u8); }
+    }
+    if !bytes.starts_with(&[0x89, b'P', b'N', b'G']) { return None; }
+    // nom = empreinte du contenu (FNV-1a) : deux icones differentes ne se remplacent jamais
+    let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let dir = root.join("icons");
+    std::fs::create_dir_all(&dir).ok()?;
+    let p = dir.join(format!("jeu_{hash:016x}.png"));
+    if !p.is_file() { std::fs::write(&p, &bytes).ok()?; }
+    Some(p)
+}
+
 /// Telecharge (et met en cache) une icone de sort / objet (voir `icon_url_ok`), ou fournit l'icone embarquee.
 async fn fetch_icon(root: &Path, url: &str) -> Option<PathBuf> {
-    if let Some(p) = bundled_icon(root, url) { return Some(p); }
+    if let Some(p) = bundled_icon(root, url).or_else(|| inline_icon(root, url)) { return Some(p); }
     if !icon_url_ok(url) { return None; }
     let dir = root.join("icons");
     std::fs::create_dir_all(&dir).ok()?;
@@ -702,6 +723,17 @@ mod tests_trans {
 #[cfg(test)]
 mod tests_icons {
     use super::*;
+    #[test]
+    fn icone_relevee_dans_la_video() {
+        let dir = std::env::temp_dir().join(format!("lolclip-inline-{}", std::process::id()));
+        // PNG 1x1 valide
+        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let p = inline_icon(&dir, url).expect("icone");
+        assert_eq!(&std::fs::read(&p).unwrap()[..4], &[0x89, b'P', b'N', b'G']);
+        assert_eq!(inline_icon(&dir, url), Some(p));
+        assert!(inline_icon(&dir, "data:image/png;base64,aGVsbG8=").is_none() && inline_icon(&dir, "data:image/jpeg;base64,xx").is_none() && inline_icon(&dir, "data:image/png;base64,!!").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[test]
     fn adresses_autorisees() {
         assert!(icon_url_ok("https://ddragon.leagueoflegends.com/cdn/14.1.1/img/spell/SylasE2.png"));

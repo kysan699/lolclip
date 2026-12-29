@@ -41,6 +41,9 @@ pub struct GameMeta {
     pub my_team: Option<String>,
     #[serde(default)]
     pub inputs: Vec<InputEv>,
+    /// Lettres du clavier au moment de l'enregistrement (absent : partie d'avant la lecture par position).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default)]
     pub loadout: Loadout,
     /// Points de vie du joueur (fraction 0..1) une fois par seconde : sert a estimer les declenchements d'objets "clutch".
@@ -49,6 +52,15 @@ pub struct GameMeta {
     /// Rangs des sorts et hate de competence (parties enregistrees avec cette version ou plus recente ; vide sinon).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_log: Vec<SkillSnap>,
+    /// Marquee par l'utilisateur : jamais supprimee par la limite d'espace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
+    /// Fiche reconstituee apres un arret brutal (ni score ni moments forts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovered: bool,
+    /// Images par seconde de la video (absent : 60, anciennes parties).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
 }
 
 /// Vue legere d'une partie pour les listes : les gros tableaux (touches, vie, objets) sont ignores a la lecture sans etre alloues.
@@ -71,6 +83,15 @@ pub struct GameLite {
     pub players: Vec<PlayerInfo>,
     #[serde(default)]
     pub my_team: Option<String>,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub recovered: bool,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    /// Taille de la video sur le disque (0 = fichier introuvable) : mesuree a chaque liste, jamais lue dans la fiche.
+    #[serde(skip_deserializing)]
+    pub size: u64,
 }
 
 /// Touche de jeu pressee (Q W E R D F A 1-7, clic droit "RC"), temps = temps video.
@@ -119,10 +140,58 @@ pub enum ColorMode { #[default] Exact, Fast }
 #[serde(rename_all = "lowercase")]
 pub enum CaptureMode { #[default] Window, Screen }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+/// Qualite d'enregistrement : « High » = reglage historique (60 i/s, 12 Mb/s).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality { #[default] High, Standard, Light }
+
+impl Quality {
+    /// (images par seconde, debit video en kb/s)
+    pub fn video(self) -> (u32, u32) {
+        match self { Quality::High => (60, 12_000), Quality::Standard => (60, 8_000), Quality::Light => (30, 5_000) }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
-pub struct Settings { pub audio: AudioMode, pub colors: ColorMode, pub capture: CaptureMode }
+pub struct Settings {
+    pub audio: AudioMode, pub colors: ColorMode, pub capture: CaptureMode, pub quality: Quality,
+    /// Enregistrement automatique (memorise d'un lancement a l'autre).
+    pub auto: bool,
+    /// Espace maximal occupe par les parties, en Go (0 = illimite).
+    pub cap_gb: u32,
+    /// Touche d'attaque-deplacement en jeu (vide = automatique : C sur un clavier AZERTY, A sinon).
+    pub attack_key: String,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self { audio: Default::default(), colors: Default::default(), capture: Default::default(), quality: Default::default(), auto: true, cap_gb: 0, attack_key: String::new() }
+    }
+}
 
 impl Settings {
     pub fn snapshot(l: &std::sync::RwLock<Settings>) -> Settings { l.read().map(|g| g.clone()).unwrap_or_default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn anciens_fichiers_lisibles() {
+        let s: Settings = serde_json::from_str(r#"{"audio":"global","colors":"fast","capture":"screen"}"#).unwrap();
+        assert_eq!((s.audio, s.quality, s.auto, s.cap_gb), (AudioMode::Global, Quality::High, true, 0));
+        let g: GameMeta = serde_json::from_str(r#"{"id":"game_1","video":"v","started_at":1,"duration":2.0,"champion":"Ahri","kills":0,"deaths":0,"assists":0,"result":null,"events":[]}"#).unwrap();
+        assert!(!g.favorite && !g.recovered && g.fps.is_none());
+        // les champs neutres ne sont pas ecrits : fiches inchangees pour les parties ordinaires
+        let out = serde_json::to_string(&g).unwrap();
+        assert!(!out.contains("favorite") && !out.contains("recovered") && !out.contains("fps"));
+        let l: GameLite = serde_json::from_str(&out).unwrap();
+        assert_eq!((l.favorite, l.size), (false, 0));
+    }
+    #[test]
+    fn qualites() {
+        assert_eq!(Quality::High.video(), (60, 12_000));
+        assert_eq!(Quality::Light.video(), (30, 5_000));
+        assert_eq!(serde_json::to_string(&Quality::Standard).unwrap(), "\"standard\"");
+    }
 }

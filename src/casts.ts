@@ -10,8 +10,8 @@
    Trois sources supplementaires, de la plus sure a la moins sure :
    - les circonstances notees par le recorder (Ctrl enfonce = montee de niveau du sort ; chat ouvert = texte tape) ;
    - l'etat du joueur : mort (vie a 0 confirmee par un evenement de mort) ;
-   - la LECTURE DES ICONES DE SORTS a l'ecran (hud.ts), quand l'utilisateur l'a calibree : icone assombrie = sort en recharge (appui ecarte),
-     assombrissement juste apres l'appui = lancer confirme (et heure exacte du lancer). */
+   - la LECTURE DES SORTS a l'ecran (screen.ts), automatique : la recharge qui apparait = un lancer (et son heure exacte),
+     un appui sans recharge = sans effet. */
 import { recastOf } from "./spells";
 
 /** 0 = tout afficher, 1 = equilibre (conseille), 2 = strict. */
@@ -22,7 +22,7 @@ export interface SkillSnap { t: number; q: number; w: number; e: number; r: numb
 export const IN_CTRL = 1, IN_CHAT = 2;
 /** Verdict de la lecture des icones pour un appui : `cast` = l'icone s'est assombrie (lancer confirme), `cooldown` = l'icone etait deja assombrie,
  *  `none` = icone prete et rien ne s'est passe (mana, etourdissement, sort a charges…). `at` = instant du lancer lu a l'ecran. */
-export interface HudVerdict { kind: "cast" | "cooldown" | "none"; at?: number; why?: string }
+export interface HudVerdict { kind: "cast" | "cooldown" | "none"; at?: number; why?: string; ph?: number }
 export interface CastEnv {
   /** Champion (id Data Dragon). */
   champ: string;
@@ -119,15 +119,15 @@ export function resolveCasts(inputs: readonly { t: number; k: string; x?: number
     const { t, k } = inputs[i];
     if (k.length !== 1 || !"QWERDF".includes(k)) continue;
     const s = st.get(k) ?? { last: -Infinity, ph: 0 }, rc = "QWER".includes(k) ? recastOf(env.champ, k) : undefined, gap = t - s.last, forced = !!opts.force?.(i);
+    const hv = opts.mode > 0 ? env.hud?.[i] : undefined;
+    if (hv?.kind === "cast") { out[i] = { keep: true, ph: hv.ph ?? 0, at: hv.at }; st.set(k, { last: t, ph: hv.ph ?? 0 }); continue; }   // vu a l'ecran : fait foi
     if (opts.mode > 0 && !forced) {   // circonstances sures : jamais un lancer, quel que soit le reste
       const x = inputs[i].x ?? 0;
       if (x & IN_CTRL) { out[i] = { keep: false, ph: 0, why: "montée de niveau du sort (Ctrl)" }; continue; }
       if (x & IN_CHAT) { out[i] = { keep: false, ph: 0, why: "chat ouvert (texte tapé)" }; continue; }
       if (isDead(env.dead, t)) { out[i] = { keep: false, ph: 0, why: "tu étais mort" }; continue; }
-      const hv = env.hud?.[i];
       if (hv?.kind === "cooldown") { out[i] = { keep: false, ph: 0, why: hv.why ?? "sort en recharge (vu à l'écran)" }; continue; }
       if (hv?.kind === "none" && opts.mode === 2) { out[i] = { keep: false, ph: 0, why: "aucun effet à l'écran" }; continue; }
-      if (hv?.kind === "cast") { out[i] = { keep: true, ph: 0, at: hv.at }; st.set(k, { last: t, ph: 0 }); continue; }
     }
     // reactivation du meme sort (phase suivante), uniquement si le lancer precedent a ete retenu
     if (rc && s.last > -Infinity && s.ph < rc.icons.length && gap >= 0 && gap <= rc.win && (opts.mode === 0 || gap >= DOUBLE_TAP || forced)) {
