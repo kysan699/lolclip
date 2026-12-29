@@ -113,7 +113,7 @@ let rects: Record<LayerKey, Rect> = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, 
 let bgCrop: Box = { x: 0, y: 0, w: 1, h: 1 };                     // zone de la vidéo source montrée dans le fond (le gameplay utilise boxes.A)
 let blurSigma = 5, cropMode = false, selectedLayer: LayerKey | null = "gameplay";
 let layerLock: Record<LayerKey, boolean> = { gameplay: true, background: true };
-const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 30, opacity: 1, dur: 4, hist: 5, rc: false, v: 2, cast: 1, ghost: false, screen: true, letters: "me", cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
+const DEFKB: Kb = { on: true, x: 0.5, y: 0.86, scale: 100, orient: "h", gap: 30, opacity: 1, dur: 4, hist: 5, rc: false, v: 3, cast: 1, ghost: false, screen: true, letters: "me", cats: { spell: true, aa: true, item: true, clutch: true, event: true } };
 let kb: Kb = { ...DEFKB, cats: { ...DEFKB.cats } }, actsCache: Act[] | null = null, actEd: Record<string, ActEdit> = {}, actSel = new Set<string>(), itemNames: Record<number, string> = {}, kbSel = false, dragKb = false, kbCache: KInst[] | null = null, ddv = "", champSp: string[] = [], champCd: number[][] = [], castIgnored = 0, castWhy: Record<string, number> = {};
 /** Lecture a l'ecran de la video ouverte (voir screen.ts). `ownEvents` : evenements enregistres avec la partie (sinon on prend ceux lus au score). */
 let scr: ScreenData = emptyData(), scrErr = "", scrStop = false, scrTimer = 0, azerty = false, ownEvents: EdGame["events"] = [];
@@ -1326,7 +1326,8 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
   try { style = { ...DEF, ...JSON.parse(localStorage.getItem("vstyle") ?? "{}") }; } catch { style = { ...DEF }; }
   try { const sv = JSON.parse(localStorage.getItem("vkb") ?? "{}"); if ((sv.v ?? 1) < 2) { delete sv.gap; delete sv.dur; delete sv.hist; }   /* nouveau design : espacement, duree et nombre d'actions par defaut */
-    kb = { ...DEFKB, ...sv, cats: { ...DEFKB.cats, ...(sv.cats ?? {}) }, v: 2 }; } catch { kb = { ...DEFKB, cats: { ...DEFKB.cats } }; }
+    if ((sv.v ?? 1) < 3) { delete sv.cast; delete sv.ghost; }   /* un sort = un lancer : un « Tous les appuis » reste d'un essai ne doit plus remettre chaque appui dans la frise et le montage */
+    kb = { ...DEFKB, ...sv, cats: { ...DEFKB.cats, ...(sv.cats ?? {}) }, v: 3 }; } catch { kb = { ...DEFKB, cats: { ...DEFKB.cats } }; }
   kbSel = false; dragKb = false; kbCache = null; champSp = []; champCd = []; actsCache = null;
   scr = loadData(g.id) ?? emptyData(); scrErr = ""; scrStop = false; ownEvents = g.events ?? [];
   g = { ...g, events: ownEvents.length ? ownEvents : (scr.events.map(e => ({ ...e })) as EdGame["events"]) };
@@ -2029,7 +2030,9 @@ function drawMaster() {
   const HT: Record<TrkId, number> = { vid: 30, act: actH, fx: fxH, ovl: 30, txt: 30, gam: 40, aud: 30, cap: 30 };
   const th = (d: TrkDef, i: number) => {
     const st = trk[d.id];
-    return `<div class="th l${i % 2}${st.lock ? " lk" : ""}${st.hide ? " hd" : ""}" data-th="${d.id}" style="height:${HT[d.id]}px"><b class="tg">${d.tag}</b><span class="tn" title="Ouvrir les réglages de la piste">${d.name}</span><span class="tbs">${d.caps.map(c => `<button class="tb${st[c] ? " on" : ""}" data-tb="${c}" data-t="${d.id}" title="${TB_TIP[c][st[c] ? 1 : 0]}" aria-pressed="${st[c]}">${TB_ICO[c]}</button>`).join("")}</span></div>`;
+    const all = d.id === "act" && kb.cast === 0;   // chaque appui affiche : signale sur la piste, sinon on croit a des doublons
+    const tip = all ? "Tous les appuis sont affichés : un sort peut apparaître plusieurs fois. Clique pour changer." : "Ouvrir les réglages de la piste";
+    return `<div class="th l${i % 2}${st.lock ? " lk" : ""}${st.hide ? " hd" : ""}${all ? " allp" : ""}" data-th="${d.id}" style="height:${HT[d.id]}px"><b class="tg"${all ? ` title="${tip}"` : ""}>${all ? "⚠" : d.tag}</b><span class="tn" title="${tip}">${d.name}</span><span class="tbs">${d.caps.map(c => `<button class="tb${st[c] ? " on" : ""}" data-tb="${c}" data-t="${d.id}" title="${TB_TIP[c][st[c] ? 1 : 0]}" aria-pressed="${st[c]}">${TB_ICO[c]}</button>`).join("")}</span></div>`;
   };
   const step = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120].find(s2 => (s2 / T) * wpx >= 64) ?? 120;   // graduations adaptees au zoom
   let ticks = ""; for (let n = Math.max(0, Math.floor(c0 / step)); n * step <= Math.min(T + 0.01, c1); n++) { const t = n * step; ticks += `<i style="left:${pc(t)}%"><b>${step < 1 ? fmt1(t) : fmt(t)}</b></i>`; }
@@ -2683,7 +2686,7 @@ function panelKb(pn: HTMLElement) {
     ${row("Lettres affichées", `<div class="seg" id="klet">${([["me", "Mon clavier"], ["qwerty", "Q W E R"]] as const).map(([c, l]) => `<button data-l="${c}" class="${kb.letters === c ? "on" : ""}">${l}</button>`).join("")}</div>`)}</div>
     ${n ? `<div class="grp"><div class="lbl">Sorts retenus</div>
       <div class="seg" id="kcast">${([[0, "Tous les appuis"], [1, "Lancers réels"], [2, "Strict"]] as [CastMode, string][]).map(([c, l]) => `<button data-c="${c}" class="${kb.cast === c ? "on" : ""}">${l}</button>`).join("")}</div>
-      <div class="mu castinfo">${kb.cast === 0 ? "Chaque appui sur Q W E R D F est affiché." : `<b>${castIgnored}</b> appui${castIgnored > 1 ? "s" : ""} sans effet écarté${castIgnored > 1 ? "s" : ""}${castIgnored ? ` — ${esc(Object.entries(castWhy).sort((a, b) => b[1] - a[1]).map(([w, c]) => `${c} × ${w}`).join(" · "))}` : ""}.`} ${kb.screen && scr.spans.length ? "D'après ta barre de sorts à l'écran." : g.skill_log?.length ? "Recharge exacte (rangs enregistrés)." : "Recharge estimée avec prudence."}</div>
+      <div class="mu castinfo">${kb.cast === 0 ? `<span class="warn">⚠ Chaque appui sur Q W E R D F est affiché, même répété : un sort peut apparaître plusieurs fois.</span><div class="edrow"><button class="btn s" id="kcone">Une seule fois par lancer</button></div>` : `<b>${castIgnored}</b> appui${castIgnored > 1 ? "s" : ""} sans effet écarté${castIgnored > 1 ? "s" : ""}${castIgnored ? ` — ${esc(Object.entries(castWhy).sort((a, b) => b[1] - a[1]).map(([w, c]) => `${c} × ${w}`).join(" · "))}` : ""}.`} ${kb.screen && scr.spans.length ? "D'après ta barre de sorts à l'écran." : g.skill_log?.length ? "Recharge exacte (rangs enregistrés)." : "Recharge estimée avec prudence."}</div>
       <label class="chk"><input type="checkbox" id="kghost"${kb.ghost ? " checked" : ""}><span>Montrer les appuis écartés (grisés)</span></label>
       <p class="hint">« Lancers réels » : la barre de sorts de la vidéo fait foi ; hors des zones lues, les appuis en recharge, sur un sort pas appris, en double, avec Ctrl, pendant le chat ou mort sont écartés. « Strict » est plus sévère, « Tous les appuis » montre tout. Un appui écarté à tort : clic droit dessus dans la frise, « Compter comme un lancer ».</p>
       </div>` : ""}
@@ -2705,7 +2708,9 @@ function panelKb(pn: HTMLElement) {
     <div class="edrow"><button class="btn s" id="kbc" title="Recentrer l'overlay horizontalement">Centrer</button><button class="btn s" id="kbr" title="Remettre la position, la taille et les réglages par défaut">Réinitialiser</button></div>
     <p class="hint">Taille : poignées d'angle de l'overlay sur le moniteur, ou curseur « Échelle ». Glisse l'overlay pour le placer (aimantation au centre). Il est incrusté tel quel à l'export.</p></div>`;
   const touch = () => { kbCache = null; saveKb(); drawMaster(); dirty = true; };
-  pn.querySelectorAll<HTMLElement>("#kcast button").forEach(b => (b.onclick = () => { kb.cast = Number(b.dataset.c) as CastMode; actsCache = null; actSel = new Set(); touch(); renderPanel(); }));
+  const setCast = (c: CastMode) => { kb.cast = c; actsCache = null; actSel = new Set(); touch(); renderPanel(); };
+  pn.querySelectorAll<HTMLElement>("#kcast button").forEach(b => (b.onclick = () => setCast(Number(b.dataset.c) as CastMode)));
+  const once = pn.querySelector<HTMLElement>("#kcone"); if (once) once.onclick = () => setCast(1);
   const kg = pn.querySelector<HTMLInputElement>("#kghost"); if (kg) kg.onchange = () => { kb.ghost = kg.checked; actsCache = null; touch(); renderPanel(); };
   const hb = (id: string, f: () => void) => { const b = pn.querySelector<HTMLElement>(id); if (b) b.onclick = f; };
   hb("#scrgo", () => { scrErr = ""; scrStop = false; void runScreen(); }); hb("#scrcx", () => { scrStop = true; cancelScan(); });

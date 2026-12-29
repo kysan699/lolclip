@@ -11,6 +11,20 @@ use crate::{fsutil::{checked_in, Gate}, recorder::{export_encoder, ffmpeg_cmd}, 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
+/// Au-dela, le graphe de filtres passe par un fichier : Windows limite la ligne de commande a 32 767 caracteres,
+/// et un montage qui affiche beaucoup d'actions (environ 25) la depasse : l'export echoue alors sans produire de video.
+const GRAPH_INLINE_MAX: usize = 8_000;
+
+/// Option ffmpeg qui lit le graphe dans un fichier : `-/filter_complex` (ffmpeg recent, celui livre avec l'application),
+/// `-filter_complex_script` pour un ffmpeg plus ancien. L'aide de ffmpeg dit lequel des deux il connait.
+async fn graph_file_option() -> &'static str {
+    static OPT: tokio::sync::OnceCell<&'static str> = tokio::sync::OnceCell::const_new();
+    OPT.get_or_init(|| async {
+        let help = ffmpeg_cmd().args(["-hide_banner", "-h", "full"]).stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output().await;
+        match help { Ok(o) if String::from_utf8_lossy(&o.stdout).contains("filter_complex_script") => "-filter_complex_script", _ => "-/filter_complex" }
+    }).await
+}
+
 /// Zone de recadrage, en coordonnees normalisees (0..1) de la video source.
 #[derive(Deserialize, Clone)]
 pub struct Box4 { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
@@ -394,7 +408,10 @@ pub async fn render_vertical(app: AppHandle, state: State<'_, AppState>, spec: S
     // verrou libere automatiquement (meme si l'export est interrompu ou echoue) : plus jamais de « export deja en cours » fantome
     let Some(_gate) = Gate::enter(&BUSY) else { return Err("Un export est deja en cours".into()) };
     CANCEL.store(false, Ordering::SeqCst);
-    render(&app, state.dir.clone(), spec).await
+    let res = render(&app, state.dir.clone(), spec).await;
+    // trace dans lolclip.log : la raison d'un export rate reste consultable apres la fermeture du message
+    if let Err(e) = &res { crate::applog::line(&format!("export non terminé : {}", e.chars().take(600).collect::<String>())); }
+    res
 }
 
 #[tauri::command]
@@ -592,8 +609,13 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
         // 20 i/s suffisent pour les icones (le glissement est calcule par image de sortie) et divisent par 3 le cout du masque arrondi
         cmd.args(["-loop", "1", "-framerate", "20", "-t", &format!("{total:.3}"), "-i"]).arg(p);
     }
-    cmd.arg("-filter_complex").arg(parts.join(";"))
-        .args(["-map", "[v]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
+    let graph = parts.join(";");
+    if graph.len() <= GRAPH_INLINE_MAX { cmd.arg("-filter_complex").arg(&graph); }
+    else {
+        std::fs::write(tmp.join("graph.txt"), &graph).map_err(|e| e.to_string())?;
+        cmd.args([graph_file_option().await, "graph.txt"]);
+    }
+    cmd.args(["-map", "[v]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
         .args(export_encoder())
         .args(["-b:v", "14000k", "-colorspace", "bt709", "-color_primaries", "bt709",
                "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart", "-t", &format!("{total:.3}")])

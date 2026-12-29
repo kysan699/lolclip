@@ -345,3 +345,22 @@ CE QUI A ETE TESTE (bac a sable Linux) : la lecture des sorts sur deux vrais cli
 les tests du projet, et la verification que le code compile pour Windows (sans l'executer).
 CE QUI N'A PAS PU ETRE TESTE : l'application sur Windows (glisser-deposer, choix de fichier, touche C en jeu, capture du son du jeu),
 une vraie partie, et la compilation sur GitHub.
+
+======================================================================
+ V6 : UN SORT AFFICHE UNE FOIS PAR LANCER
+======================================================================
+
+COMMENT LA FRISE EST FABRIQUEE
+1. Pendant la partie, l'app note chaque APPUI sur tes touches, meme quand le sort ne part pas (recharge, mana, touche repetee).
+2. A l'ouverture de la video, elle regarde ta barre de sorts : une recharge qui apparait = le sort est vraiment parti.
+3. Elle garde l'appui qui correspond a chaque lancer et jette les autres. La frise ne montre que ce qui reste,
+   et c'est exactement ce qui est dessine sur la video exportee.
+
+CE QUI A CHANGE
+- Le reglage « Actions > Sorts retenus » est remis sur « Lancers reels » (un sort par lancer) a la premiere ouverture.
+  « Tous les appuis » affiche volontairement chaque touche (par exemple « R x8 ») : la piste Actions porte alors un repere orange,
+  clique dessus puis « Une seule fois par lancer ».
+- Deux affichages du meme sort qui restent = deux lancers lus dans la video (ou une reactivation, comme E puis E2 de Sylas,
+  ou l'ultime vole puis lance).
+- Export : au-dela d'environ 25 actions affichees, la commande d'export depassait la limite de Windows. Corrige.
+  Si un export echoue encore, la raison est notee dans lolclip.log.

@@ -464,6 +464,7 @@ input.rn { width: min(100%, 380px); box-sizing: border-box; background: var(--bg
 .tb:hover { background: rgba(255,255,255,.16); color: #fff; } .tb.on { color: #0b1020; }
 .tb[data-tb="lock"].on { background: #fbbf24; } .tb[data-tb="hide"].on { background: #94a3b8; } .tb[data-tb="mute"].on { background: #f87171; } .tb[data-tb="solo"].on { background: #34d399; }
 #mt .ml .th.lk .tg { background: #fbbf24; } #mt .ml .th.hd .tn { opacity: .5; text-decoration: line-through; }
+#mt .ml .th.allp { border-color: var(--o); } #mt .ml .th.allp .tg { background: var(--o); cursor: pointer; }
 .trk.lk { background-image: repeating-linear-gradient(135deg, rgba(251,191,36,.09) 0 8px, transparent 8px 16px); }
 .trk.lk .blk { opacity: .55; cursor: not-allowed; } .trk.hd { opacity: .4; }
 .blk > .rl { position: absolute; left: 0; top: 0; bottom: 0; height: auto; width: 7px; cursor: ew-resize; background: rgba(255,255,255,.25); }
