@@ -1,13 +1,14 @@
 /* Registre de commandes + palette (Ctrl+Maj+P) : retrouver n'importe quelle action sans connaitre son raccourci,
- * et une seule table des raccourcis (aide « ? » toujours exacte, conflits detectes). Les raccourcis eux-memes restent geres
- * par les ecouteurs clavier existants (Replay, Editeur) : ce module les decrit et les rend atteignables. */
+ * et execution des raccourcis du registre central (shortcuts.ts) : `runKey` retrouve la commande d'une touche dans la portee ouverte. */
 export interface Cmd {
   id: string; label: string; group: string;
   /** Raccourci(s) affiche(s), ex. « Ctrl+K » ou « Espace · K ». Prefixes : Ctrl, Maj, Alt. */
   keys?: string;
   /** Mots-cles supplementaires pour la recherche (synonymes). */
   kw?: string;
-  run: () => void;
+  /** `false` = rien a faire ici : la touche garde son effet normal dans la page. */
+  run: () => void | boolean;
+  /** L'action se repete tant que la touche est maintenue. */ repeat?: boolean;
   /** Absente : toujours disponible. */
   when?: () => boolean;
 }
@@ -40,6 +41,7 @@ const KEYN: Record<string, string> = { espace: " ", space: " ", suppr: "delete",
 export function parseKeys(keys: string): string[] {
   const out: string[] = [];
   for (const alt of keys.split(/\s+·\s+|\s+\/\s+/)) {
+    if (alt.trim() === "+") { out.push(":+"); continue; }
     const toks = alt.split("+").map(x => x.trim()).filter(Boolean);
     if (!toks.length) continue;
     const mods = new Set<string>(); let key = "";
@@ -47,6 +49,23 @@ export function parseKeys(keys: string): string[] {
     if (key) out.push(`${[...mods].sort().join("|")}:${key}`);
   }
   return out;
+}
+/** Combinaison d'un evenement clavier, ecrite comme `parseKeys`. Vide : touche morte, modificateur seul ou AltGr (saisie d'un caractere).
+ *  Maj est ignoree pour les signes : « . » demande Maj sur un clavier AZERTY et pas en QWERTY. */
+export function eventCombo(e: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey">, altGr = false): string {
+  let k = e.key.toLowerCase(); if (altGr || ["control", "shift", "alt", "meta", "altgraph", "dead", "unidentified"].includes(k)) return "";
+  if (k === "backspace") k = "delete";
+  if (e.altKey && k.length === 1 && !/[a-z0-9]/.test(k)) { const c = /^Key([A-Z])$/.exec(e.code)?.[1]; if (c) k = c.toLowerCase(); }   // Mac : Alt+X tape « ≈ »
+  const sign = k.length === 1 && k !== " " && !/\p{L}/u.test(k), mods = [e.altKey && "alt", (e.ctrlKey || e.metaKey) && "ctrl", e.shiftKey && !sign && "shift"].filter(Boolean);
+  return `${mods.join("|")}:${k}`;
+}
+/** L'element qui a le focus garde-t-il cette touche ? Champs de saisie : tout ; curseurs et cases : seulement les touches qui les reglent. */
+export function keepsKey(t: { tagName?: string; type?: string; isContentEditable?: boolean; role?: string | null }, combo: string): boolean {
+  if (t.isContentEditable) return true;
+  const tag = (t.tagName ?? "").toUpperCase(), key = combo.slice(combo.indexOf(":") + 1), arrow = key.startsWith("arrow");
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") return ["range", "checkbox", "radio"].includes(t.type ?? "") ? !combo.startsWith("ctrl") && (arrow || ["home", "end", " ", "pageup", "pagedown"].includes(key)) : !["button", "submit"].includes(t.type ?? "");
+  return t.role === "separator" && arrow;   // les fleches d'un separateur le deplacent
 }
 /** Conflits : meme combinaison declaree deux fois dans la meme portee (ou dans « app » et une autre portee). Renvoie des messages lisibles. */
 export function findConflicts(table: { scope: string; id: string; keys?: string }[]): string[] {
@@ -80,6 +99,19 @@ export function allCmds(all = false): (Cmd & { scope: string })[] {
   return out;
 }
 export const conflicts = () => findConflicts(allCmds(true).map(c => ({ scope: c.scope, id: c.id, keys: c.keys })));
+
+/** Execute le raccourci de `e` dans la portee `scope`. Rien n'est intercepte pendant une saisie, sous une fenetre ouverte, ou si aucune commande ne repond. */
+export function runKey(e: KeyboardEvent, scope: string): boolean {
+  if (e.defaultPrevented || e.isComposing) return false;
+  const combo = eventCombo(e, !!e.getModifierState?.("AltGraph")); if (!combo) return false;
+  const t = e.target as HTMLElement | null;
+  if (t && keepsKey({ tagName: t.tagName, type: (t as HTMLInputElement).type, isContentEditable: t.isContentEditable, role: t.getAttribute?.("role") }, combo)) return false;
+  if (document.querySelector(".modal, .ckov, .ctxm")) return false;
+  const c = [...(reg.get(scope)?.values() ?? [])].find(x => x.keys && parseKeys(x.keys).includes(combo)); if (!c || (c.when && !c.when())) return false;
+  if (e.repeat && !c.repeat) { e.preventDefault(); return true; }   // touche maintenue : une seule fois
+  if (c.run() === false) return false;
+  e.preventDefault(); return true;
+}
 
 const RKEY = "cmd:recent";
 const recent = (): string[] => { try { const r = JSON.parse(localStorage.getItem(RKEY) ?? "[]"); return Array.isArray(r) ? r.filter((x): x is string => typeof x === "string") : []; } catch { return []; } };

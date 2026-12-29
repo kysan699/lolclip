@@ -592,7 +592,7 @@ body.clean:not(.pn-hints) .detail .hint, body.clean .tips { display: none; }
 .vrow { display: grid; grid-template-columns: 1fr auto auto; gap: var(--sp2); align-items: center; padding: 8px 4px; border-bottom: 1px solid var(--line); } .vrow small { display: block; color: var(--mu); font-size: var(--fs-xs); }
 .skip { position: fixed; left: 8px; top: -60px; z-index: 100; background: var(--ac); color: #fff; padding: 8px 14px; border-radius: var(--r-s); } .skip:focus { top: 8px; }
 .spl[role=separator]:focus-visible { background: var(--ac); outline: none; }
-table.keys { border-collapse: collapse; width: 100%; } table.keys td { padding: 5px 8px; border-bottom: 1px solid var(--line); font-size: var(--fs-s); } kbd { background: var(--hover); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: nowrap; }
+kbd { background: var(--hover); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: nowrap; }
 /* echelle : zoom CSS sur l'ensemble (texte compris) */
 #shell { zoom: var(--z, 1); height: calc(100vh / var(--z, 1)); } .modal, #toast { zoom: var(--z, 1); }
 /* replay : separateur + panneau a gauche/droite */
@@ -683,7 +683,6 @@ input.tvi { width: 92px; text-align: center; font-variant-numeric: tabular-nums;
 .qi .qa { display: inline-flex; gap: 2px; flex: none; }
 .rollbar .rinfo:empty { display: none; }
 .dlg { max-height: calc(90vh / var(--z, 1)); overflow-y: auto; }
-table.keys th { text-align: left; padding: 14px 8px 4px; font-size: var(--fs-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--mu); border-bottom: 1px solid var(--line); }
 
 /* =====================================================================================================
    DA « HEXTECH NOIR » : identite visuelle (ajouts uniquement, rien de ce qui precede n'est modifie)
@@ -725,7 +724,7 @@ table.keys th { text-align: left; padding: 14px 8px 4px; font-size: var(--fs-xs)
 /* ---- titres ---- */
 h1 { font-family: var(--font-d); font-weight: 600; letter-spacing: .04em; font-size: 24px; display: flex; align-items: center; gap: 10px; }
 #page:not(.ed-mode) > h1::after { content: ""; flex: 0 1 110px; height: 1px; background: linear-gradient(90deg, var(--gold), transparent); opacity: .7; }
-h3.sec, .ckb .cks, table.keys th { letter-spacing: .14em; color: var(--gold); }
+h3.sec, .ckb .cks { letter-spacing: .14em; color: var(--gold); }
 .ph { text-transform: uppercase; letter-spacing: .12em; font-size: 10.5px; color: var(--gold2); background: linear-gradient(90deg, rgba(200,170,110,.10), transparent 70%); border-bottom-color: var(--edge); }
 .ph::before { content: ""; width: 7px; height: 8px; background: var(--gold); clip-path: var(--hexclip); align-self: center; flex: none; }
 .ph .mu { text-transform: none; letter-spacing: 0; color: var(--mu); }
@@ -1103,3 +1102,55 @@ pre.log { max-height: 240px; overflow: auto; margin-top: 8px; padding: 10px; bor
 :root[data-theme=light] .pcard2:not(.one) .mpb, :root[data-theme=light] .pcard2.one .mpb:not(:last-of-type) { color: color-mix(in srgb, var(--hex) 80%, var(--tx)); }
 :root[data-theme=light] :is(.pq, .pcard2, .pedit) .btn.danger-t { color: color-mix(in srgb, var(--lose) 50%, var(--tx)); }
 :root[data-contrast=high] :is(.pa, .pq-l, .pcard2, .pedit .mps) { border-width: 2px; }
+
+/* =====================================================================================================
+   RACCOURCIS : fenetre d'aide, outil actif, zone In/Out, opacite, navette
+   ===================================================================================================== */
+/* --- fenetre d'aide : taille fixe (recherche et onglets ne la font pas bouger) ; .khb defile, titre et filtres restent colles en haut --- */
+.modal.kh { --khh: 58px; padding: var(--sp5); }
+.modal .khb { width: min(1140px, 100%); height: min(880px, calc(100vh / var(--z, 1) - 2 * var(--sp5))); overflow-y: auto; scrollbar-gutter: stable; background: var(--panel); color: var(--tx); border: 1px solid var(--edge); border-radius: var(--r-l); box-shadow: 0 18px 48px rgba(0,0,0,.5); }
+.khh { position: sticky; top: 0; z-index: 2; height: var(--khh); display: flex; align-items: center; justify-content: space-between; gap: var(--sp3); padding: var(--sp2) var(--sp3) 0 var(--sp5); background: var(--panel); }
+.khh h2 { font-family: var(--font-d); font-size: var(--fs-l); font-weight: 600; letter-spacing: .05em; color: var(--gold2); }
+.khf { position: sticky; top: var(--khh); z-index: 2; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp2) var(--sp4); padding: var(--sp1) var(--sp5) var(--sp3); background: var(--panel); border-bottom: 1px solid var(--edge); }
+.khf .chips { flex: none; max-height: none; overflow: visible; }
+.khf .chip { color: var(--tx2); } .khf .chip.on { color: var(--gold2); border-color: var(--gold3); background: color-mix(in srgb, var(--gold) 20%, var(--panel)); font-weight: 600; }
+#khq { flex: 1 1 220px; max-width: 360px; min-height: 32px; } #khq::placeholder { color: var(--mu); opacity: 1; }
+.khl { columns: 3 290px; column-gap: 36px; padding: var(--sp4) var(--sp5) var(--sp5); outline: none; }
+.khs { break-inside: avoid; padding-bottom: var(--sp5); }
+.khs h3 { padding-bottom: 6px; border-bottom: 1px solid var(--edge); font-size: var(--fs-xs); font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--gold); }
+.khr { display: flex; align-items: center; justify-content: space-between; gap: var(--sp3); padding: 5px 0; font-size: var(--fs-s); line-height: 1.35; } .khr + .khr { border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+.khr > span:first-child { flex: 1 1 0; min-width: min-content; }
+.khk { flex: 0 1 auto; min-width: 0; max-width: 76%; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px 0; }
+.khk kbd { position: relative; min-width: 24px; padding: 2px 7px; text-align: center; font: 600 11.5px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: var(--tx); background: var(--hover); border: 1px solid color-mix(in srgb, var(--mu) 45%, var(--line)); border-bottom-width: 3px; border-radius: 6px; }
+.khk kbd + kbd { margin-left: 15px; } .khk kbd + kbd::before { content: "/"; position: absolute; left: -11px; top: 2px; font-weight: 400; color: var(--mu); }
+.khl > .hint { column-span: all; padding: var(--sp5) 0; text-align: center; font-size: var(--fs-m); }
+:root[data-contrast=high] .kh { --line: var(--mu); }
+
+/* --- outil actif : pastille or pleine ; l'aimant, simple option, garde son etat discret --- */
+.tbar .btn.s.tool.on:not(#snapb) { background: var(--gold); border-color: var(--gold); color: var(--ink); font-weight: 700; box-shadow: 0 0 12px var(--glow); }
+#snapb.tool.on { border-color: transparent; } .tbar .tool.on::after { content: none; }
+/* mode lame : fin lisere or autour des pistes, curseur lame (pointe en haut a gauche) ; la couleur d'un curseur SVG ne peut pas etre un token */
+#mt.razor { outline: 1px solid var(--gold); }
+#mt.razor .blk, #mt.razor .blk :is(.rl, .rz) { cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='26' height='26'%3E%3Cpath d='M2 2v14l5 5 4-4zM12 18l-4 4 2 2 4-4z' fill='%23fff' stroke='%23000' stroke-width='1.3' stroke-linejoin='round'/%3E%3C/svg%3E") 2 2, crosshair; }
+/* Alt + glisser : copie en cours */
+#mt.dup, #mt.dup * { cursor: copy; }
+
+/* --- zone In/Out : voile leger qui laisse passer la souris ; seules les poignees, dans la regle, se saisissent --- */
+#mtr > .zone { --zc: var(--hex2); position: absolute; top: 0; bottom: 0; z-index: 2; pointer-events: none; background: linear-gradient(var(--zc) 2px, color-mix(in srgb, var(--zc) 14%, transparent) 2px 19px, color-mix(in srgb, var(--zc) 9%, transparent) 19px); }
+.zone > i { position: absolute; top: 0; bottom: 0; width: clamp(6px, 50%, 12px); pointer-events: none; }
+.zone > .zi { left: 0; border-left: 2px solid var(--zc); } .zone > .zo { right: 0; border-right: 2px solid var(--zc); }
+.zone > i::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 19px; pointer-events: auto; cursor: ew-resize; background: var(--zc); }
+.zone > .zi::before { clip-path: polygon(0 0, 100% 0, 0 100%); } .zone > .zo::before { clip-path: polygon(0 0, 100% 0, 100% 100%); }
+.zone > i:hover::before { background: var(--tx); }
+.zone[hidden] { display: none; }
+
+/* --- element a opacite < 100 % : jauge fine en bas du bloc, le libelle reste intact --- */
+.blk.op::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 3px; pointer-events: none; background: linear-gradient(90deg, var(--tx) calc(var(--op, 1) * 100%), color-mix(in srgb, var(--bg) 75%, transparent) 0); }
+
+/* --- vitesse de navette J / K / L --- */
+#shut { flex: none; display: inline-flex; align-items: center; padding: 2px 9px; border: 1px solid var(--hex); border-radius: 999px; background: color-mix(in srgb, var(--hex) 16%, var(--panel)); color: var(--tx); font-size: var(--fs-xs); font-weight: 600; line-height: 1.4; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#shut[hidden], .shut[hidden] { display: none; }
+
+/* --- infobulle : plusieurs touches possibles, texte au-dessus de 4,5:1 --- */
+#tip:has(kbd) { max-width: min(380px, calc(100vw - 12px)); }
+#tip kbd { display: inline-block; max-width: 100%; margin: 1px 0 1px 8px; padding: 1px 7px; line-height: 1.45; white-space: normal; background: color-mix(in srgb, var(--ac) 38%, transparent); border-color: var(--ac); }

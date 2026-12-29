@@ -103,7 +103,9 @@ pub struct AudioSpec {
 
 /// Video importee (meme, illustration, overlay) incrustee librement sur la timeline.
 #[derive(Deserialize)]
-pub struct OverlaySpec { pub path: String, pub src_in: f64, pub len: f64, pub at: f64, pub x: f64, pub y: f64, pub w: f64, pub vol: f64 }
+pub struct OverlaySpec { pub path: String, pub src_in: f64, pub len: f64, pub at: f64, pub x: f64, pub y: f64, pub w: f64, pub vol: f64,
+    /// Opacite 0..1 ; absente = 1 (aucun filtre ajoute).
+    #[serde(default = "full_op")] pub op: f64 }
 
 /// Effet de la piste « Effets » (temps = timeline de sortie) : punch, zin, zout, shake, flash, dip, vig, bars, mblur, glitch.
 /// `a` = intensite propre a l'effet (voir `fx_chain`).
@@ -111,7 +113,25 @@ pub struct OverlaySpec { pub path: String, pub src_in: f64, pub len: f64, pub at
 pub struct FxSpec { pub kind: String, pub s: f64, pub e: f64, pub a: f64 }
 
 #[derive(Deserialize)]
-pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, pub start: f64, pub end: f64 }
+pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, pub start: f64, pub end: f64, #[serde(default = "full_op")] pub op: f64 }
+
+fn full_op() -> f64 { 1.0 }
+/// Maillon d'opacite a la suite de `format=rgba` ; vide a 100 % (ou valeur invalide) : le graphe reste alors identique.
+fn op_filter(op: f64) -> String { if op < 0.999 { format!(",colorchannelmixer=aa={:.3}", op.max(0.0)) } else { String::new() } }
+
+/// Incrustation k (entree [idx:v]) posee sur [vl] -> [vo{k}].
+fn overlay_part(k: usize, idx: usize, vl: &str, o: &OverlaySpec, ow: f64, oh: f64) -> String {
+    let (cx, cy, at) = (o.x.clamp(0.0, 1.0) * ow, o.y.clamp(0.0, 1.0) * oh, o.at.max(0.0));
+    format!("[{idx}:v]setpts=PTS-STARTPTS+{at:.3}/TB,scale={:.0}:-2,format=rgba{}[ov{k}];\
+             [{vl}][ov{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:eof_action=pass:enable='between(t,{at:.3},{:.3})'[vo{k}]",
+            o.w.clamp(0.1, 1.0) * ow, op_filter(o.op), at + o.len)
+}
+/// Sticker k (image [idx:v]) pose sur [vl] -> [vs{k}].
+fn sticker_part(k: usize, idx: usize, vl: &str, st: &StickerSpec, ow: f64, oh: f64) -> String {
+    let (cx, cy) = (st.x.clamp(0.0, 1.0) * ow, st.y.clamp(0.0, 1.0) * oh);
+    format!("[{idx}:v]scale={:.0}:-1,format=rgba{}[st{k}];[{vl}][st{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:enable='between(t,{:.3},{:.3})'[vs{k}]",
+            st.w.clamp(40.0, ow), op_filter(st.op), st.start.max(0.0), st.end)
+}
 
 /// Overlay d'actions : icone telechargee depuis Data Dragon (liste blanche), et une "instance" par apparition.
 #[derive(Deserialize)]
@@ -513,12 +533,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
 
     // --- piste video secondaire : incrustations libres (placees sur la timeline de sortie) ---
     for (k, o) in spec.overlays.iter().enumerate() {
-        let idx = n + m + k;
-        let (cx, cy, at) = (o.x.clamp(0.0, 1.0) * ow, o.y.clamp(0.0, 1.0) * oh, o.at.max(0.0));
-        parts.push(format!(
-            "[{idx}:v]setpts=PTS-STARTPTS+{at:.3}/TB,scale={:.0}:-2,format=rgba[ov{k}];\
-             [{vl}][ov{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:eof_action=pass:enable='between(t,{at:.3},{:.3})'[vo{k}]",
-            o.w.clamp(0.1, 1.0) * ow, at + o.len));
+        parts.push(overlay_part(k, n + m + k, &vl, o, ow, oh));
         vl = format!("vo{k}");
     }
     // --- sous-titres et textes (ASS) ---
@@ -572,10 +587,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     // --- stickers ---
     for (k, st) in spec.stickers.iter().enumerate() {
         std::fs::write(tmp.join(format!("stk{k}.png")), &st.png).map_err(|e| e.to_string())?;
-        let (cx, cy) = (st.x.clamp(0.0, 1.0) * ow, st.y.clamp(0.0, 1.0) * oh);
-        parts.push(format!(
-            "[{}:v]scale={:.0}:-1,format=rgba[st{k}];[{vl}][st{k}]overlay=x={cx:.1}-w/2:y={cy:.1}-h/2:enable='between(t,{:.3},{:.3})'[vs{k}]",
-            n + m + oc + k, st.w.clamp(40.0, ow), st.start.max(0.0), st.end));
+        parts.push(sticker_part(k, n + m + oc + k, &vl, st, ow, oh));
         vl = format!("vs{k}");
     }
     parts.push(format!("[{vl}]format=yuv420p[v]"));
@@ -848,5 +860,17 @@ mod tests_rendu {
         assert_eq!(loud_chain(-14.0).unwrap(), "loudnorm=I=-14.0:TP=-1.5:LRA=11,aresample=48000");
         assert!(loud_chain(-99.0).unwrap().starts_with("loudnorm=I=-30.0") && loud_chain(-1.0).unwrap().starts_with("loudnorm=I=-8.0"));
         for v in [0.0, 3.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] { assert!(loud_chain(v).is_none(), "{v}"); }
+    }
+    #[test]
+    fn opacite_facultative() {   // sans opacite, le graphe est celui d'avant, au caractere pres
+        let o = |op: &str| -> OverlaySpec { serde_json::from_str(&format!(r#"{{"path":"a.mp4","src_in":0,"len":2,"at":1.5,"x":0.5,"y":0.25,"w":0.6,"vol":1{op}}}"#)).unwrap() };
+        let base = "[3:v]setpts=PTS-STARTPTS+1.500/TB,scale=648:-2,format=rgba[ov0];[sv0][ov0]overlay=x=540.0-w/2:y=480.0-h/2:eof_action=pass:enable='between(t,1.500,3.500)'[vo0]";
+        for op in ["", ",\"op\":1", ",\"op\":7"] { assert_eq!(overlay_part(0, 3, "sv0", &o(op), 1080.0, 1920.0), base); }
+        assert_eq!(overlay_part(0, 3, "sv0", &o(",\"op\":0.35"), 1080.0, 1920.0), base.replace("format=rgba", "format=rgba,colorchannelmixer=aa=0.350"));
+        let s = |op: &str| -> StickerSpec { serde_json::from_str(&format!(r#"{{"png":[],"x":0.5,"y":0.5,"w":260,"start":0,"end":3{op}}}"#)).unwrap() };
+        let base = "[4:v]scale=260:-1,format=rgba[st1];[vo0][st1]overlay=x=540.0-w/2:y=960.0-h/2:enable='between(t,0.000,3.000)'[vs1]";
+        assert_eq!(sticker_part(1, 4, "vo0", &s(""), 1080.0, 1920.0), base);
+        assert_eq!(sticker_part(1, 4, "vo0", &s(",\"op\":0"), 1080.0, 1920.0), base.replace("format=rgba", "format=rgba,colorchannelmixer=aa=0.000"));
+        assert_eq!((op_filter(f64::NAN), op_filter(-3.0)), (String::new(), ",colorchannelmixer=aa=0.000".into()));
     }
 }

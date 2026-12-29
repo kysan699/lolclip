@@ -20,10 +20,12 @@ Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 - Types de la recette d'automatisation : `AutoRecipe`, `Look`, `Fallback` (`montage.ts`), `PresetsHost`, `Source` (`presetspage.ts`)
 - Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache), `src/renderqueue.ts` (file d'export)
 - Données et commandes : `src-tauri/src/models.rs`, `src-tauri/src/media.rs`, `src-tauri/src/main.rs`
+- Raccourcis : `src/shortcuts.ts` (registre central, seule source des touches), `src/cmd.ts` (exécution), `src/keyhelp.ts` (aide)
 - Modules communs : `src/clipplan.ts`, `labels.ts`, `prefs.ts`, `jobs.ts`, `cmd.ts`
 - Tout le reste non attribué (enregistrement, bibliothèque, réglages, `main.ts` hors zone lecteur, configuration, `.github/`)
 
 ## Règles communes
+- Aucune touche codée en dur : ajouter une ligne dans `shortcuts.ts`, puis brancher l'action avec `bindKeys`.
 - Tests : `npm test` (dossier `src/tests/`) et `cargo test` dans `src-tauri/`.
 - Si un même preset donne un montage différent sur un même clip, augmenter `PIPELINE_VERSION` (`autoassemble.ts`).
 - Tous les agents respectent les tokens et composants définis par `da`.

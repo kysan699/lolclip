@@ -15,7 +15,7 @@ Demarrer avec Windows : Reglages > Application > « Demarrer avec Windows » (l'
 
 Reglages (menu Reglages de l'app) : qualite video, source audio (jeu seul / audio du PC), zone capturee
 (fenetre du jeu / ecran entier), couleurs (exactes / rapide GPU). Actifs des la prochaine partie.
-Lecteur : Espace lecture, fleches +-5 s, J L +-10 s, "," et ";" image par image, haut/bas volume,
+Lecteur : Espace lecture, fleches +-5 s, J K L lecture arriere / pause / avant, "," et ";" image par image, haut/bas volume,
 M muet, F plein ecran, N / B moment suivant / precedent, I / O / E pour creer un clip.
 
 
@@ -68,7 +68,7 @@ clic sur un élément = ses réglages s'ouvrent. Scinder = Ctrl+K.
 === Timeline : clic droit, multi-sélection, longs montages ===
 Clic droit sur un clip : Couper à la tête de lecture, Dupliquer, Désactiver / Activer, Supprimer, Supprimer en décalant.
 Clic droit dans le vide d'une piste : couper tout, placer la tête de lecture, magnétisme, zoom, verrou de piste.
-Maj / Ctrl + clic = sélection multiple. Raccourcis : Ctrl+K couper, Ctrl+D dupliquer, Maj+E activer/désactiver, Suppr, Maj+Suppr (ripple).
+Maj / Ctrl + clic = sélection multiple. Raccourcis : Ctrl+K couper, Ctrl+Maj+D dupliquer, Maj+E activer/désactiver, Suppr, Maj+Suppr (ripple).
 Un clip désactivé garde sa durée : image noire et silence (aperçu et export). Zoom ancré sous la souris (Ctrl / Alt + molette).
 
 === Confort d'édition : aimantation, annuler / rétablir, raccourcis ===
@@ -76,8 +76,8 @@ Aimantation (S) : seuil réglable en pixels dans la barre de la timeline ; maint
 Elle s'applique aux éléments, aux actions ET à la tête de lecture (bords des clips, autres éléments).
 Annuler / Rétablir : Ctrl+Z, Ctrl+Y ou Ctrl+Maj+Z, ou les boutons de la barre (50 étapes). Couvre coupes, suppressions, duplications,
 déplacements, rognages, activation / désactivation, effets, médias importés et retouches d'actions.
-Raccourcis : Espace lecture, C ou Ctrl+K couper, Maj+C outil Rasoir, V sélection, Suppr / Retour arrière supprimer, Maj+Suppr supprimer en décalant,
-Ctrl+D dupliquer, Maj+E activer / désactiver, S aimantation, + / - zoom de la timeline. Aucun raccourci pendant une saisie dans un champ.
+Raccourcis : Espace lecture, Ctrl+K couper, C outil Lame, V sélection, Suppr / Retour arrière supprimer, Maj+Suppr supprimer en décalant,
+Ctrl+Maj+D dupliquer, Maj+E activer / désactiver, S aimantation, + / - zoom de la timeline. Aucun raccourci pendant une saisie dans un champ.
 
 TRANSITIONS (étape 3)
 - Clic droit sur une séquence (ou sur le badge jaune ⇄ à la coupe) : choisir Fondu enchaîné, Fondu au noir (Dip to Black) ou Glissement ← → ↑ ↓,
@@ -159,7 +159,7 @@ PALETTE DE COMMANDES ET RACCOURCIS
   de l'éditeur (dont tous les presets d'effets) et de l'application, et affiche leur raccourci.
 - « ? » : la liste des raccourcis est maintenant lue dans le code (elle ne peut plus être fausse) et dépend de la page ouverte.
 - Lecteur : Ctrl+← / Ctrl+→ = ±30 s ; Maj+E = créer et éditer. Les combinaisons Ctrl / Alt + lettre ne déclenchent plus les raccourcis du lecteur.
-- Éditeur (en plus des raccourcis existants) : Début / Fin = début / fin du montage, ↑ / ↓ = coupe précédente / suivante, K = lecture, J / L = ∓5 s,
+- Éditeur (en plus des raccourcis existants) : Début / Fin = début / fin du montage, ↑ / ↓ = coupe précédente / suivante, K = lecture, J / L = lecture arrière / avant,
   Maj+← / → = une image (comme dans le Replay), Ctrl+← / → = 5 s, Maj+Z = tout voir, Échap = désélectionner, Ctrl+S = enregistrer une version, Ctrl+E = exporter.
 - Alt+1 à 4 fonctionne enfin sur clavier AZERTY (la touche physique est utilisée).
 - Les flèches d'un séparateur sélectionné ne déplacent plus aussi la lecture.
@@ -370,7 +370,7 @@ CE QUI A CHANGE
 ======================================================================
 - Parties enregistrees avec cette version : chaque appui sur ta touche d'auto-attaque (C en AZERTY) pose une epee « AA ».
   Touche martelee : une seule epee par attaque possible, d'apres ta vitesse d'attaque.
-- Anciennes parties et videos importees (touche non enregistree) : pose les epees toi-meme avec X, meme pendant la lecture,
+- Anciennes parties et videos importees (touche non enregistree) : pose les epees toi-meme avec A, meme pendant la lecture,
   ou clic droit sur la piste Actions > « Ajouter une auto-attaque ici ». Suppr efface, Ctrl+Z annule.
 - Limite : l'app voit l'appui, pas le coup. Une attaque lancee au clic droit n'est pas comptee.
 
@@ -384,3 +384,16 @@ CE QUI A CHANGE
 - Un montage identique deja exporte est reutilise au lieu d'etre recalcule.
 - Dans un preset, « 12 - Automatisation » : que faire sans moment fort, rendu couleur, volume normalise, sous-titres des moments.
 - Limites : les sous-titres affichent le nom des moments (« Double kill »), pas la parole ; pas de fichiers LUT (.cube) ; un export a la fois.
+
+======================================================================
+ V9 : RACCOURCIS FACON PREMIERE PRO
+======================================================================
+La liste complete, avec recherche : touche « ? » (ou Reglages > Raccourcis clavier).
+- Outils : V selection, C lame, S aimant, Ctrl+K couper la selection, Ctrl+Maj+K couper toutes les pistes.
+- Zone : I debut, O fin, X = la selection, Alt+X effacer, Ctrl+Suppr vider (noir), Alt+Suppr extraire et refermer.
+- Montage : Ctrl+C / X / V, Q et W = retirer avant / apres la tete de lecture, Alt+fleches = decaler l'element d'une image (Alt+Maj : 5),
+  Alt+glisser = dupliquer, Maj+Suppr = supprimer et refermer.
+- Texte, sticker ou incrustation selectionne : Alt+haut / bas = taille, Alt+Maj+haut / bas = opacite par 5 %.
+- Lecture : Espace, J K L (appuie encore pour 2x puis 4x), fleches = 1 image, Maj = 5 images, Ctrl = 5 s.
+TOUCHES QUI ONT CHANGE dans l'editeur : auto-attaque = A (avant X) ; C = outil lame (avant : coupe directe) ; Ctrl+D = deselectionner
+(avant : dupliquer) ; I / O = zone (avant : rogner) ; fleches = 1 image (avant 1 s). Dans le lecteur : J / L = navette (avant 10 s).

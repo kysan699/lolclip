@@ -14,7 +14,10 @@ import { label } from "./labels";
 import { prefs, savePrefs, resetPrefs, loadPrefs, applyPrefs, setSize, defaults, NAVS, PANELS, SIZE_BOUNDS } from "./prefs";
 import { mountShare, copyWithFeedback, linkFor } from "./share";
 import { notify, jobStart, jobUpdate, jobEnd, jobRunning, bindActivity, openActivity, ACTIVITY_BTN, type Level, type NoteAct } from "./jobs";
-import { registerCmds, unregisterCmds, allCmds, wirePalette, type Cmd } from "./cmd";
+import { openKeyHelp } from "./keyhelp";
+import { eventCombo, registerCmds, runKey, unregisterCmds, wirePalette, type Cmd } from "./cmd";
+import { bindKeys, combosOf, keyText, REPLAY_KEYS, shortcut, withKeys } from "./shortcuts";
+import { Shuttle } from "./shuttle";
 import { ROLL_MODES, MAX_ROLL, rollFor, spanOf, mergeSpans, bestEvent, clipName, type RollMode, type Roll } from "./clipplan";
 import { type View, zoomView, panView, centerView, outsideCore, fitView, scrubTime, snapTo, snapThreshold, rulerTicks, rulerLabel, groupMarks, timeAt, fracOf, viewLen } from "./scrub";
 import { pickGames, pickClips, matches, bytes, GAME_FILTERS, GAME_SORTS, CLIP_KINDS, CLIP_SORTS, type GameFilter, type GameSort, type ClipKind, type ClipSort } from "./listing";
@@ -100,6 +103,7 @@ bindActivity();
 
 /** Detache le lecteur : ses rappels ne doivent plus toucher au DOM une fois la page remplacee (sinon TypeError sur un element disparu). */
 function detachPlayer() {
+  shut?.dispose(); shut = null;
   if (!v) return;
   v.onplay = v.onpause = v.onseeked = v.onloadedmetadata = v.ontimeupdate = v.onwaiting = v.onloadstart = v.oncanplay = v.onplaying = v.onerror = v.onclick = v.ondblclick = null;
   v.pause(); v.removeAttribute("src"); v.load();
@@ -312,6 +316,34 @@ let queue: QItem[] = [], mvOff = 0, mvLen = 0;   // file de clips a creer en une
 const parseT = (s: string) => { const p = s.trim().replace(",", ".").split(":"); if (!p.length || p.length > 3 || p.some(x => x === "" || !/^\d+(\.\d+)?$/.test(x))) return null; return p.reduce((acc, x) => acc * 60 + Number(x), 0); };
 let previewing = false, dragging = false, dragMode: "" | "scrub" | "in" | "out" | "move" = "", pend: number | null = null;
 let precise = localStorage.getItem("precise") === "1", loopPrev = localStorage.getItem("loop") !== "0";
+/** Navette J / K / L du lecteur ouvert (null hors du lecteur). */
+let shut: Shuttle | null = null;
+const shutText = (r: number) => `${r < 0 ? "◀◀" : "▶▶"} ${Math.abs(r)}×`;
+/** Navette d'une balise video. Un seul seek a la fois : pendant qu'une image se cherche, seule la derniere position demandee est gardee.
+ *  `speed` : vitesse normale, rendue a l'arret (la navette ne change jamais durablement la vitesse choisie). */
+function videoShuttle(el: HTMLVideoElement, end: () => number, speed: () => number, show?: (r: number) => void): Shuttle {
+  let want: number | null = null, asked = 0;
+  const put = () => { if (want !== null && !el.seeking) { asked = want; want = null; el.currentTime = asked; } };
+  const s: Shuttle = new Shuttle({
+    time: () => el.currentTime, end, seek: t => { want = t; put(); }, playing: () => !el.paused,
+    play: r => { want = null; el.playbackRate = r; void el.play().catch(() => { /* interrompue : la navette le voit d'elle-meme */ }); },
+    pause: () => { want = null; el.pause(); }, onRate: r => { if (r <= 0) el.playbackRate = speed(); show?.(r); },
+  });
+  el.addEventListener("seeked", put);
+  el.addEventListener("seeking", () => { if (s.rate < 0 && Math.abs(el.currentTime - asked) > 0.05) s.stop(); });   // deplacee par ailleurs (barre native) : la navette rend la main
+  return s;
+}
+/** Avant toute recherche manuelle : arrete la navette. La lecture normale, elle, continue. */
+function stopShut() { if (shut && (v.paused || (shut.rate !== 0 && shut.rate !== 1))) shut.stop(); }
+/** J / L : l'apercu en boucle s'arrete, la navette prend la main. */
+function shuttle(d: 1 | -1) { if (dragging) return; previewing = false; shut?.press(d); }
+/** Vitesse choisie dans la barre (ou la palette). Une navette en avant redevient une lecture normale a cette vitesse. */
+function setSpeed(x: number) {
+  const e = document.querySelector<HTMLSelectElement>("#spd"), on = !!shut && shut.rate > 0; if (e) e.value = String(x);
+  if (shut?.rate) shut.stop();
+  v.playbackRate = x; if (on) playNow();
+}
+const playNow = () => { v.playbackRate = Number(document.querySelector<HTMLSelectElement>("#spd")?.value) || 1; void v.play().catch(() => { /* l'erreur de lecture s'affiche sur la video */ }); };
 const px = (t: number) => (t - vw.a) / Math.max(0.001, vw.b - vw.a);
 const fmtp = (t: number) => { const c = Math.round(Math.max(0, t) * 100); return `${Math.floor(c / 6000)}:${String(Math.floor((c % 6000) / 100)).padStart(2, "0")}.${String(c % 100).padStart(2, "0")}`; };
 
@@ -336,6 +368,13 @@ function loupeUi(t: number) {
 }
 const schedLoupe = () => { if (!loupeQ) loupeQ = requestAnimationFrame(() => { loupeQ = 0; drawLoupe(); }); };
 
+/** Touche(s) d'une commande, lues dans le registre des raccourcis. */
+const key = (id: string) => keyText(shortcut(id)?.keys ?? "");
+const placeBoth = (verb = "place") => `${verb} ${withKeys("r.in", "un début")} et ${withKeys("r.out", "une fin")}`;
+const HELP = () => [`${key("r.play")} lecture / pause`, `${key("r.j")} / ${key("r.l")} lecture arrière / avant (encore : 2×, 4×)`, `${key("r.b5")} ${key("r.f5")} ±5 s`, `${key("r.b30")} ${key("r.f30")} ±30 s`,
+  `${key("r.fb")} et ${key("r.ff")} image par image`, `${key("r.in")} / ${key("r.out")} début / fin`, `${key("r.prev")} aperçu`, `${key("r.exp")} créer`, `${key("r.exped")} créer et éditer`,
+  `${key("r.nx")} / ${key("r.pv")} moment suivant / précédent`, `${key("r.vu")} ${key("r.vd")} volume`, `${key("r.fs")} plein écran`, `${key("a.pal")} toutes les commandes`].join(" · ");
+
 function openGame(g: Game) {
   FPS = g.fps && g.fps > 0 ? g.fps : 60;
   cur = g; tIn = tOut = null; previewing = false; queue = []; vw = { a: 0, b: g.duration || 1 }; uiTxt = uiW = uiL = uiP = ""; lv = centerView(0, loupeLen, g.duration || 1);
@@ -344,7 +383,7 @@ function openGame(g: Game) {
     <div class="trow"><b>${name}</b><input class="tv tvi" id="t${w}" type="text" inputmode="decimal" placeholder="—" aria-label="${name} (m:ss.cc)" title="Tape une heure (1:23.5) puis Entrée">
       <button class="btn s" data-n="${w}:-1">−1 s</button><button class="btn s" data-n="${w}:-f">−1 img</button>
       <button class="btn s" data-n="${w}:f">+1 img</button><button class="btn s" data-n="${w}:1">+1 s</button>
-      <span class="sp"></span><button class="btn s" id="go${w}">Aller au point</button><button class="btn s" id="set${w}">Définir ici (${w === "in" ? "I" : "O"})</button></div>`;
+      <span class="sp"></span><button class="btn s" id="go${w}">Aller au point</button><button class="btn s" id="set${w}">${withKeys("r." + w, "Définir ici")}</button></div>`;
   pg.innerHTML = `
     <button class="back" id="back">← Retour aux parties</button>
     <div class="head">${avatar(g, "sm")}<h1 title="Double-clic pour renommer">${esc(gname(g))}</h1>
@@ -355,7 +394,7 @@ function openGame(g: Game) {
         <div class="pc" id="pc">
           <div class="vwrap">
             <video id="v" preload="auto"></video>
-            <button class="bigplay" id="bigplay" title="Lecture (Espace)" aria-label="Lecture"></button>
+            <button class="bigplay" id="bigplay" title="${withKeys("r.play", "Lecture")}" aria-label="Lecture"></button>
             <div class="vload" id="vload" hidden><i></i><span>Chargement…</span></div>
             <div class="verr" id="verr" hidden><b>Lecture impossible</b><span id="verrt"></span><button class="btn pri" id="vretry">Réessayer</button></div>
           </div>
@@ -366,33 +405,33 @@ function openGame(g: Game) {
             <div class="lp" id="lp"${loupeOn ? "" : " hidden"}>
               <div class="lpb"><b>Vue précise</b><span id="lptime">0:00.00</span><span class="sp"></span>
                 <select id="lpw" title="Largeur de la vue précise (molette dessus pour changer)" aria-label="Largeur de la vue précise">${LP_SIZES.map(n => `<option value="${n}"${n === loupeLen ? " selected" : ""}>± ${n / 2} s</option>`).join("")}</select>
-                <button class="ib2" id="lpx" title="Masquer la vue précise (V)" aria-label="Masquer la vue précise">✕</button></div>
+                <button class="ib2" id="lpx" title="${withKeys("r.lp", "Masquer la vue précise")}" aria-label="Masquer la vue précise">✕</button></div>
               <div id="lpl" role="group" aria-label="Vue précise : clique ou glisse pour viser l'image exacte"><div id="ltrim"><span class="th l" title="Début du clip"></span><span class="tmv" title="Glisse pour déplacer toute la sélection"></span><span class="th r" title="Fin du clip"></span></div><div id="lrul"></div><div id="lmk"></div><div id="lph"><i></i></div><div id="lhov" hidden></div></div>
             </div>
             <div class="crow">
-              <button class="ib" id="play" title="Lecture / Pause (Espace)" aria-label="Lecture / Pause"></button>
-              <button class="ib" id="b5" title="Reculer de 5 s (←)" aria-label="Reculer de 5 secondes">${I.b5}</button>
-              <button class="ib" id="bk" title="Image précédente (Maj+←)" aria-label="Image précédente">${I.bk}</button>
-              <button class="ib" id="fw" title="Image suivante (Maj+→)" aria-label="Image suivante">${I.fw}</button>
-              <button class="ib" id="f5" title="Avancer de 5 s (→)" aria-label="Avancer de 5 secondes">${I.f5}</button>
-              <span id="time">0:00 / ${fmt(g.duration)}</span><span class="sp"></span>
+              <button class="ib" id="play" title="${withKeys("r.play", "Lecture / Pause")} · ${withKeys("r.j", "arrière")} · ${withKeys("r.l", "avant")}" aria-label="Lecture / Pause"></button>
+              <button class="ib" id="b5" title="${withKeys("r.b5", "Reculer de 5 s")}" aria-label="Reculer de 5 secondes">${I.b5}</button>
+              <button class="ib" id="bk" title="${withKeys("r.fb", "Image précédente")}" aria-label="Image précédente">${I.bk}</button>
+              <button class="ib" id="fw" title="${withKeys("r.ff", "Image suivante")}" aria-label="Image suivante">${I.fw}</button>
+              <button class="ib" id="f5" title="${withKeys("r.f5", "Avancer de 5 s")}" aria-label="Avancer de 5 secondes">${I.f5}</button>
+              <span id="time">0:00 / ${fmt(g.duration)}</span><span id="shut" class="mu" title="Navette : ${withKeys("r.play", "arrêter")}" hidden></span><span class="sp"></span>
               <select id="spd" title="Vitesse de lecture" aria-label="Vitesse">${SPEEDS.map(x => `<option value="${x}"${x === 1 ? " selected" : ""}>${x}×</option>`).join("")}</select>
-              <button class="ib" id="mute" title="Muet (M)" aria-label="Muet"></button>
+              <button class="ib" id="mute" title="${withKeys("r.mute", "Muet")}" aria-label="Muet"></button>
               <input id="vol" type="range" min="0" max="1" step="0.01" aria-label="Volume">
-              <button class="ib" id="fs" title="Plein écran (F)" aria-label="Plein écran">${I.fs}</button>
+              <button class="ib" id="fs" title="${withKeys("r.fs", "Plein écran")}" aria-label="Plein écran">${I.fs}</button>
             </div>
             <div class="crow cclip">
-              <button class="btn s" id="ci" title="Début du clip ici (I)">Début (I)</button><button class="btn s" id="co" title="Fin du clip ici (O)">Fin (O)</button>
-              <span id="csel" class="mu">Pas de sélection : place un début (I) et une fin (O)</span><span class="sp"></span>
+              <button class="btn s" id="ci" title="${withKeys("r.in", "Début du clip ici")}">${withKeys("r.in", "Début")}</button><button class="btn s" id="co" title="${withKeys("r.out", "Fin du clip ici")}">${withKeys("r.out", "Fin")}</button>
+              <span id="csel" class="mu">Pas de sélection : ${placeBoth()}</span><span class="sp"></span>
               <div class="seg" title="Rapide : instantané, coupe sur image-clé (~0,5 s). Précis : ré-encodage, coupe à l'image près."><button data-pm="0">Rapide</button><button data-pm="1">Précis</button></div>
-              <button class="btn s" id="cprev" title="Aperçu de la sélection (P)">Aperçu</button><button class="btn pri s" id="cexp" title="Créer le clip (E)">Créer le clip</button>
+              <button class="btn s" id="cprev" title="${withKeys("r.prev", "Aperçu de la sélection")}">Aperçu</button><button class="btn pri s" id="cexp" title="${withKeys("r.exp", "Créer le clip")}">Créer le clip</button>
             </div>
           </div>
         </div>
         <div class="zrow"><span class="mu">Zoom de la timeline</span>
           <button class="btn s" id="zout">−</button><button class="btn s" id="zin">+</button>
           <button class="btn s" id="zall">Tout</button><button class="btn s" id="zsel">Sur le clip</button>
-          <button class="btn s${loupeOn ? " on" : ""}" id="lpon" title="Vue précise sous la barre (V) : une loupe autour du curseur pour viser l'image exacte">Vue précise</button>
+          <button class="btn s${loupeOn ? " on" : ""}" id="lpon" title="${withKeys("r.lp", "Vue précise sous la barre")} : une loupe autour du curseur pour viser l'image exacte">Vue précise</button>
           <button class="btn s${magnet ? " on" : ""}" id="mag" title="Aimant : le curseur se cale sur les moments forts et les points début / fin. Désactivé par défaut. Alt inverse temporairement.">Aimant</button>
           <span class="sp"></span><div class="ctrl" style="margin:0">${CHIPS.map(([c, l]) => `<button class="chip ${shown.has(c) ? "on" : ""}" data-c="${c}">${l}</button>`).join("")}</div></div>
         <div class="trim">
@@ -402,16 +441,16 @@ function openGame(g: Game) {
             <span class="sp"></span><button class="btn s" id="evp" title="Moment fort précédent">‹ Moment</button><button class="btn s" id="evn" title="Moment fort suivant">Moment ›</button></div>
           <div class="trow"><span>Durée <b id="tdur" class="tv">—</b></span><span class="sp"></span>
             <label class="chk"><input type="checkbox" id="loopc"> Boucle</label>
-            <button class="btn" id="prev">Aperçu (P)</button>
+            <button class="btn" id="prev">${withKeys("r.prev", "Aperçu")}</button>
             <div class="seg" title="Rapide : instantané, coupe sur image-clé (~0,5 s). Précis : ré-encodage, coupe à l'image près.">
               <button data-pm="0">Rapide</button><button data-pm="1">Précis</button></div>
             <button class="btn" id="vert">Éditeur 9:16</button>
-            <button class="btn" id="qadd" title="Ajoute la sélection à la file (Q) pour créer plusieurs clips d'un coup">＋ File</button>
+            <button class="btn" id="qadd" title="${withKeys("r.q", "Ajoute la sélection à la file")} pour créer plusieurs clips d'un coup">＋ File</button>
             <button class="btn pri" id="export">Créer le clip</button>
-            <button class="btn" id="expedit" title="Crée le clip puis l'ouvre directement dans l'éditeur (Maj+E)">Créer et éditer</button></div>
+            <button class="btn" id="expedit" title="Crée le clip puis l'ouvre directement dans l'éditeur (${key("r.exped")})">Créer et éditer</button></div>
           <div id="queue"></div>
         </div>
-        <p class="hint">Clique ou glisse sur la barre : elle est libre (les moments forts sont dans la rangée du dessus) · Maj en glissant = précis ÷10 · molette = zoom · Maj+molette = défiler · « Vue précise » = loupe à l'image près · glisse les poignées bleues · I / O début / fin · P aperçu · E créer · Espace lecture · ← → ±5 s · Maj+← → image par image · ↑ ↓ volume · F plein écran · N B moment suivant / précédent · Maj+E créer et éditer · Ctrl+← → ±30 s · Ctrl+Maj+P toutes les commandes</p>
+        <p class="hint">Clique ou glisse sur la barre : elle est libre (les moments forts sont dans la rangée du dessus) · Maj en glissant = précis ÷10 · molette = zoom · Maj+molette = défiler · « Vue précise » = loupe à l'image près · glisse les poignées bleues · ${HELP()}</p>
       </section>
       <div class="spl x" id="evspl" role="separator" aria-orientation="vertical" tabindex="0" title="Glisse (ou flèches) pour redimensionner · double-clic : taille par défaut"></div>
       <aside class="evs" id="evs"></aside>
@@ -449,7 +488,8 @@ function openGame(g: Game) {
   const pc = $("#pc"), tl = $("#tl"), vol = $<HTMLInputElement>("#vol"), spd = $<HTMLSelectElement>("#spd");
 
   /* lecture + apercu de la selection */
-  const icon = () => { $("#play").innerHTML = v.paused ? I.play : I.pause; $("#bigplay").innerHTML = I.play; $("#bigplay").classList.toggle("show", v.paused && $("#verr").hidden); };
+  const spin = () => !v.paused || !!shut?.rate;   // lecture, ou navette (en arriere, la video est en pause)
+  const icon = () => { $("#play").innerHTML = spin() ? I.pause : I.play; $("#bigplay").innerHTML = I.play; $("#bigplay").classList.toggle("show", !spin() && $("#verr").hidden); };
   const setLoad = (on: boolean) => { $("#vload").hidden = !on; };
   const showErr = (msg: string) => { $("#verrt").textContent = msg; $("#verr").hidden = false; setLoad(false); icon(); };
   v.onwaiting = v.onloadstart = () => { if (!v.paused || v.readyState < 2) setLoad(true); };
@@ -466,8 +506,12 @@ function openGame(g: Game) {
     raf = v.paused ? 0 : requestAnimationFrame(loop);
   };
   v.onplay = () => { icon(); cancelAnimationFrame(raf); raf = requestAnimationFrame(loop); };
-  v.onpause = () => { icon(); ui(); if (!dragging) previewing = false; };
-  v.onseeked = v.onloadedmetadata = v.ontimeupdate = () => { if (!dragging) ui(); };
+  v.onpause = () => { icon(); ui(); if (!dragging && v.paused) previewing = false; };   // deja relancee (navette arretee par l'apercu) : l'apercu continue
+  v.onseeked = v.onloadedmetadata = v.ontimeupdate = () => { if (!dragging) { ui(); if (shut?.rate) follow(); } };
+  shut?.dispose();
+  shut = videoShuttle(v, () => v.duration || dur(), () => Number(spd.value) || 1, r => {
+    const el = $("#shut"); el.hidden = !r || (r === 1 && spd.value === "1"); el.textContent = r ? shutText(r) : ""; icon();
+  });
   icon();
   $("#play").onclick = togglePlay; $("#bigplay").onclick = togglePlay; v.onclick = togglePlay;
   $("#b5").onclick = () => skip(-5); $("#f5").onclick = () => skip(5); v.ondblclick = toggleFs; $("#fs").onclick = toggleFs;
@@ -477,7 +521,7 @@ function openGame(g: Game) {
   vol.oninput = () => { volume = Number(vol.value); muted = false; save(); applyVolume(); };
   vol.onchange = () => vol.blur();
   $("#mute").onclick = toggleMute; applyVolume();
-  spd.onchange = () => { v.playbackRate = Number(spd.value); spd.blur(); };
+  spd.onchange = () => { setSpeed(Number(spd.value)); spd.blur(); };
 
   /* timeline : glisse libre (aucun repere ne bloque la barre), poignees debut / fin, zoom et defilement, vue de precision */
   const geom = (el: HTMLElement) => {   // position et largeur utiles de la voie, en pixels ecran (robuste au zoom d'interface)
@@ -527,7 +571,7 @@ function openGame(g: Game) {
     el.onpointerdown = e => {
       if (e.button !== 0) return;
       const tg = e.target as HTMLElement;
-      dragging = true; previewing = false; dragLane = ln; lastPE = e;
+      dragging = true; previewing = false; stopShut(); dragLane = ln; lastPE = e;
       dragMode = tg.classList.contains("th") ? (tg.classList.contains("l") ? "in" : "out") : tg.classList.contains("tmv") && tIn !== null && tOut !== null ? "move" : "scrub";
       const t0 = tAtXIn(ln, e.clientX);
       if (dragMode === "move") { mvOff = t0 - tIn!; mvLen = tOut! - tIn!; } else if (dragMode === "in") mvOff = t0 - (tIn ?? 0); else if (dragMode === "out") mvOff = t0 - (tOut ?? dur());
@@ -587,8 +631,8 @@ function openGame(g: Game) {
   }));
   $("#setin").onclick = setIn; $("#setout").onclick = setOut;
   $("#ci").onclick = setIn; $("#co").onclick = setOut; $("#cprev").onclick = startPreview; $("#cexp").onclick = () => void doExport();
-  $("#goin").onclick = () => { if (tIn !== null) { v.pause(); v.currentTime = tIn; } };
-  $("#goout").onclick = () => { if (tOut !== null) { v.pause(); v.currentTime = Math.max(0, tOut - 1 / FPS); } };
+  $("#goin").onclick = () => { if (tIn !== null) { stopShut(); v.pause(); v.currentTime = tIn; } };
+  $("#goout").onclick = () => { if (tOut !== null) { stopShut(); v.pause(); v.currentTime = Math.max(0, tOut - 1 / FPS); } };
   $("#prev").onclick = startPreview;
   const lc = $<HTMLInputElement>("#loopc"); lc.checked = loopPrev;
   lc.onchange = () => { loopPrev = lc.checked; localStorage.setItem("loop", loopPrev ? "1" : "0"); };
@@ -605,7 +649,7 @@ function openGame(g: Game) {
     const f = $<HTMLInputElement>("#t" + w);
     f.onkeydown = e => { e.stopPropagation(); if (e.key === "Enter") f.blur(); else if (e.key === "Escape") { f.value = ""; f.blur(); } };
     f.onchange = () => { const t = parseT(f.value); if (t === null) { toast("Heure illisible : essaie 1:23.5"); drawTrim(); return; }
-      v.pause(); previewing = false; if (w === "in") { tIn = clamp(t, 0, (tOut ?? dur()) - 0.05); v.currentTime = tIn; } else { tOut = clamp(t, (tIn ?? 0) + 0.05, dur()); v.currentTime = Math.max(0, tOut - 1 / FPS); } drawTrim(); };
+      stopShut(); v.pause(); previewing = false; if (w === "in") { tIn = clamp(t, 0, (tOut ?? dur()) - 0.05); v.currentTime = tIn; } else { tOut = clamp(t, (tIn ?? 0) + 0.05, dur()); v.currentTime = Math.max(0, tOut - 1 / FPS); } drawTrim(); };
     f.onblur = () => drawTrim();
   });
   drawQueue();
@@ -630,16 +674,16 @@ function applyVolume() {
   if (m) m.innerHTML = v.muted ? I.mute : I.vol;
 }
 /** Saut en secondes, borne a la video. */
-function skip(d: number) { v.currentTime = clamp(v.currentTime + d, 0, dur()); }
-function togglePlay() { v.paused ? v.play() : v.pause(); }
+function skip(d: number) { stopShut(); v.currentTime = clamp(v.currentTime + d, 0, dur()); }
+function togglePlay() { if (shut?.rate) shut.stop(); else if (v.paused) playNow(); else v.pause(); }
 function toggleMute() { muted = !muted; save(); applyVolume(); }
 function toggleFs() { const pc = $("#pc"); document.fullscreenElement ? document.exitFullscreen() : pc.requestFullscreen(); }
-function step(n: number) { v.pause(); v.currentTime = clamp(v.currentTime + n / FPS, 0, dur()); }
-function seekBy(d: number) { v.currentTime = clamp(v.currentTime + d, 0, dur()); }
+function step(n: number) { stopShut(); v.pause(); v.currentTime = clamp(v.currentTime + n / FPS, 0, dur()); }
+function seekBy(d: number) { stopShut(); v.currentTime = clamp(v.currentTime + d, 0, dur()); }
 function jump(dir: 1 | -1) {
   const evs = visible(), t = v.currentTime;
   const e = dir === 1 ? evs.find(x => x.video_time - 3 > t + 0.5) : [...evs].reverse().find(x => x.video_time - 3 < t - 1.5);
-  if (e) v.currentTime = Math.max(0, e.video_time - 3);
+  if (e) { stopShut(); v.currentTime = Math.max(0, e.video_time - 3); }
 }
 
 /* zoom de la timeline */
@@ -649,16 +693,17 @@ function zoomSel() {
   vw = fitView(tIn, tOut, dur(), 1); redraw();
 }
 function follow() {
-  if (v.paused || vw.b - vw.a >= dur() - 0.01) return;
-  const t = v.currentTime;
-  if (t < vw.a || t > vw.b) { vw = panView({ a: t - viewLen(vw) * 0.15, b: t - viewLen(vw) * 0.15 + viewLen(vw) }, 0, dur()); redraw(); }
+  const back = !!shut && shut.rate < 0;
+  if ((v.paused && !back) || vw.b - vw.a >= dur() - 0.01) return;
+  const t = v.currentTime, l = viewLen(vw), a = t - l * (back ? 0.85 : 0.15);   // en arriere, la place libre est laissee a gauche
+  if (t < vw.a || t > vw.b) { vw = panView({ a, b: a + l }, 0, dur()); redraw(); }
 }
 
 /* points d'entree / sortie */
 function setIn() { tIn = v.currentTime; if (tOut !== null && tOut <= tIn) tOut = null; drawTrim(); }
 function setOut() { tOut = v.currentTime; if (tIn !== null && tIn >= tOut) tIn = null; drawTrim(); }
 function nudge(w: "in" | "out", d: number) {
-  v.pause(); previewing = false;
+  stopShut(); v.pause(); previewing = false;
   if (w === "in") { tIn = clamp((tIn ?? v.currentTime) + d, 0, (tOut ?? dur()) - 0.05); v.currentTime = tIn; }
   else { tOut = clamp((tOut ?? v.currentTime) + d, (tIn ?? 0) + 0.05, dur()); v.currentTime = Math.max(0, tOut - 1 / FPS); }
   drawTrim();
@@ -669,7 +714,7 @@ function togglePrecise() { document.querySelector<HTMLElement>(`[data-pm="${prec
 /* ---- file de clips : plusieurs plages creees en une seule fois (tache de fond) ---- */
 const BATCH = "batch", CLIP = "clip";
 function addQueue() {
-  if (tIn === null || tOut === null || tOut <= tIn) return toast("Place un début (I) et une fin (O) avant d'ajouter à la file.");
+  if (tIn === null || tOut === null || tOut <= tIn) return toast(`${placeBoth("Place")} avant d'ajouter à la file.`);
   if (queue.length >= 40) return toast("File pleine (40 clips maximum)");
   if (queue.some(q => Math.abs(q.a - tIn!) < 0.05 && Math.abs(q.b - tOut!) < 0.05)) return toast("Cette plage est déjà dans la file");
   queue.push({ a: tIn, b: tOut, name: autoName(tIn, tOut) }); queue.sort((x, y) => x.a - y.a); drawQueue(); toast(`Ajouté à la file (${queue.length})`);
@@ -709,18 +754,19 @@ function drawQueue() {
   el.innerHTML = `<div class="qbox"><div class="qh"><b>File : ${queue.length} clip${queue.length > 1 ? "s" : ""}</b><span class="sp"></span><button class="btn s" id="qclr">Vider</button><button class="btn pri s" id="qgo">Créer ${queue.length} clip${queue.length > 1 ? "s" : ""}</button></div>
     ${queue.map((q, i) => `<div class="qi"><button class="go" data-q="${i}" title="Charger cette plage">${fmt(q.a)} → ${fmt(q.b)} <small>${(q.b - q.a).toFixed(1)} s</small>${q.name ? `<span class="qn">${esc(q.name)}</span>` : ""}</button>
       <span class="qa"><button class="ib" data-qr="${i}" aria-label="Remplacer par la sélection" title="Remplacer cette plage par la sélection actuelle (début / fin)">⟲</button><button class="ib" data-qd="${i}" aria-label="Retirer de la file" title="Retirer">✕</button></span></div>`).join("")}</div>`;
-  el.querySelectorAll<HTMLElement>("[data-q]").forEach(b => b.onclick = () => { const q = queue[+b.dataset.q!]; tIn = q.a; tOut = q.b; v.pause(); v.currentTime = q.a; drawTrim(); });
+  el.querySelectorAll<HTMLElement>("[data-q]").forEach(b => b.onclick = () => { const q = queue[+b.dataset.q!]; tIn = q.a; tOut = q.b; stopShut(); v.pause(); v.currentTime = q.a; drawTrim(); });
   el.querySelectorAll<HTMLElement>("[data-qd]").forEach(b => b.onclick = () => { queue.splice(+b.dataset.qd!, 1); drawQueue(); });
   el.querySelectorAll<HTMLElement>("[data-qr]").forEach(b => b.onclick = () => {
-    if (tIn === null || tOut === null || tOut <= tIn) return toast("Place un début (I) et une fin (O) : la plage choisie sera remplacée par cette sélection.");
+    if (tIn === null || tOut === null || tOut <= tIn) return toast(`${placeBoth("Place")} : la plage choisie sera remplacée par cette sélection.`);
     queue[+b.dataset.qr!] = { a: tIn, b: tOut, name: autoName(tIn, tOut) }; queue.sort((x, y) => x.a - y.a); drawQueue();
   });
   el.querySelector<HTMLElement>("#qclr")!.onclick = () => { queue = []; drawQueue(); };
   el.querySelector<HTMLElement>("#qgo")!.onclick = async () => { if (await runBatch(queue)) { queue = []; drawQueue(); } };
 }
 function startPreview() {
-  if (tIn === null || tOut === null) return toast("Place un début (I) et une fin (O) pour lancer l'aperçu.");
-  previewing = true; v.currentTime = tIn; v.play();
+  if (tIn === null || tOut === null) return toast(`${placeBoth("Place")} pour lancer l'aperçu.`);
+  if (shut?.rate) shut.stop(); else stopShut();
+  previewing = true; v.currentTime = tIn; playNow();
 }
 /* ---- Marges des clips : saisie manuelle (historique), presets fixes ou marge adaptee au type de moment ---- */
 const rollInit = (k: string, d: number) => { try { const s = localStorage.getItem("roll:" + k), n = s === null ? NaN : Number(s); return Number.isFinite(n) ? clamp(n, 0, MAX_ROLL) : d; } catch { return d; } };
@@ -764,7 +810,7 @@ function drawMarks() {
   }).join("");
   el.querySelectorAll<HTMLElement>(".mk").forEach(m => (m.onclick = () => {
     if (m.dataset.a && viewLen(vw) > 8.5) { vw = fitView(Number(m.dataset.a) - 3, Number(m.dataset.b) + 1, dur(), 8); redraw(); }
-    else v.currentTime = Math.max(0, Number(m.dataset.t ?? m.dataset.a) - 3);
+    else { stopShut(); v.currentTime = Math.max(0, Number(m.dataset.t ?? m.dataset.a) - 3); }
   }));
 }
 /** Graduations de la barre principale (temps lisible sans survoler). */
@@ -821,7 +867,7 @@ function drawEvents() {
   $<HTMLInputElement>("#rpost").onchange = e => rollSet("post", Number((e.target as HTMLInputElement).value));
   $("#rall").onclick = () => void clipAll(evs);
   $("#rq").onclick = () => queueAll(evs);
-  document.querySelectorAll<HTMLElement>(".ev .go").forEach(b => (b.onclick = () => { v.currentTime = Math.max(0, evs[+b.dataset.i!].video_time - 3); v.play(); }));
+  document.querySelectorAll<HTMLElement>(".ev .go").forEach(b => (b.onclick = () => { stopShut(); v.currentTime = Math.max(0, evs[+b.dataset.i!].video_time - 3); if (v.paused) playNow(); }));
   document.querySelectorAll<HTMLElement>(".ev .clipit").forEach(b => {
     const ev = evs[+b.dataset.i!];
     b.onclick = e => { if (e.shiftKey) { [tIn, tOut] = spanFor(ev); addQueue(); } else selectAround(ev.video_time, ev); };
@@ -843,13 +889,13 @@ function drawTrim() {
   if (document.activeElement !== fo) fo.value = tOut === null ? "" : fmtp(tOut);
   $("#tdur").textContent = tIn !== null && tOut !== null ? `${(tOut - tIn).toFixed(2)} s` : "—";
   const cs = document.querySelector("#csel");
-  if (cs) cs.textContent = tIn !== null && tOut !== null && tOut > tIn ? `${fmtp(tIn)} → ${fmtp(tOut)} · ${(tOut - tIn).toFixed(2)} s` : tIn !== null ? `Début ${fmtp(tIn)} · place la fin (O)` : tOut !== null ? `Fin ${fmtp(tOut)} · place le début (I)` : "Pas de sélection : place un début (I) et une fin (O)";
+  if (cs) cs.textContent = tIn !== null && tOut !== null && tOut > tIn ? `${fmtp(tIn)} → ${fmtp(tOut)} · ${(tOut - tIn).toFixed(2)} s` : tIn !== null ? `Début ${fmtp(tIn)} · ${withKeys("r.out", "place la fin")}` : tOut !== null ? `Fin ${fmtp(tOut)} · ${withKeys("r.in", "place le début")}` : `Pas de sélection : ${placeBoth()}`;
   placeTrim(el, vw, $("#tl").clientWidth || 800); void d;
   schedLoupe();
 }
 
 async function doExport(a = tIn, b = tOut, edit = false) {
-  if (!cur || a === null || b === null || b <= a) return toast("Place un début (I) et une fin (O) avant de créer le clip.");
+  if (!cur || a === null || b === null || b <= a) return toast(`${placeBoth("Place")} avant de créer le clip.`);
   if (jobRunning(CLIP)) return;   // deja en cours : un clic de plus ne relance rien
   const g = cur, name = autoName(a, b), btns = [...document.querySelectorAll<HTMLButtonElement>("#export, #expedit, #cexp")];
   btns.forEach(x => (x.disabled = true));
@@ -1021,25 +1067,31 @@ function playClip(c: ClipInfo, share = false, edit?: () => void) {
   const stopShare = mountShare(m.querySelector<HTMLElement>("#shr")!, c, share), vid = m.querySelector<HTMLVideoElement>("video")!;
   let failed = false, fps = 60;   // valeur reelle lue dans le fichier (30 i/s en qualite « Legere »)
   void invoke<MediaInfo>("media_info", { video: c.path }).then(i => { if (i?.fps > 0) fps = i.fps; }).catch(() => { /* fichier illisible : signale par le lecteur */ });
-  const frame = (n: number) => { vid.pause(); vid.currentTime = clamp(vid.currentTime + n / fps, 0, vid.duration || 0); };
+  let base = 1;   // vitesse reglee par les controles natifs, rendue a l'arret de la navette
+  const sh = videoShuttle(vid, () => vid.duration || 0, () => base), hit = (id: string, k: string) => { const s = shortcut(id); return !!s && combosOf(s).includes(k); };
+  const frame = (n: number) => { sh.stop(); vid.currentTime = clamp(vid.currentTime + n / fps, 0, vid.duration || 0); };
   // Echap ferme le lecteur, sauf si une autre fenetre (confirmation, menu, commandes, activite) est par-dessus
   const onKey = (e: KeyboardEvent) => {
     if (document.querySelector(".modal.confirm, .ctxm, .ckov, #axp")) return;
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
-    const tg = e.target as HTMLElement, k = e.key;
+    const tg = e.target as HTMLElement, k = eventCombo(e);
     if (failed || e.ctrlKey || e.altKey || e.metaKey || tg.isContentEditable || /^(INPUT|SELECT|TEXTAREA)$/.test(tg.tagName)) return;
-    if (k === " " ? tg.tagName === "BUTTON" : ![",", ";", "."].includes(k)) return;   // Espace sur un bouton l'actionne, comme partout
+    const act = ["r.play", "r.j", "r.l", "r.fb", "r.ff"].find(id => hit(id, k));
+    if (!act || (e.key === " " && tg.tagName === "BUTTON")) return;   // Espace sur un bouton l'actionne, comme partout
     e.preventDefault(); e.stopPropagation();   // les controles natifs ne doivent pas agir une seconde fois
-    if (k !== " ") frame(k === "," ? -1 : 1); else if (!e.repeat) { if (vid.paused) void vid.play().catch(() => {}); else vid.pause(); }
+    if (act === "r.fb" || act === "r.ff") { frame(act === "r.fb" ? -1 : 1); return; }
+    if (e.repeat) return;
+    if (act === "r.play") { if (sh.rate) sh.stop(); else if (vid.paused) void vid.play().catch(() => {}); else vid.pause(); }
+    else { if (!sh.rate) base = vid.playbackRate; sh.press(act === "r.j" ? -1 : 1); }
   };
   const close = () => {
-    document.removeEventListener("keydown", onKey, true); stopShare();
+    document.removeEventListener("keydown", onKey, true); stopShare(); sh.dispose();
     vid.onerror = null; vid.pause(); vid.removeAttribute("src"); vid.load();   // libere le fichier : sous Windows, ouvert, il ne peut etre ni supprime ni renomme
     m.remove(); if (from?.isConnected) from.focus();
   };
   vid.onerror = () => {
     if (failed) return;
-    failed = true;
+    failed = true; sh.dispose();
     const had = document.activeElement === vid, off = document.createElement("div");
     vid.insertAdjacentHTML("afterend", `<div class="empty" role="alert"><b>Lecture impossible</b>${vid.error?.code === 3 ? "La vidéo est abîmée ou incomplète." : "Le fichier est introuvable ou illisible. Il a peut-être été déplacé ou supprimé."}</div>`);
     off.hidden = true; vid.replaceWith(off); off.append(vid);   // masquee par son conteneur : le style de la video impose son affichage
@@ -1237,36 +1289,12 @@ async function setAttackKey(value: string) {
 }
 
 /* ---- Raccourcis ---- */
+/** Vrai pendant une touche : « P », « E » ou « Q » sans selection expliquent quoi faire, alors que la palette masque ces commandes. */
+let byKey = false;
 document.addEventListener("keydown", e => {
   if (!cur || !v) return;
-  const tg = e.target as HTMLElement;
-  if (tg.tagName === "INPUT" || tg.tagName === "SELECT") return;
-  if (tg.getAttribute("role") === "separator" && e.key.startsWith("Arrow")) return;   // les fleches d'un separateur le redimensionnent : elles ne doivent pas aussi deplacer la lecture
-  if (e.altKey || ((e.ctrlKey || e.metaKey) && !e.key.startsWith("Arrow"))) return;   // Ctrl / Alt + lettre n'est jamais un raccourci du lecteur (Ctrl+Maj+P = palette)
-  const k = e.key.toLowerCase();
-  const setVol = (d: number) => { volume = clamp(volume + d, 0, 1); muted = false; save(); applyVolume(); };
-  const cs = e.ctrlKey || e.metaKey;
   if (document.fullscreenElement) document.querySelector("#pc")?.dispatchEvent(new MouseEvent("mousemove"));   // plein ecran : une touche reaffiche les commandes
-  if (k === " " || k === "k") { e.preventDefault(); togglePlay(); }
-  else if (k === "arrowleft") { e.preventDefault(); cs && e.shiftKey ? seekBy(-1) : cs ? seekBy(-30) : e.shiftKey ? step(-1) : seekBy(-5); }
-  else if (k === "arrowright") { e.preventDefault(); cs && e.shiftKey ? seekBy(1) : cs ? seekBy(30) : e.shiftKey ? step(1) : seekBy(5); }
-  else if (k === "j") seekBy(-10);
-  else if (k === "l") seekBy(10);
-  else if (k === "arrowup") { e.preventDefault(); setVol(0.05); }
-  else if (k === "arrowdown") { e.preventDefault(); setVol(-0.05); }
-  else if (k === "m") toggleMute();
-  else if (k === "f") toggleFs();
-  else if (k === ",") step(-1);
-  else if (k === ";" || k === ".") step(1);
-  else if (k === "n") jump(1);
-  else if (k === "b") jump(-1);
-  else if (k === "i") setIn();
-  else if (k === "o") setOut();
-  else if (k === "p") startPreview();
-  else if (k === "e") void doExport(tIn, tOut, e.shiftKey);
-  else if (k === "q") addQueue();
-  else if (k === "v") document.querySelector<HTMLElement>("#lpon")?.click();
-  else if (k === "x") clearSel();
+  byKey = true; try { runKey(e, "replay"); } finally { byKey = false; }
 });
 
 /* ---- Toast : delegue au centre d'activite (niveau, actions, historique). Signature d'origine conservee : toast(message, chemin?) ---- */
@@ -1308,38 +1336,30 @@ function registerApp() {
 function registerReplay() {
   const L = "Lecteur", C = "Clip", M = "Moments forts", Z = "Timeline", click = (q: string) => () => document.querySelector<HTMLElement>(q)?.click();
   const sel = () => tIn !== null && tOut !== null && tOut > tIn;
-  const speed = (x: number): Cmd => ({ id: "r.spd" + x, group: L, label: `Vitesse de lecture ${x}×`, kw: "vitesse ralenti accelere", run: () => { v.playbackRate = x; const e = document.querySelector<HTMLSelectElement>("#spd"); if (e) e.value = String(x); } });
+  const speed = (x: number): Cmd => ({ id: "r.spd" + x, group: L, label: `Vitesse de lecture ${x}×`, kw: "vitesse ralenti accelere", run: () => setSpeed(x) });
+  const setVol = (d: number) => { volume = clamp(volume + d, 0, 1); muted = false; save(); applyVolume(); }, ready = () => byKey || sel();
   registerCmds("replay", [
-    { id: "r.play", group: L, label: "Lecture / pause", keys: "Espace · K", run: togglePlay },
-    { id: "r.b5", group: L, label: "Reculer de 5 s", keys: "←", run: () => seekBy(-5) }, { id: "r.f5", group: L, label: "Avancer de 5 s", keys: "→", run: () => seekBy(5) },
-    { id: "r.b10", group: L, label: "Reculer de 10 s", keys: "J", run: () => seekBy(-10) }, { id: "r.f10", group: L, label: "Avancer de 10 s", keys: "L", run: () => seekBy(10) },
-    { id: "r.b30", group: L, label: "Reculer de 30 s", keys: "Ctrl+←", run: () => seekBy(-30) }, { id: "r.f30", group: L, label: "Avancer de 30 s", keys: "Ctrl+→", run: () => seekBy(30) },
-    { id: "r.b1", group: L, label: "Reculer de 1 s", keys: "Ctrl+Maj+←", run: () => seekBy(-1) }, { id: "r.f1", group: L, label: "Avancer de 1 s", keys: "Ctrl+Maj+→", run: () => seekBy(1) },
-    { id: "r.fb", group: L, label: "Image précédente", keys: "Maj+← · ,", run: () => step(-1) }, { id: "r.ff", group: L, label: "Image suivante", keys: "Maj+→ · ; · .", run: () => step(1) },
-    { id: "r.vu", group: L, label: "Volume +", keys: "↑", run: () => { volume = clamp(volume + 0.05, 0, 1); muted = false; save(); applyVolume(); } },
-    { id: "r.vd", group: L, label: "Volume −", keys: "↓", run: () => { volume = clamp(volume - 0.05, 0, 1); muted = false; save(); applyVolume(); } },
-    { id: "r.mute", group: L, label: "Muet", keys: "M", run: toggleMute }, { id: "r.fs", group: L, label: "Plein écran", keys: "F", run: toggleFs },
+    ...bindKeys(REPLAY_KEYS, {
+      "r.play": togglePlay, "r.j": () => shuttle(-1), "r.l": () => shuttle(1),
+      "r.b5": () => seekBy(-5), "r.f5": () => seekBy(5), "r.b30": () => seekBy(-30), "r.f30": () => seekBy(30), "r.b1": () => seekBy(-1), "r.f1": () => seekBy(1),
+      "r.fb": () => step(-1), "r.ff": () => step(1), "r.vu": () => setVol(0.05), "r.vd": () => setVol(-0.05), "r.mute": toggleMute, "r.fs": toggleFs,
+      "r.in": setIn, "r.out": setOut, "r.clr": clearSel, "r.prev": startPreview, "r.exp": () => void doExport(), "r.exped": () => void doExport(tIn, tOut, true), "r.q": addQueue,
+      "r.nx": () => jump(1), "r.pv": () => jump(-1), "r.lp": click("#lpon"),
+    }, { "r.clr": () => tIn !== null || tOut !== null, "r.prev": ready, "r.exp": ready, "r.exped": ready, "r.q": ready }),
+    { id: "r.b10", group: L, label: "Reculer de 10 s", run: () => seekBy(-10) }, { id: "r.f10", group: L, label: "Avancer de 10 s", run: () => seekBy(10) },
     ...SPEEDS.map(speed),
-    { id: "r.in", group: C, label: "Définir le début ici", keys: "I", run: setIn }, { id: "r.out", group: C, label: "Définir la fin ici", keys: "O", run: setOut },
-    { id: "r.clr", group: C, label: "Effacer le début et la fin", keys: "X", kw: "supprimer selection reinitialiser", when: () => tIn !== null || tOut !== null, run: clearSel },
     { id: "r.goin", group: C, label: "Aller au début du clip", kw: "point entree", when: () => tIn !== null, run: click("#goin") }, { id: "r.goout", group: C, label: "Aller à la fin du clip", kw: "point sortie", when: () => tOut !== null, run: click("#goout") },
-    { id: "r.prev", group: C, label: "Aperçu de la sélection", keys: "P", when: sel, run: startPreview },
-    { id: "r.exp", group: C, label: "Créer le clip", keys: "E", kw: "exporter couper", when: sel, run: () => void doExport() },
-    { id: "r.exped", group: C, label: "Créer le clip et l'éditer", keys: "Maj+E", kw: "exporter editeur 9:16 short", when: sel, run: () => void doExport(tIn, tOut, true) },
-    { id: "r.q", group: C, label: "Ajouter la sélection à la file", keys: "Q", when: sel, run: addQueue },
     { id: "r.qgo", group: C, label: "Créer les clips de la file", when: () => queue.length > 0, run: () => void runBatch(queue).then(ok => { if (ok) { queue = []; drawQueue(); } }) },
     { id: "r.qclr", group: C, label: "Vider la file de clips", when: () => queue.length > 0, run: () => { queue = []; drawQueue(); } },
     ...[10, 15, 30, 60].map((n): Cmd => ({ id: "r.len" + n, group: C, label: `Sélectionner ${n} s autour du curseur`, kw: "duree rapide", run: click(`[data-len="${n}"]`) })),
     { id: "r.prec", group: C, label: "Découpe : basculer précis / rapide", kw: "image-clé reencodage", run: togglePrecise },
     { id: "r.loop", group: C, label: "Boucle de l'aperçu : activer / couper", run: click("#loopc") },
     { id: "r.vert", group: C, label: "Ouvrir dans l'éditeur 9:16", kw: "montage short tiktok", run: click("#vert") },
-    { id: "r.nx", group: M, label: "Moment fort suivant", keys: "N", run: () => jump(1) }, { id: "r.pv", group: M, label: "Moment fort précédent", keys: "B", run: () => jump(-1) },
     { id: "r.all", group: M, label: "Tout clipper (moments visibles)", kw: "tous batch", run: click("#rall") }, { id: "r.allq", group: M, label: "Tout → file (moments visibles)", run: click("#rq") },
     ...ROLL_MODES.map(([k, l]): Cmd => ({ id: "r.roll." + k, group: M, label: `Marge : ${l}`, kw: "pre post avant apres", run: () => setRollMode(k) })),
     ...CHIPS.map(([c, l]): Cmd => ({ id: "r.chip." + c, group: M, label: `Afficher / masquer : ${l}`, kw: "filtre", run: click(`.chip[data-c="${c}"]`) })),
     { id: "r.zall", group: Z, label: "Zoom : voir toute la partie", run: click("#zall") }, { id: "r.zsel", group: Z, label: "Zoom : sur la sélection", run: click("#zsel") },
     { id: "r.zin", group: Z, label: "Zoom avant", run: click("#zin") }, { id: "r.zout", group: Z, label: "Zoom arrière", run: click("#zout") },
-    { id: "r.lp", group: Z, label: "Vue précise (loupe sous la barre) : afficher / masquer", keys: "V", kw: "loupe image precision", run: click("#lpon") },
     ...LP_SIZES.map((n): Cmd => ({ id: "r.lp" + n, group: Z, label: `Vue précise : ± ${n / 2} s`, kw: "loupe largeur", run: () => { const e = document.querySelector<HTMLSelectElement>("#lpw"); if (e) { e.value = String(n); e.dispatchEvent(new Event("change")); } } })),
     { id: "r.mag", group: Z, label: "Aimant sur les moments forts : activer / couper", kw: "magnetisme snap", run: () => setMagnet(!magnet) },
     { id: "r.fav", group: L, label: "Partie : ajouter / retirer des favoris", kw: "etoile garder", run: click("#rfav") },
@@ -1348,14 +1368,7 @@ function registerReplay() {
 }
 
 /* ---- Accessibilite : navigation clavier ---- */
-const KEYS: [string, string][] = [["Alt + 1 à 4", "Aller à Parties / Clips / Éditeur / Réglages"], ["Tab / Maj+Tab", "Parcourir les contrôles"], ["↑ ↓ dans le menu", "Changer de page"], ["← → sur un séparateur", "Redimensionner un panneau (Maj : plus grand)"], ["F · F2 · Suppr", "Liste des parties : favori · renommer · supprimer"],
-  ["Espace · K", "Lecture / pause"], ["← →  (Maj)", "±5 s (image par image)"], ["I · O · P · E", "Début · fin · aperçu · créer le clip"], ["Ctrl+Z · Ctrl+Y", "Annuler · rétablir (éditeur)"], ["Ctrl+Maj+P", "Palette de commandes : retrouver n'importe quelle action"], ["?", "Cette liste"], ["Échap", "Fermer une fenêtre"]];
-function showKeys() {
-  const dyn = new Map<string, string[][]>(), known = new Set(KEYS.map(k => k[0]));   // raccourcis reels de la page ouverte, lus dans le registre : l'aide ne peut plus diverger du code
-  for (const c of allCmds(true)) if (c.keys && !known.has(c.keys) && !c.id.startsWith("p.")) { const a = dyn.get(c.group) ?? []; a.push([c.keys, c.label]); dyn.set(c.group, a); }
-  const sec = (t: string, rows: readonly (readonly string[])[]) => `<tr><th colspan="2">${esc(t)}</th></tr>` + rows.map(([k, d]) => `<tr><td><kbd>${esc(k)}</kbd></td><td>${esc(d)}</td></tr>`).join("");
-  void confirmDialog({ title: "Raccourcis clavier", body: `<table class="keys">${sec("Essentiel", KEYS)}${[...dyn].map(([t, r]) => sec(t, r)).join("")}</table>`, confirm: "Fermer" });
-}
+const showKeys = () => openKeyHelp(isEditorOpen() ? "editor" : cur ? "replay" : "app");
 document.addEventListener("keydown", e => {
   const tg = e.target as HTMLElement, typing = ["INPUT", "SELECT", "TEXTAREA"].includes(tg.tagName) || tg.isContentEditable;
   const dg = /^(?:Digit|Numpad)([1-5])$/.exec(e.code)?.[1] ?? (/^[1-5]$/.test(e.key) ? e.key : "");   // touche physique : sur clavier AZERTY, Alt+& ne produit jamais key "1"
