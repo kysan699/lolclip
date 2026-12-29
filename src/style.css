@@ -999,3 +999,107 @@ pre.log { max-height: 240px; overflow: auto; margin-top: 8px; padding: 10px; bor
 .dropov[hidden] { display: none; }
 .dropov > div { padding: 28px 44px; border: 2px dashed var(--gold, #c8aa6e); border-radius: 18px; background: var(--panel); text-align: center; }
 .dropov b { display: block; font-size: 20px; margin-bottom: 4px; } .dropov small { color: var(--mu); }
+
+/* ===== onglet « Presets » : montage automatique, file, cartes, edition =====
+   Requetes de conteneur (et non media) : justes quelle que soit l'echelle 80-160 % et la largeur du menu. */
+/* --- montage automatique : trois etapes --- */
+.pa { container: pa / inline-size; margin: var(--sp4) 0 var(--sp5); border: 1px solid var(--edge); border-radius: var(--r-l); background: linear-gradient(135deg, color-mix(in srgb, var(--gold) 10%, transparent), transparent 55%), var(--panel); box-shadow: inset 0 1px 0 var(--sheen); }
+.pa > :not(.pa-steps):not(.pa-go) { margin-left: 20px; margin-right: 20px; }
+.pa > :first-child:not(.pa-steps) { margin-top: var(--sp4); margin-bottom: 0; }
+.pa-steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pa-step { display: flex; gap: var(--sp3); align-items: flex-start; min-width: 0; padding: 20px; }
+.pa-step + .pa-step { border-left: 1px solid var(--line); }
+.pa-n { flex: none; width: 34px; height: 38px; display: grid; place-items: center; clip-path: var(--hexclip); background: linear-gradient(145deg, var(--gold), color-mix(in srgb, var(--gold) 72%, var(--ink))); color: var(--ink); font: 700 16px/1 var(--font-d); }
+:root[data-theme=light] .pa-n { background: var(--gold); }
+.pa-b { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--sp2); }
+.pa-b > * { margin: 0; } .pa-b > b, .pa-b > .lbl { font-size: var(--fs-m); font-weight: 650; color: var(--tx); min-height: 38px; display: flex; align-items: center; }
+.pa-b small, .pa-b .hint { color: var(--mu); font-size: var(--fs-s); line-height: 1.45; overflow-wrap: anywhere; }
+.pa-b select { width: 100%; min-width: 0; min-height: var(--hit); text-overflow: ellipsis; } .pa-b > .btn { align-self: flex-start; }
+.pa-go { display: flex; flex-direction: column; align-items: stretch; gap: var(--sp3); }
+.pa > .pa-go { padding: 0 20px 20px; }
+.pa-go .chk { margin: 0; color: var(--tx2); font-size: var(--fs-s); line-height: 1.4; } .pa-go .chk input, .pedit input[type=checkbox] { accent-color: var(--gold); flex: none; }
+.pa-go .btn.pri { min-height: 44px; padding: 10px 18px; font-size: 15px; }
+@container pa (max-width: 660px) {
+  .pa-steps { grid-template-columns: minmax(0, 1fr); } .pa-step { padding: 14px 16px; } .pa-step + .pa-step { border-left: 0; border-top: 1px solid var(--line); }
+}
+
+/* --- file de rendu : une couleur ET un texte par statut --- */
+.pq { container: pq / inline-size; margin-bottom: var(--sp5); }
+.pq > h3.sec { margin-top: 0; }
+.pq-l { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, 140px) max-content max-content; border: 1px solid var(--line); border-radius: var(--r-m); background: var(--panel); overflow: hidden; }
+.pq-l:empty { display: none; } .pq > .edrow { justify-content: flex-end; margin: var(--sp2) 0 0; }
+.pq-i { --c: var(--mu); display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; column-gap: var(--sp4); align-items: center; padding: 7px 10px 7px 14px; box-shadow: inset 3px 0 0 var(--c); min-height: 46px; }
+.pq-i + .pq-i { border-top: 1px solid var(--line); }
+.pq-i[data-s=analyse], .pq-i[data-s=rendu] { --c: var(--hex); } .pq-i[data-s=pret] { --c: var(--gold); } .pq-i[data-s=termine] { --c: var(--ok); } .pq-i[data-s=erreur] { --c: var(--bad); }
+.pq-m { grid-column: 1; min-width: 0; } .pq-m b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pq-m small { display: block; color: var(--mu); font-size: var(--fs-s); line-height: 1.4; overflow-wrap: anywhere; }
+.pq-p { grid-column: 2; height: 6px; border-radius: 3px; overflow: hidden; background: color-mix(in srgb, var(--tx) 13%, transparent); }
+.pq-p > i { display: block; height: 100%; border-radius: inherit; background: var(--c); transition: width .25s linear; }
+/* duree inconnue : hachures fixes ; elles ne defilent que si le mouvement est accepte */
+.pq-p > i.ind { width: 100% !important; background: repeating-linear-gradient(115deg, var(--c) 0 8px, color-mix(in srgb, var(--c) 35%, transparent) 8px 16px); }
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.a-calm) .pq-p > i.ind { width: 38% !important; background: linear-gradient(90deg, transparent, var(--c), transparent); animation: pqind 1.4s ease-in-out infinite; }
+}
+@keyframes pqind { from { transform: translateX(-100%); } to { transform: translateX(264%); } }
+.pq-s { grid-column: 3; display: inline-flex; align-items: center; gap: 7px; font-size: var(--fs-s); font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; color: color-mix(in srgb, var(--c) 75%, var(--tx)); }
+:root[data-theme=light] .pq-s { color: color-mix(in srgb, var(--c) 45%, var(--tx)); }
+.pq-s::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--c); flex: none; }
+.pq-a { grid-column: 4; display: flex; gap: 6px; justify-content: flex-end; }
+@container pq (max-width: 700px) {
+  .pq-l { grid-template-columns: minmax(0, 1fr) max-content; } .pq-i { row-gap: 6px; padding-top: 10px; padding-bottom: 10px; }
+  .pq-s { grid-column: 2; grid-row: 1; justify-self: end; } .pq-p { grid-column: 1 / -1; grid-row: 2; } .pq-p[style*=hidden] { display: none; } .pq-a { grid-column: 1 / -1; grid-row: 3; flex-wrap: wrap; }
+}
+
+/* --- cartes de presets --- */
+.lbar > #pnew { margin-left: auto; }
+#page > .pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 14px; }
+#page > .pgrid > :not(.pcard2) { grid-column: 1 / -1; width: 100%; }
+#page > .pgrid > .empty { margin: var(--sp4) auto; } #page > .pgrid > .empty p { margin-bottom: var(--sp3); }
+.pcard2 { position: relative; min-width: 0; padding: var(--sp4); gap: var(--sp3); border-radius: 14px; background: linear-gradient(180deg, var(--sheen), transparent 60%), var(--panel); }
+.pcard2 .mph { align-items: flex-start; } .pcard2 .mph b { font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; } .pcard2 .mph small { font-size: var(--fs-s); line-height: 1.45; }
+.pcard2 .edrow { margin: auto 0 0; padding-top: var(--sp3); border-top: 1px solid var(--line); gap: 6px; }
+.pcard2.fav { width: auto; height: auto; opacity: 1; color: inherit; font-size: inherit; line-height: inherit; cursor: auto; display: flex; place-items: normal; border: 1px solid var(--line); }
+.pcard2.fav, .pcard2.fav:hover { background: linear-gradient(180deg, color-mix(in srgb, var(--gold) 9%, transparent), transparent 45%), var(--panel); } .pcard2.fav:hover { border-color: var(--edge); }
+.pcard2.one, .pcard2.one:hover { border-color: var(--gold); box-shadow: inset 0 2px 0 var(--gold); }
+.pcard2 .mpb { display: inline-block; white-space: nowrap; line-height: 1.5; }
+/* l'or plein reste reserve au bouton de l'etape 3 : ici, contour dore */
+.pcard2 .btn.pri { background: color-mix(in srgb, var(--gold) 14%, transparent); border-color: var(--edge); color: var(--gold2); text-shadow: none; box-shadow: none; }
+.pcard2 .btn.pri:hover { background: color-mix(in srgb, var(--gold) 24%, transparent); border-color: var(--gold); } .pcard2 .btn.pri:focus-visible { box-shadow: var(--ring); }
+.pcard2.one .mpb:last-of-type { color: var(--gold); border-color: var(--edge); }
+
+/* --- etoile « favori » (cartes de l'onglet et du panneau de l'editeur) --- */
+.star { --s: max(var(--hit), calc(28px / var(--z, 1))); flex: none; align-self: flex-start; width: var(--s); height: var(--s); margin: -4px -6px 0 auto; padding: 0; display: grid; place-items: center; background: none; border: 0; border-radius: var(--r-s); color: var(--mu); font-size: 18px; line-height: 1; transition: color .15s, background .15s; }
+.star:hover { color: var(--gold); background: color-mix(in srgb, var(--gold) 14%, transparent); }
+.star[aria-pressed=true] { color: var(--gold); }
+.star:focus-visible { outline: 2px solid var(--gold); outline-offset: -2px; box-shadow: none; }
+.mph:has(> .star) > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.pcard2 > .star { position: absolute; top: 14px; right: 14px; margin: 0; } .pcard2:has(> .star) .mph { padding-right: var(--hit); }
+
+/* --- edition en pleine page : le formulaire de l'editeur (ses champs n'y etaient habilles que par #pn) --- */
+.pedit { max-width: 1080px; } .pedit > [tabindex="-1"] { outline: none; box-shadow: none; }
+.pedit .tx, .pedit select, .pedit textarea { width: 100%; min-width: 0; min-height: var(--hit); background: var(--bg); color: var(--tx); border: 1px solid var(--line); border-radius: var(--r-s); padding: 6px 10px; font: inherit; }
+.pedit .tx:focus, .pedit select:focus, .pedit textarea:focus { border-color: var(--gold); }
+.pedit textarea { resize: vertical; } .pedit input[type=range] { width: 100%; accent-color: var(--gold); }
+.pedit .mpn { grid-template-columns: 72px minmax(0, 1fr); } .pedit .mpn .tx { font-size: 15px; font-weight: 600; }
+.pedit .srow { grid-template-columns: minmax(0, 1fr) minmax(0, 210px); gap: var(--sp3); margin-bottom: 10px; }
+.pedit .mps { margin: 0; min-width: 0; border-radius: var(--r-m); background: linear-gradient(180deg, var(--sheen), transparent 60%), var(--panel); }
+.pedit .mpsh { padding: 12px 14px; } .pedit .mpsb { padding: 12px 14px; } .pedit .mpsb > .lbl:first-child { margin-top: 0; }
+.pedit .mpf { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; } .pedit .mkept { flex-wrap: wrap; }
+.pedit section.mps:last-of-type:nth-of-type(odd) { grid-column: 1 / -1; }
+.pedit .mpsb .hint { margin: 6px 0 10px; }
+.pedit:has(> .mps), .pedit :has(> .mps) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 370px), 1fr)); gap: 10px 14px; }
+.pedit :has(> .mps) > :not(.mps), .pedit:has(> .mps) > :not(.mps) { grid-column: 1 / -1; margin-bottom: 0; }
+.pedit .mtl { grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); } .pedit .mtype { background: var(--panel); }
+.pedit .mpbar { display: flex; flex-wrap: wrap; bottom: -28px; margin: var(--sp2) 0 -28px; padding: 14px 0 16px; background: var(--bg); border-top-color: var(--edge); }
+.pedit .mpbar .btn { min-width: 120px; min-height: 38px; padding: 8px 18px; } .pedit .mpbar .btn.pri { min-width: 180px; }
+
+/* --- lecteur de clip en fenetre : la video garde son format (9:16, 1:1, 16:9) et tient toujours a l'ecran --- */
+.modal .box:has(> video) { max-height: 100%; min-width: 0; overflow-y: auto; }
+.modal .box > video { aspect-ratio: auto; display: block; width: auto; height: auto; max-width: 100%; max-height: max(160px, calc(100vh / var(--z, 1) - 235px)); margin: 0 auto; background: var(--bg); }
+
+/* theme clair : textes colores et boutons dores ramenes au-dessus de 4,5:1 (l'or clair porte l'encre sombre) */
+:root[data-theme=light] :is(.pa, .pq, .lbar, .pedit) .btn.pri { --gold: var(--gold3); }
+:root[data-theme=light] .pcard2 .btn.pri { color: var(--gold2); }
+:root[data-theme=light] .pcard2:not(.one) .mpb, :root[data-theme=light] .pcard2.one .mpb:not(:last-of-type) { color: color-mix(in srgb, var(--hex) 80%, var(--tx)); }
+:root[data-theme=light] :is(.pq, .pcard2, .pedit) .btn.danger-t { color: color-mix(in srgb, var(--lose) 50%, var(--tx)); }
+:root[data-contrast=high] :is(.pa, .pq-l, .pcard2, .pedit .mps) { border-width: 2px; }

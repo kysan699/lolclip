@@ -1,0 +1,32 @@
+# LoL Clip
+
+Enregistreur et éditeur League of Legends (Tauri v2, Rust, TypeScript sans framework). L'utilisateur n'est pas développeur : réponds en français.
+
+## Architecture : 4 modules
+Il n'y a pas un dossier par module : le code est à plat dans `src/` et `src-tauri/src/`. La répartition se fait par fichier.
+
+| Agent | Module | Fichiers principaux |
+|---|---|---|
+| `player` | Lecteur vidéo | zone lecteur de `src/main.ts`, `src/scrub.ts`, `clip.rs` |
+| `editor` | Outil de montage | `src/editor.ts`, frise d'actions, `shorts.rs` |
+| `presets` | Presets de montage | `src/montage.ts`, `src/montageui.ts`, `src/presetspage.ts` |
+| `da` | Direction artistique / UI | `src/style.css`, `index.html`, `src/dialog.ts` |
+
+La liste exacte est dans `.claude/agents/`.
+
+## Réservé à l'agent principal (chef d'orchestre)
+Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
+- Types : `EdGame`, `Ctx`, `AutoMontage` (`editor.ts`) ; `MState`, `MEnv`, `MEvent`, `MResult`, `FxDefLite` (`montage.ts`) ; `MHost` (`montageui.ts`)
+- Types de la recette d'automatisation : `AutoRecipe`, `Look`, `Fallback` (`montage.ts`), `PresetsHost`, `Source` (`presetspage.ts`)
+- Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache), `src/renderqueue.ts` (file d'export)
+- Données et commandes : `src-tauri/src/models.rs`, `src-tauri/src/media.rs`, `src-tauri/src/main.rs`
+- Modules communs : `src/clipplan.ts`, `labels.ts`, `prefs.ts`, `jobs.ts`, `cmd.ts`
+- Tout le reste non attribué (enregistrement, bibliothèque, réglages, `main.ts` hors zone lecteur, configuration, `.github/`)
+
+## Règles communes
+- Tests : `npm test` (dossier `src/tests/`) et `cargo test` dans `src-tauri/`.
+- Si un même preset donne un montage différent sur un même clip, augmenter `PIPELINE_VERSION` (`autoassemble.ts`).
+- Tous les agents respectent les tokens et composants définis par `da`.
+- Deux agents en parallèle ne touchent jamais aux mêmes fichiers.
+- Aucune régression ; les projets, presets, raccourcis et réglages existants restent compatibles.
+- Ne pas modifier `.github/`. Le build se fait sur GitHub ; l'utilisateur n'utilise pas de terminal.

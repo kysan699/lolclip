@@ -33,7 +33,27 @@ export interface MontagePreset {
   music?: PMusic;
   /** Type de montage choisi a la creation (voir TYPES) et nom genere automatiquement tant que `autoName` est vrai. */
   type?: string; autoName?: boolean;
+  /** Automatisation : plan B, rendu couleur, volume, sous-titres (voir AutoRecipe). */
+  auto?: AutoRecipe;
+  /** Favori : renseigne par presetstore.ts a la lecture, jamais enregistre dans le preset. */
+  isFavorite?: boolean;
 }
+
+/** Rendu couleur du montage (reproduit a l'identique par l'apercu et par ffmpeg). */
+export type Look = "none" | "vif" | "cinema" | "chaud" | "froid" | "nb";
+export const LOOKS: [Look, string][] = [["none", "Aucun"], ["vif", "Vif"], ["cinema", "Cinéma"], ["chaud", "Chaud"], ["froid", "Froid"], ["nb", "Noir et blanc"]];
+/** Que faire si aucun moment fort n'est trouve. auto : garde une video courte, s'arrete sur une longue partie. */
+export type Fallback = "auto" | "whole" | "silence" | "stop";
+export const FALLBACKS: [Fallback, string][] = [["auto", "Automatique"], ["whole", "Garder la vidéo"], ["silence", "Couper les silences"], ["stop", "Ne rien monter"]];
+/** Suite de la recette, facultative : un preset d'une version precedente n'en a pas et garde exactement son comportement. */
+export interface AutoRecipe {
+  fallback: Fallback; /** Seuil (dB) et duree minimale (s) d'un silence. */ silence: { db: number; min: number };
+  look: Look; /** Volume vise (LUFS) ; 0 = volume du jeu tel quel. */ loud: number;
+  /** Sous-titres automatiques : le nom de chaque moment (« Double kill »). */ captions: boolean;
+}
+export const defaultAuto = (): AutoRecipe => ({ fallback: "auto", silence: { db: -35, min: 0.8 }, look: "none", loud: 0, captions: false });
+/** Au-dela de 10 minutes, une video est une partie entiere et non un clip. */
+export const isLong = (duration: number) => duration > 600;
 
 export interface PBox { x: number; y: number; w: number; h: number }
 export interface PFrame { layout: "center" | "blur" | "split"; asp: string; A: PBox; B: PBox; pipTop: boolean; pipRatio: number; rects?: { gameplay: PBox; background: PBox }; bgCrop?: PBox; blurSigma?: number }
@@ -44,7 +64,9 @@ export interface PMusic { path: string; name: string; dur: number; vol: number }
 export interface WSeg { s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number; zf?: Zf; sp?: Sp; off?: boolean }
 export interface WFx { kind: string; s: number; e: number; a: number; off?: boolean; tag?: string }
 export interface WTxt { t: string; x: number; y: number; s: number; e: number; size: number; color: string; off?: boolean; tag?: string }
-export interface MState { segs: WSeg[]; fxs: WFx[]; txts: WTxt[]; aspect: string; layout: string; kb: { on: boolean; scale: number } }
+export interface WCap { s: number; e: number; t: string; off?: boolean; tag?: string }
+export interface MState { segs: WSeg[]; fxs: WFx[]; txts: WTxt[]; aspect: string; layout: string; kb: { on: boolean; scale: number };
+  /** Sous-titres, rendu couleur et volume : absents = l'appelant ne les gere pas, le preset ne les touche pas. */ caps?: WCap[]; look?: Look; loud?: number }
 export interface MEvent extends EvLike { kind: string; video_time: number; mine?: boolean; detail?: string | null }
 export interface FxDefLite { len: number; a: number; lo: number; hi: number }
 export interface MEnv {
@@ -52,6 +74,7 @@ export interface MEnv {
   /** Libelle lisible d'un moment (« Triple kill »). */ labelOf: (e: MEvent) => string;
   /** Reglages par defaut d'un effet (null = effet inconnu : la regle est ignoree). */ fxDef: (kind: string) => FxDefLite | null;
   /** Transitions connues (null = toutes acceptees). */ transOk?: (kind: string) => boolean;
+  /** Passages sonores (la video sans ses silences), si le preset demande de couper les silences et qu'ils ont ete cherches. */ sound?: [number, number][];
 }
 export interface MResult { state: MState; notes: string[]; stats: { moments: number; segs: number; total: number; fx: number }; export: boolean }
 
@@ -87,6 +110,11 @@ function overlayOf(x: unknown): POverlay | null {
 function musicOf(x: unknown): PMusic | null {
   const m = obj(x); if (!m || typeof m.path !== "string" || !m.path || m.path.length > 500) return null;
   return { path: m.path, name: str(m.name, "Musique", 120), dur: num(m.dur, 0, 0, 36000), vol: num(m.vol, 0.5, 0, 2) };
+}
+function autoOf(x: unknown): AutoRecipe | null {
+  const a = obj(x); if (!a) return null; const s = obj(a.silence), d = defaultAuto();
+  return { fallback: FALLBACKS.some(f => f[0] === a.fallback) ? (a.fallback as Fallback) : d.fallback, silence: { db: num(s?.db, d.silence.db, -80, -10), min: num(s?.min, d.silence.min, 0.2, 10) },
+    look: LOOKS.some(l => l[0] === a.look) ? (a.look as Look) : d.look, loud: typeof a.loud === "number" && a.loud < 0 ? num(a.loud, -14, -30, -8) : 0, captions: bool(a.captions, false) };
 }
 const kinds = (x: unknown, d: Target[]): Target[] => (Array.isArray(x) ? TARGETS.map(t => t[0]).filter(k => x.includes(k)) : d);
 
@@ -126,6 +154,7 @@ export function sanitizePreset(raw: unknown): MontagePreset | null {
     ...((o => (o ? { overlay: o } : {}))(overlayOf((raw as { overlay?: unknown }).overlay))),
     ...((m => (m ? { music: m } : {}))(musicOf((raw as { music?: unknown }).music))),
     ...(TYPES.some(t => t.id === (raw as { type?: unknown }).type) ? { type: (raw as { type: string }).type } : {}),
+    ...((a => (a ? { auto: a } : {}))(autoOf((raw as { auto?: unknown }).auto))),
     ...((raw as { autoName?: unknown }).autoName === true ? { autoName: true } : {}),
   };
 }
@@ -178,6 +207,17 @@ export function planCut(c: MontagePreset["cut"], evs: MEvent[], dur: number, ran
   return { spans: keep.map(s => [s.a, s.b] as [number, number]), moments: keep.reduce((n, s) => n + s.v.n, 0) };
 }
 
+/** Passages sonores retenus : trop courts ecartes, puis coupes a la duree visee dans l'ordre de la video. */
+export function planSound(sound: readonly [number, number][], budget: number, maxSegs: number): [number, number][] {
+  const out: [number, number][] = []; let used = 0;
+  for (const [a, b] of sound) {
+    if (b - a < 0.5) continue;
+    const left = budget - used; if (left < 0.5 || out.length >= maxSegs) break;
+    const e = Math.min(b, a + left); out.push([a, e]); used += e - a;
+  }
+  return out;
+}
+
 /* ---------- vitesse ---------- */
 const RAMP: [number, number, number][] = [[-2, -1.5, 1.3], [-1.5, -1, 1.9], [-1, -0.5, 2.8], [-0.5, 0, 4], [0, 0.4, 0.25], [0.4, 1, 0.5]];
 /** Decoupe la sequence `sg` autour du point d'impact `p` selon `plan` (decalages relatifs, vitesse). Meme regle que le preset « Speed ramp » de l'editeur :
@@ -222,16 +262,25 @@ export const fillTitle = (tpl: string, v: Record<string, string | number>) => tp
 /** Applique le preset a l'etat du montage. Ne modifie pas `st` (copie). Chaque etape est facultative ; toute etape impossible est ignoree avec une note. */
 export function applyMontage(p: MontagePreset, st0: MState, env: MEnv): MResult {
   const st: MState = structuredClone(st0), notes: string[] = [];
-  st.fxs = st.fxs.filter(f => f.tag !== TAG); st.txts = st.txts.filter(t => t.tag !== TAG);   // on remplace les ajouts d'un precedent preset
+  st.fxs = st.fxs.filter(f => f.tag !== TAG); st.txts = st.txts.filter(t => t.tag !== TAG); if (st.caps) st.caps = st.caps.filter(c => c.tag !== TAG);   // on remplace les ajouts d'un precedent preset
   const fits = (segs: WSeg[]) => segs.length > 0 && segs.length <= env.maxSegs && layoutOf(segs).total <= env.maxTotal + 1e-6;
   let moments = 0;
 
   if (p.format.on) { st.aspect = p.format.aspect; st.layout = p.format.layout; }
 
+  /** Plan B sans moment fort : passages sonores ou video limitee a la duree visee. Faux si le preset n'en demande pas. */
+  const fallback = (): boolean => {
+    const budget = Math.min(env.maxTotal, p.cut.target > 0 ? p.cut.target : env.maxTotal), mode = p.auto?.fallback;
+    const spans: [number, number][] = mode === "silence" && env.sound ? planSound(env.sound, budget, env.maxSegs) : mode === "whole" && env.duration > 0 ? [[0, Math.min(env.duration, budget)]] : [];
+    if (!spans.length) return false;
+    st.segs = spans.map(([a, b]) => ({ s: a, e: b, speed: 1, zoom: 1, anim: false, tr: "cut", trd: 0.4 }));
+    notes.push(mode === "silence" ? "Aucun moment fort : silences coupés" : "Aucun moment fort : vidéo gardée"); return true;
+  };
+  if (!p.cut.on && p.auto?.fallback === "silence") fallback();
   if (p.cut.on) {
     const range: [number, number] = [Math.min(...st.segs.map(s => s.s)), Math.max(...st.segs.map(s => s.e))];
     const plan = planCut(p.cut, env.events, env.duration, range, env.maxTotal, env.maxSegs);
-    if (!plan.spans.length) notes.push("Aucun moment correspondant : la découpe est ignorée");
+    if (!plan.spans.length) { if (!fallback()) notes.push("Aucun moment correspondant : la découpe est ignorée"); }
     else {
       const tr = p.trans.on ? "fade" : "cut";
       st.segs = plan.spans.map(([a, b]) => ({ s: a, e: Math.min(b, env.duration || b), speed: 1, zoom: 1, anim: false, tr, trd: 0.4 }));
@@ -300,6 +349,15 @@ export function applyMontage(p: MontagePreset, st0: MState, env: MEnv): MResult 
   }
 
   if (p.actions.on) st.kb = { on: p.actions.visible, scale: p.actions.scale };
+  if (p.auto) {
+    if (st.look !== undefined) st.look = p.auto.look;
+    if (st.loud !== undefined) st.loud = p.auto.loud;
+    if (st.caps && p.auto.captions) {   // un sous-titre par moment ; deux moments a moins de 2 s : le plus marquant
+      const at = kept.map(e => ({ e, T: outTime(st.segs, L, e.video_time) as number })).sort((x, y) => x.T - y.T), pickd: typeof at = [];
+      for (const x of at) { const l = pickd[pickd.length - 1]; if (l && x.T - l.T < 2) { if (momentScore(x.e) > momentScore(l.e)) pickd[pickd.length - 1] = x; } else pickd.push(x); }
+      for (const x of pickd) { const s = Math.max(0, x.T - 0.2); st.caps.push({ s, e: Math.min(L.total, s + 1.8), t: env.labelOf(x.e), tag: TAG }); }
+    }
+  }
 
   return { state: st, notes, stats: { moments: moments || kept.length, segs: st.segs.length, total: L.total, fx: fxCount }, export: p.export };
 }

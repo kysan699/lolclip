@@ -152,6 +152,8 @@ pub struct ShortSpec {
     pub kb_icons: Vec<KbIcon>,
     #[serde(default)]
     pub kb: Vec<KbInst>,
+    #[serde(default)] pub look: String,   // rendu couleur (voir `look_chain`) ; absent ou inconnu = image telle quelle
+    #[serde(default)] pub loud: f64,      // volume vise en LUFS (-30..-8) ; 0 = mixage tel quel
 }
 
 fn default_blur_sigma() -> f64 { 5.0 }
@@ -259,6 +261,33 @@ fn trans_name(t: &str) -> Option<&'static str> {
         "fadewhite" => "fadewhite", "hblur" => "hblur",
         _ => return None,
     })
+}
+
+/// Rendu couleur : filtres appliques une seule fois a la video composee. Liste blanche ; None = aucun filtre ajoute.
+/// Matrice RVB (lignes R, V, B) puis droite `x * pente + decalage`, bornee a 0..1 entre les deux. MEMES nombres que `LOOKM` (editor.ts).
+/// La conversion vers RVB est explicite en bt709 (celle du fichier produit et des navigateurs) : sans cela ffmpeg supposerait du bt601.
+fn look_chain(look: &str) -> Option<String> {
+    let (m, k, o): ([f64; 9], f64, f64) = match look {
+        "vif" => ([1.2756, -0.2503, -0.0253, -0.0744, 1.0997, -0.0253, -0.0744, -0.2503, 1.3247], 1.08, -0.04),
+        "cinema" => ([0.9254, 0.1041, 0.0105, 0.0298, 0.9601, 0.0101, 0.0286, 0.0961, 0.8353], 1.14, -0.07),
+        "chaud" => ([1.148, -0.0618, -0.0062, -0.0172, 1.033, -0.0058, -0.0146, -0.0492, 0.9238], 1.0, 0.0),
+        "froid" => ([0.8939, -0.0126, -0.0013, -0.0043, 1.0057, -0.0014, -0.0047, -0.0157, 1.1204], 1.0, 0.0),
+        "nb" => ([0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722], 1.1, -0.05),
+        _ => return None,
+    };
+    let mix: Vec<String> = ["rr", "rg", "rb", "gr", "gg", "gb", "br", "bg", "bb"].iter().zip(m).map(|(n, v)| format!("{n}={v}")).collect();
+    let line = if k == 1.0 && o == 0.0 { String::new() } else {
+        let f = format!("'clip(val*{k}+{:.3},0,255)'", o * 255.0 + 0.5);   // +0,5 : arrondi au plus proche (la table tronque)
+        format!(",lutrgb=r={f}:g={f}:b={f}")
+    };
+    Some(format!("scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=bilinear+full_chroma_int+accurate_rnd,format=gbrp,colorchannelmixer={}{line},\
+                  scale=out_color_matrix=bt709:out_range=tv:flags=bilinear+full_chroma_int+accurate_rnd,format=yuv420p", mix.join(":")))
+}
+
+/// Volume normalise (loudnorm, une passe) : None = mixage tel quel. loudnorm sort en 192 kHz, d'ou le retour a 48 kHz.
+fn loud_chain(loud: f64) -> Option<String> {
+    if !loud.is_finite() || loud >= 0.0 { return None; }
+    Some(format!("loudnorm=I={:.1}:TP=-1.5:LRA=11,aresample=48000", loud.clamp(-30.0, -8.0)))
 }
 
 fn fx_push(parts: &mut Vec<String>, vl: &mut String, n: &mut usize, f: String) {
@@ -477,6 +506,8 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     let tmp = std::env::temp_dir().join("lolclip_export");
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let mut vl = cv.clone();
+    // --- rendu couleur : une seule fois, sur la video du jeu composee ---
+    if let Some(f) = look_chain(&spec.look) { parts.push(format!("[{vl}]{f}[vlook]")); vl = "vlook".into(); }
     // --- effets de la piste « Effets » : sur la video seule, avant incrustations, textes et overlay d'actions ---
     vl = fx_chain(&spec.fx, ow, oh, total, vl, &mut parts);
 
@@ -582,8 +613,9 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
         mix += &format!("[oa{k}]");
         cnt += 1;
     }
-    if cnt > 1 { parts.push(format!("{mix}amix=inputs={cnt}:duration=first:normalize=0[aout]")); }
-    else { parts.push(format!("[{main_lab}]anull[aout]")); }
+    let loud = loud_chain(spec.loud).map(|f| format!(",{f}")).unwrap_or_default();   // sur le mixage final (jeu, musique, incrustations)
+    if cnt > 1 { parts.push(format!("{mix}amix=inputs={cnt}:duration=first:normalize=0{loud}[aout]")); }
+    else { parts.push(format!("[{main_lab}]anull{loud}[aout]")); }
 
     // --- commande ---
     let out_dir = root.join("Shorts");
@@ -777,5 +809,44 @@ mod tests_icons {
         assert_eq!(bundled_icon(&dir, SWORD_ID), Some(p.clone()));   // 2e appel : fichier deja present
         assert!(bundled_icon(&dir, "https://ddragon.leagueoflegends.com/x.png").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_rendu {
+    use super::*;
+    const SPEC: &str = r#"{"video":"a.mp4","out_w":1080,"out_h":1920,"layout":"center","a":{"x":0,"y":0,"w":1,"h":1},"b":null,"pip_top":true,"pip_ratio":0.35,
+        "ass":null,"segs":[],"main_vol":1,"audios":[],"overlays":[],"stickers":[]"#;
+    #[test]
+    fn ancien_export_sans_rendu_ni_volume() {
+        let s: ShortSpec = serde_json::from_str(&format!("{SPEC}}}")).unwrap();
+        assert_eq!((s.look.as_str(), s.loud), ("", 0.0));
+        assert!(look_chain(&s.look).is_none() && loud_chain(s.loud).is_none());   // aucun filtre ajoute au graphe
+        let s: ShortSpec = serde_json::from_str(&format!("{SPEC},\"look\":\"vif\",\"loud\":-14}}")).unwrap();
+        assert_eq!((s.look.as_str(), s.loud), ("vif", -14.0));
+    }
+    #[test]
+    fn rendu_liste_blanche() {
+        for l in ["vif", "cinema", "chaud", "froid", "nb"] {
+            let f = look_chain(l).expect(l);
+            assert!(f.starts_with("scale=in_color_matrix=bt709") && f.ends_with("format=yuv420p") && f.contains("colorchannelmixer=rr="), "{f}");
+            assert!(!f.contains(['[', ']', ';', ' ', '\n']), "un seul maillon du graphe : {f}");
+        }
+        for l in ["", "none", "VIF", "vif,drawtext=text=x", "eq=contrast=2"] { assert!(look_chain(l).is_none(), "{l}"); }
+    }
+    #[test]
+    fn rendu_garde_les_gris() {   // vif et nb laissent un gris neutre ; chaud / froid penchent vers le rouge / le bleu
+        let sums = |l: &str| -> Vec<f64> {
+            let f = look_chain(l).unwrap(); let m = f.split("colorchannelmixer=").nth(1).unwrap().split(',').next().unwrap();
+            m.split(':').map(|p| p.split('=').nth(1).unwrap().parse::<f64>().unwrap()).collect::<Vec<_>>().chunks(3).map(|r| r.iter().sum()).collect()
+        };
+        for l in ["vif", "nb"] { for v in sums(l) { assert!((v - 1.0).abs() < 1e-3, "{l} {v}"); } }
+        assert!(sums("chaud")[0] > sums("chaud")[2] && sums("froid")[0] < sums("froid")[2]);
+    }
+    #[test]
+    fn volume_borne() {
+        assert_eq!(loud_chain(-14.0).unwrap(), "loudnorm=I=-14.0:TP=-1.5:LRA=11,aresample=48000");
+        assert!(loud_chain(-99.0).unwrap().starts_with("loudnorm=I=-30.0") && loud_chain(-1.0).unwrap().starts_with("loudnorm=I=-8.0"));
+        for v in [0.0, 3.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] { assert!(loud_chain(v).is_none(), "{v}"); }
     }
 }

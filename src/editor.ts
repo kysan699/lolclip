@@ -1,7 +1,6 @@
 /* Editeur de Shorts 9:16 : timeline multipiste (sequences, texte/stickers, audio, sous-titres), transitions,
    vitesse, zoom, cadrage et export. Module isole : rien ne tourne tant que l'editeur n'est pas ouvert. */
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
-import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { label, LEv, LGame } from "./labels";
 import { confirmDialog, contextMenu } from "./dialog";
@@ -12,11 +11,14 @@ import { Zf, Sp, clampZf, clampSp, zoomRect, spotRadii } from "./focus";
 import { clampTrd, canTransition, trState, TR_ESSENTIAL, TR_MAX } from "./transition";
 import { registerCmds, unregisterCmds, type Cmd } from "./cmd";
 import swordUrl from "./assets/sword.png";
-import { resolveCasts, deadSpans, type CastEnv, type CastMode, type SkillSnap } from "./casts";
+import { resolveCasts, dropAttacks, deadSpans, type CastEnv, type CastMode, type SkillSnap } from "./casts";
 import { AZERTY_LABELS, cancelScan, emptyData, fixLegacy, loadData, mergeScreen, readScreen, scan, type InputLike, type ScreenData, type Span } from "./screen";
 import { iconCandidates, phaseCount, phaseLabel, recastOf } from "./spells";
-import { allPresets, applyMontage, captureStyle, getAuto, planCut, TAG as MONT, TR_MIXED, type MEnv, type MEvent, type MontagePreset, type MState, type PFrame, type PMusic, type POverlay } from "./montage";
+import { applyMontage, captureStyle, defaultAuto, getAuto, LOOKS, planCut, TAG as MONT, TR_MIXED, type Look, type MEnv, type MEvent, type MontagePreset, type MResult, type MState, type PFrame, type PMusic, type POverlay } from "./montage";
 import { panelMontage, resetMontageUi, type MHost } from "./montageui";
+import type { MontagePlan } from "./autoassemble";
+import { listPresets, onPresets } from "./presetstore";
+import { activeItem, addItem, cancelItem, enqueueRender, onQueue, queueItems } from "./renderqueue";
 
 export interface EdGame extends LGame {
   title?: string | null;
@@ -31,7 +33,7 @@ export interface EdGame extends LGame {
 export interface Ctx { toast: (m: string, path?: string) => void; back: () => void; changed?: () => void }
 interface Box { x: number; y: number; w: number; h: number }
 interface Seg { zf?: Zf; sp?: Sp; off?: boolean; s: number; e: number; speed: number; zoom: number; anim: boolean; tr: string; trd: number }
-interface Cap { off?: boolean; s: number; e: number; t: string }
+interface Cap { off?: boolean; tag?: string; s: number; e: number; t: string }
 interface Aud { off?: boolean; tag?: string; path: string; name: string; at: number; src_in: number; len: number; fdur: number; vol: number; fi: number; fo: number; duck: boolean; el: HTMLAudioElement }
 interface Ovl { off?: boolean; path: string; name: string; x: number; y: number; w: number; at: number; src_in: number; len: number; fdur: number; vol: number; el: HTMLVideoElement }
 interface Lib { path: string; name: string; kind: "video" | "audio"; dur: number }
@@ -52,7 +54,7 @@ interface Act { id: string; cat: ActCat; key: string; label: string; name: strin
   /** Appui ecarte par le filtre « lancers reels » (recharge, sort pas appris, double appui) : affiche grise, jamais dans l'overlay ni l'export. */
   ghost?: boolean; why?: string }
 /** Retouches de l'utilisateur sur une action : decalage du debut (s), duree d'affichage (s), suppression. */
-interface ActEdit { ds?: number; len?: number; del?: boolean; ph?: number; force?: boolean }
+interface ActEdit { ds?: number; len?: number; del?: boolean; ph?: number; force?: boolean; /** Auto-attaque ajoutee a la main : son instant dans la VIDEO source (s). */ add?: number }
 /** Action placee sur la timeline de sortie (apres coupes, vitesse et retouches). */
 interface KAct extends Act { T: number; len: number }
 /** Une apparition d'icone : glisse de (x0,y0) vers (x1,y1) (centre de la carte, pixels de SORTIE). */
@@ -103,6 +105,10 @@ let segs: Seg[] = [], sel = 0, ci = 0, cursor = 0, starts: number[] = [], lens: 
 let peaks: number[] = [], manual: number[] = [], caps: Cap[] = [], txts: Txt[] = [], stks: Stk[] = [], auds: Aud[] = [], ovls: Ovl[] = [], mainVol = 1;
 let lib: Lib[] = [], safe = localStorage.getItem("vsafe") === "1";
 let style: Style = { ...DEF }, selItem: Sel = null, dirty = true, raf = 0, exporting = false, dragO = false;
+/** Ouverture en cours : un export ou un montage auto lance dans un editeur ferme depuis ne touche plus a l'etat du nouveau. */
+let session = 0, unPresets: (() => void) | null = null;
+/** Rendu couleur du montage et volume vise a l'export (LUFS, 0 = tel quel). */
+let look: Look = "none", loud = 0;
 let asp = "9:16", mz = "fit", tool: "sel" | "razor" = "sel", tz = 1, ro: ResizeObserver | null = null;
 /* calques du moniteur programme (mise en page « Fond flouté ») : deux rectangles libres posés sur le cadre de sortie */
 type Rect = { x: number; y: number; w: number; h: number };      // fractions du cadre de sortie ; x, y = coin haut-gauche (peut déborder du cadre)
@@ -121,7 +127,7 @@ let scr: ScreenData = emptyData(), scrErr = "", scrStop = false, scrTimer = 0, a
 const SHORT_VIDEO = 600;
 const imgs = new Map<string, HTMLImageElement>();
 let tipEl: HTMLElement | null = null, fsFn: (() => void) | null = null;
-let unl: UnlistenFn | null = null, keyFn: ((e: KeyboardEvent) => void) | null = null;
+let keyFn: ((e: KeyboardEvent) => void) | null = null;
 const dur = () => g.duration || 1;
 
 /* ================= modele de la timeline ================= */
@@ -280,6 +286,7 @@ function getActs(): Act[] {
   const m = kb.screen ? mergeScreen(leg.inputs, scr, cid) : { inputs: leg.inputs as InputLike[], hud: [], extra: [] };
   const inputs = m.inputs;
   const rc = resolveCasts(inputs, { ...castEnv(), hud: m.hud }, { mode: kb.cast, force: i => !!actEd[`spell:${inputs[i].ko ?? inputs[i].k}:${inputs[i].t.toFixed(2)}`]?.force });
+  const noAa = dropAttacks(inputs, castEnv(), { mode: kb.cast, force: i => !!actEd[`aa:A:${inputs[i].t.toFixed(2)}`]?.force });
   castIgnored = 0; castWhy = {};
   for (let n = 0; n < inputs.length; n++) {
     const e = inputs[n], ic = kbIcon(e.k, e.t), x = m.extra[n]; if (ic.skip) continue;
@@ -300,11 +307,16 @@ function getActs(): Act[] {
       const seen = x?.art ?? (ic.url ? undefined : x?.seen);   // ultime vole / forme, ou icone officielle indisponible (champion inconnu, hors ligne)
       out.push({ ...mk("spell", letter, summ ? `Sort d'invocateur (${letter})` : `Sort ${letter}${x?.art ? (cid === "Sylas" && e.k === "R" ? " (ultime volé)" : " (icône vue en jeu)") : ""}`), ...(seen ? { icon: seen } : {}) });
     }
-    else if (e.k === "A") out.push(mk("aa", "AA", `Auto-attaque (touche ${g.keys?.A ?? "A"})`));
+    else if (e.k === "A") {
+      const why = noAa.get(n);   // touche martelee : une epee par attaque possible
+      if (why === undefined) out.push(mk("aa", "AA", `Auto-attaque (touche ${g.keys?.A ?? "A"})`));
+      else { castIgnored++; castWhy[why] = (castWhy[why] ?? 0) + 1; if (kb.ghost) out.push({ ...mk("aa", "AA", `Appui ignoré — ${why}`), ghost: true, why }); }
+    }
     else if (e.k === "RC") out.push(mk("aa", "RC", "Clic droit"));
     else if (/^[1-7]$/.test(e.k) && ic.item && !ITEM_NOISE.has(ic.item)) out.push(mk("item", e.k, `${itemName(ic.item)} (touche ${e.k})`));
   }
   for (const e of g.events) if (e.mine && e.kind !== "assist") { const l = label(g, e); out.push({ id: `event:${e.kind}:${e.video_time.toFixed(2)}`, cat: "event", key: e.kind, label: l.title, name: l.title + (l.sub ? " " + l.sub : ""), icon: "", glyph: EVG[e.kind] ?? "★", t: e.video_time }); }
+  for (const [id, ed] of Object.entries(actEd)) if (typeof ed?.add === "number" && Number.isFinite(ed.add)) out.push({ id, cat: "aa", key: "A", label: "AA", name: "Auto-attaque (ajoutée à la main)", icon: SWORD_ID, glyph: "AA", t: ed.add });
   out.push(...detectClutch());
   return (actsCache = out.sort((x, y) => x.t - y.t));
 }
@@ -375,6 +387,16 @@ function deleteActs() {
   for (const id of actSel) (actEd[id] ??= {}).del = true;
   actSel = new Set(); actsTouched(); ctx.toast(`${n} action${n > 1 ? "s" : ""} supprimée${n > 1 ? "s" : ""} (restaurables dans l'onglet Actions)`);
 }
+/** Pose une auto-attaque (epee) a l'instant `T` de la timeline de sortie : parties sans touche enregistree, videos importees. Utilisable pendant la lecture. */
+function addAttack(T = cursor) {
+  if (trk.act.lock) return ctx.toast("La piste Actions est verrouillée");
+  const k = segs.findIndex((_, i) => T >= starts[i] - 0.001 && T < starts[i] + lens[i]); if (k < 0) return;
+  const t = segs[k].s + Math.max(0, T - starts[k]) * segs[k].speed, id = `aa:+:${t.toFixed(2)}`;
+  if (actEd[id] && !actEd[id].del) return;
+  actEd[id] = { add: t }; kb.cats.aa = true; saveKb(); actsCache = null; actsTouched();
+}
+/** Oublie les retouches de la selection, sans perdre les auto-attaques ajoutees a la main. */
+function resetTiming() { for (const id of actSel) { const add = actEd[id]?.add; if (add === undefined) delete actEd[id]; else actEd[id] = { add }; } actsCache = null; actsTouched(); }
 /** Couleurs des bordures : sorts classiques cyan, sorts d'invocateur dore, auto-attaques rouge (epee), objets vert, clutch rose. */
 const KC = { spell: "#4fd8ff", summ: "#ffc83d", aa: "#e8624f", item: "#6df0a9", clutch: "#f472b6" };
 const actCol = (a: Act) => (a.cat === "spell" ? (a.key === "D" || a.key === "F" ? KC.summ : KC.spell) : a.cat === "aa" ? KC.aa : a.cat === "item" ? KC.item : a.cat === "clutch" ? KC.clutch : KC.spell);
@@ -582,6 +604,24 @@ function fxRgb(d: number) {   // glitch : canaux rouge / bleu decales de part et
   }
   cv.globalCompositeOperation = "source-over";
 }
+/* ----- rendu couleur : matrice RVB (lignes R, V, B) puis droite `x * pente + decalage`. MEMES nombres que `look_chain` (shorts.rs) : tout changement se fait des deux cotes. ----- */
+const LOOKM: Record<Exclude<Look, "none">, [number[], number, number]> = {
+  vif: [[1.2756, -0.2503, -0.0253, -0.0744, 1.0997, -0.0253, -0.0744, -0.2503, 1.3247], 1.08, -0.04],
+  cinema: [[0.9254, 0.1041, 0.0105, 0.0298, 0.9601, 0.0101, 0.0286, 0.0961, 0.8353], 1.14, -0.07],
+  chaud: [[1.148, -0.0618, -0.0062, -0.0172, 1.033, -0.0058, -0.0146, -0.0492, 0.9238], 1, 0],
+  froid: [[0.8939, -0.0126, -0.0013, -0.0043, 1.0057, -0.0014, -0.0047, -0.0157, 1.1204], 1, 0],
+  nb: [[0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722], 1.1, -0.05],
+};
+/** Filtres SVG utilises par le canevas de l'apercu (calcul en sRGB, comme ffmpeg). */
+const lookSvg = () => `<svg width="0" height="0" style="position:absolute" aria-hidden="true">${Object.entries(LOOKM).map(([k, [m, a, b]]) => `<filter id="lk-${k}" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB"><feColorMatrix values="${[0, 3, 6].map(i => m.slice(i, i + 3).join(" ") + " 0 0").join(" ")} 0 0 0 1 0"/><feComponentTransfer>${["R", "G", "B"].map(c => `<feFunc${c} type="linear" slope="${a}" intercept="${b}"/>`).join("")}</feComponentTransfer></filter>`).join("")}</svg>`;
+/** Rendu couleur de l'image composee, avant les effets, les incrustations, les textes et l'overlay d'actions (meme place que dans l'export). */
+function applyLook() {
+  if (look === "none") return;
+  fxc.save(); fxc.clearRect(0, 0, W, H); fxc.filter = `url(#lk-${look})`; fxc.drawImage(cvEl, 0, 0); fxc.restore();
+  cv.drawImage(fxc.canvas, 0, 0);
+}
+const lookOf = (x: unknown): Look => LOOKS.find(l => l[0] === x)?.[0] ?? "none";
+const loudOf = (x: unknown) => (typeof x === "number" && Number.isFinite(x) && x < 0 ? clamp(x, -30, -8) : 0);
 /** Applique les effets actifs a l'image deja composee (avant incrustations, textes et overlay d'actions). */
 function applyFx() {
   if (!fxs.length || !shown("fx")) return;
@@ -693,12 +733,15 @@ function panelFx(pn: HTMLElement) {
     ${row(`${d.param} : <b id="fxav">${d.fmt(sf.a)}</b>`, `<input id="fxa" type="range" min="${d.lo}" max="${d.hi}" step="${d.step}" value="${sf.a}">`)}
     <div class="edrow"><button class="btn s" id="fxdup">Dupliquer</button><button class="btn s" id="fxdel">Supprimer</button></div></div>`; })()
     : `<p class="hint">Clique un effet de la piste « Effets » pour régler sa durée et son intensité.</p>`;
-  pn.innerHTML = `${insp}<div class="grp"><div class="lbl">Bibliothèque de presets</div>
+  pn.innerHTML = `${insp}<div class="grp"><div class="lbl">Rendu couleur</div>
+    ${row("Toute la vidéo", `<select id="lookb" title="Appliqué à l'image du jeu, pas aux textes ni aux icônes">${opts(LOOKS, look)}</select>`)}</div>
+    <div class="grp"><div class="lbl">Bibliothèque de presets</div>
     <p class="hint">Clique un preset pour l'appliquer à la tête de lecture, ou glisse-le sur la timeline.</p>
     ${PRESET_GROUPS.map(([gid, gname, list]) => `<div class="plbl">${gname}</div><div class="pgrid">${list.map(p => `<button class="pcard" data-p="${p.id}" title="${esc(p.sub)}"><i>${p.ico}</i><b>${esc(p.name)}</b><small>${esc(p.sub)}</small></button>`).join("")}</div>${gid === "time" ? `
       <div class="popt">${row(`Zone autour de la tête de lecture : <b id="pwv">${pWin.toFixed(1)} s</b>`, `<input id="pw" type="range" min="0.6" max="8" step="0.2" value="${pWin}">`)}
       <label class="chk"><input id="pwh" type="checkbox"${pWhole ? " checked" : ""}><span>Appliquer à toute la séquence</span></label></div>` : ""}${gid === "cam" ? `<div class="edrow"><button class="btn s" id="pkill">Zoom punch sur tous mes kills</button></div>` : ""}`).join("")}</div>`;
   pn.querySelectorAll<HTMLElement>(".pcard").forEach(dragPreset);
+  const lk = pn.querySelector<HTMLSelectElement>("#lookb")!; lk.onchange = () => { look = lookOf(lk.value); dirty = true; };
   const pw = pn.querySelector<HTMLInputElement>("#pw"); if (pw) pw.oninput = () => { pWin = Number(pw.value); $("#pwv").textContent = `${pWin.toFixed(1)} s`; };
   const ph = pn.querySelector<HTMLInputElement>("#pwh"); if (ph) ph.onchange = () => { pWhole = ph.checked; };
   const pk = pn.querySelector<HTMLElement>("#pkill"); if (pk) pk.onclick = punchKills;
@@ -884,10 +927,11 @@ function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
       ...(A0?.ghost ? [{ label: "Compter comme un lancer", hint: "appui ignoré : " + (A0.why ?? "sans effet"), run: () => { for (const x of actSel) (actEd[x] ??= {}).force = true; actsCache = null; actsTouched(); } }] : []),
       ...(A0?.icons && A0.icons.length > 1 ? [{ sep: true, label: "" }, ...A0.icons.map((_, ph) => ({ label: `Sort ${A0.key} : ${phaseLabel(A0.key, ph)}${ph ? " (réactivation)" : " (lancement)"}${A0.ph === ph ? "  ✓" : ""}`,
         run: () => { for (const x of actSel) { const t0 = getActs().find(a => a.id === x); if (t0?.icons && t0.key === A0.key) (actEd[x] ??= {}).ph = ph; } actsTouched(); } }))] : []),
+      { label: "Ajouter une auto-attaque ici", hint: "X", run: () => addAttack(T) },
       { label: "Découper ±3 s autour (clip)", disabled: !A0 || isLocked("seg"), run: () => { if (A0) clipAround(A0.T, A0.len); } },
       { sep: true, label: "" },
       { label: n > 1 ? `Supprimer ${n} actions` : "Supprimer l'action", hint: "Suppr", danger: true, run: deleteActs },
-      { label: "Réinitialiser le timing", run: () => { for (const x of actSel) delete actEd[x]; actsTouched(); } },
+      { label: "Réinitialiser le timing", run: resetTiming },
       { sep: true, label: "" }, { label: "Tout sélectionner", hint: "Ctrl+A", run: () => { actSel = new Set(kbActions(false).map(a => a.id)); drawMaster(); renderPanel(); } },
     ]);
   }
@@ -917,6 +961,7 @@ function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
   const tr = row ? trk[row] : null;
   contextMenu(e, [
     { label: "Placer la tête de lecture ici", run: () => seekOut(T) },
+    ...(row === "act" ? [{ label: "Ajouter une auto-attaque ici", hint: "X", run: () => addAttack(T) }] : []),
     { label: "Couper tout à la tête de lecture", hint: "Ctrl+K", run: () => cutTargets(true) },
     { sep: true, label: "" },
     { label: snapOn ? "Désactiver le magnétisme" : "Activer le magnétisme", hint: "S", run: toggleSnap },
@@ -927,12 +972,12 @@ function timelineMenu(e: MouseEvent, tAt: (x: number) => number) {
 /* ================= historique Undo / Redo ================= */
 /** Instantane du MONTAGE (metadonnees uniquement : sequences, elements, retouches d'actions). Les medias importes sont references par leur
  *  chemin ; leurs elements <video>/<audio> (donc leurs tampons) ne sont jamais conserves dans l'historique. */
-interface HState { segs: Seg[]; txts: Txt[]; stks: Stk[]; caps: Cap[]; fxs: Fx[]; ovls: Omit<Ovl, "el">[]; auds: Omit<Aud, "el">[]; actEd: Record<string, ActEdit> }
+interface HState { segs: Seg[]; txts: Txt[]; stks: Stk[]; caps: Cap[]; fxs: Fx[]; ovls: Omit<Ovl, "el">[]; auds: Omit<Aud, "el">[]; actEd: Record<string, ActEdit>; look: Look; loud: number }
 const HIST_MAX = 50;
 let undoS: HState[] = [], redoS: HState[] = [], histCur: HState | null = null, histKey = "";
 const histSnap = (): HState => ({
   segs: structuredClone(segs), txts: structuredClone(txts), stks: structuredClone(stks), caps: structuredClone(caps), fxs: structuredClone(fxs),
-  ovls: ovls.map(o => { const { el: _e, ...m } = o; return m; }), auds: auds.map(a => { const { el: _e, ...m } = a; return m; }), actEd: structuredClone(actEd),
+  ovls: ovls.map(o => { const { el: _e, ...m } = o; return m; }), auds: auds.map(a => { const { el: _e, ...m } = a; return m; }), actEd: structuredClone(actEd), look, loud,
 });
 function histBtns() {
   const u = document.querySelector<HTMLButtonElement>("#undob"), r = document.querySelector<HTMLButtonElement>("#redob");
@@ -957,7 +1002,7 @@ function parseProject(json: string): HState | null {
     const st = JSON.parse(json)?.state, arr = (k: string) => (Array.isArray(st?.[k]) ? st[k] : null);
     const segsIn = arr("segs"); if (!segsIn || !segsIn.length || segsIn.length > 30) return null;
     if (!segsIn.every((x: Seg) => x && Number.isFinite(x.s) && Number.isFinite(x.e) && x.e > x.s && x.s >= 0 && Number.isFinite(x.speed) && x.speed > 0)) return null;
-    return { segs: segsIn, txts: arr("txts") ?? [], stks: arr("stks") ?? [], caps: arr("caps") ?? [], fxs: arr("fxs") ?? [], ovls: arr("ovls") ?? [], auds: arr("auds") ?? [], actEd: st.actEd && typeof st.actEd === "object" ? st.actEd : {} };
+    return { segs: segsIn, txts: arr("txts") ?? [], stks: arr("stks") ?? [], caps: arr("caps") ?? [], fxs: arr("fxs") ?? [], ovls: arr("ovls") ?? [], auds: arr("auds") ?? [], actEd: st.actEd && typeof st.actEd === "object" ? st.actEd : {}, look: lookOf(st.look), loud: loudOf(st.loud) };
   } catch { return null; }
 }
 /** Applique un montage SANS perdre l'etat courant : celui-ci est empile dans l'Undo (Ctrl+Z revient en arriere). */
@@ -1014,11 +1059,11 @@ async function versionsDrawer() {
 function histRestore(st: HState) {
   const pool = new Map<string, HTMLMediaElement[]>(), put = (key: string, el: HTMLMediaElement) => { const a = pool.get(key); if (a) a.push(el); else pool.set(key, [el]); };
   ovls.forEach(o => put("v:" + o.path, o.el)); auds.forEach(a => put("a:" + a.path, a.el));
-  segs = structuredClone(st.segs); txts = structuredClone(st.txts); stks = structuredClone(st.stks); caps = structuredClone(st.caps); fxs = structuredClone(st.fxs); actEd = structuredClone(st.actEd);
+  segs = structuredClone(st.segs); txts = structuredClone(st.txts); stks = structuredClone(st.stks); caps = structuredClone(st.caps); fxs = structuredClone(st.fxs); actEd = structuredClone(st.actEd); look = st.look; loud = st.loud;
   ovls = st.ovls.map(m => ({ ...structuredClone(m), el: (pool.get("v:" + m.path)?.pop() ?? mkVideo(m.path)) as HTMLVideoElement })) as Ovl[];
   auds = st.auds.map(m => ({ ...structuredClone(m), el: (pool.get("a:" + m.path)?.pop() ?? mkAudio(m.path)) as HTMLAudioElement })) as Aud[];
   for (const arr of pool.values()) arr.forEach(el => el.pause());
-  sel = clamp(sel, 0, segs.length - 1); selItem = null; msel = new Set(); actSel = new Set(); kbCache = null;
+  sel = clamp(sel, 0, segs.length - 1); selItem = null; msel = new Set(); actSel = new Set(); kbCache = null; actsCache = null;   // actEd change la liste des actions
   lay(); saveFx(); saveActEd(); update(); seekOut(Math.min(cursor, total)); drawMaster(); renderPanel(); dirty = true;
   histCur = histSnap(); histKey = JSON.stringify(histCur); histBtns();
 }
@@ -1045,7 +1090,7 @@ function setAspect(a: string, init = false) {
   const [w, h] = ASP[a] ?? ASP["9:16"]; asp = ASP[a] ? a : "9:16"; OW = w; OH = h; W = w / 2; H = h / 2;
   localStorage.setItem("vasp", asp);
   if (init) return;
-  cvEl.width = W; cvEl.height = H; tc.canvas.width = W; tc.canvas.height = H;
+  for (const c of [cvEl, tc.canvas, fxc.canvas, fxg.canvas]) { c.width = W; c.height = H; }
   bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
   fitBox("A"); fitBox("B"); resetLayers(); saveComposition(); applyBoxes(); layoutMonitor(); applySafe(); renderPanel(); dirty = true;
 }
@@ -1320,7 +1365,7 @@ function bindGizmo() {
 
 /* ================= ouverture / fermeture ================= */
 export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null = null, auto: AutoMontage | null = null) {
-  closeEditor(); restoreNext = restore; resetMontageUi();
+  closeEditor(); session++; curExp = null; restoreNext = restore; resetMontageUi(); look = "none"; loud = 0;
   g = game; ctx = c; alive = true; SFPS = game.fps && game.fps > 0 ? game.fps : 60; layout = "blur"; active = "A"; tab = "seq"; tool = "sel"; tz = 1; rects = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, background: { x: 0, y: 0, w: 1, h: 1 } }; bgCrop = { x: 0, y: 0, w: 1, h: 1 }; blurSigma = 5; cropMode = false; layerLock = { gameplay: true, background: true }; selectedLayer = "gameplay";
   peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true; fxs = []; wave = null; loadActEd(); loadFx(); loadTrk(); void loadWave(); kbSel = false;
   try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
@@ -1342,7 +1387,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   // valeurs par defaut : l'editeur reste utilisable meme si la video ne se charge pas
   const host = $("#page"); host.classList.add("ed-mode");
   host.innerHTML = `
-  <div class="ed" id="ed">
+  <div class="ed" id="ed">${lookSvg()}
     <header class="edbar">
       <button class="back" id="eback" title="Retour : ferme l'éditeur">← Retour</button><b class="ttl">Éditeur vertical</b><small>${esc(g.title || g.champion || "Partie récupérée")}</small><span class="sp"></span>
       ${indicator("ed")}<button class="btn s" id="emont" title="Presets de montage : applique une recette en un clic" aria-haspopup="menu">⚡ Presets ▾</button><button class="btn s" id="ever" title="Versions du montage : points de sauvegarde, aperçu, restauration">Versions</button>
@@ -1408,7 +1453,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
     if (restoreNext) { const r = restoreNext; restoreNext = null; if (applyProject(r)) ctx.toast("Brouillon restauré"); else ctx.toast("Brouillon illisible : ignoré"); scheduleScreen(300); }
     else if (auto) void autoMontage(auto);
     else {   // preset choisi « a l'ouverture » (jamais d'export automatique) ; sans evenements (video importee), on lit d'abord le score
-      const ap = allPresets().find(x => x.id === getAuto());
+      const ap = listPresets().find(x => x.id === getAuto());
       if (ap && ap.cut.on && !g.events.length && kb.screen) void autoMontage({ preset: ap, export: false });
       else { if (ap) runMontage({ ...ap, export: false }); scheduleScreen(300); }
     }
@@ -1448,21 +1493,15 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   const zsel = $<HTMLSelectElement>("#mzoom"); zsel.onchange = () => { mz = zsel.value; localStorage.setItem("vmz", mz); layoutMonitor(); zsel.blur(); };
   bindMonitorView();
   $("#safeb").onclick = () => { safe = !safe; localStorage.setItem("vsafe", safe ? "1" : "0"); applySafe(); }; applySafe();
-  $("#eexp").onclick = exportNow; $("#ecan").onclick = () => invoke("cancel_export");
+  $("#eexp").onclick = () => void exportNow(); $("#ecan").onclick = cancelExport;
   $("#tabs").onclick = e => { const t = (e.target as HTMLElement).closest<HTMLElement>("button[data-t]")?.dataset.t; if (t) { tab = t; if (t === "kb" && kb.on) { kbSel = true; selItem = null; } else if (t !== "kb") kbSel = false; renderPanel(); dirty = true; } };
   bindOverview(); bindMaster(); bindCanvas(); bindGizmo();
   keyFn = onKey; document.addEventListener("keydown", keyFn);
   cpFn = () => { setTimeout(checkpoint, 0); }; for (const ev of ["pointerup", "click", "keyup", "change"]) document.addEventListener(ev, cpFn);   // point de controle apres chaque geste
   // et, de facon synchrone, AVANT chaque nouveau geste (phase de capture, avant tout gestionnaire) : deux actions rapprochees ne sont jamais fusionnees
   for (const ev of ["pointerdown", "keydown"]) document.addEventListener(ev, checkpoint, true);
-  listen<number>("export-progress", e => {
-    const p = Math.round(e.payload * 100);
-    const bar = document.querySelector<HTMLElement>("#ebar"); if (bar) bar.style.width = p + "%";
-    const t = document.querySelector<HTMLElement>("#epct"); if (t) t.textContent = p + " %";
-  }).then(u => { if (alive) unl = u; else u(); });
-
   layoutMonitor(); renderPanel(); update(); ensureKbData();
-  registerEditorCmds();
+  registerEditorCmds(); unPresets = onPresets(registerEditorCmds);   // menu et palette suivent les presets (creation, favori, suppression)
   raf = requestAnimationFrame(tick);
 }
 const SWORD = `<img class="swd" src="${swordUrl}" alt="Auto-attaque" draggable="false">`;
@@ -1483,7 +1522,7 @@ export function closeEditor() {
   if (keyFn) document.removeEventListener("keydown", keyFn);
   if (cpFn) { for (const ev of ["pointerup", "click", "keyup", "change"]) document.removeEventListener(ev, cpFn); for (const ev of ["pointerdown", "keydown"]) document.removeEventListener(ev, checkpoint, true); cpFn = null; }
   undoS = []; redoS = []; histCur = null;
-  keyFn = null; unl?.(); unl = null;
+  keyFn = null; unPresets?.(); unPresets = null;
   if (fsFn) { window.removeEventListener("resize", fsFn); document.removeEventListener("fullscreenchange", fsFn); fsFn = null; }
   if (document.fullscreenElement) document.exitFullscreen();
   tipEl?.remove(); tipEl = null;
@@ -1622,6 +1661,7 @@ function onKey(e: KeyboardEvent) {
   else if (k === "i") trimIn();
   else if (k === "o") trimOut();
   else if (k === "m") addMarker();
+  else if (k === "x" && !mod) { if (!e.repeat) addAttack(); }
   else if (k === "arrowleft") { e.preventDefault(); if (mod) seekOut(cursor - 5); else if (e.shiftKey) { v.pause(); seekOut(cursor - 1 / SFPS); } else seekOut(cursor - 1); }   // Ctrl : 5 s · Maj : 1 image (comme le Replay)
   else if (k === "arrowright") { e.preventDefault(); if (mod) seekOut(cursor + 5); else if (e.shiftKey) { v.pause(); seekOut(cursor + 1 / SFPS); } else seekOut(cursor + 1); }
   else if (k === ",") { v.pause(); seekOut(cursor - 1 / SFPS); }
@@ -1661,6 +1701,7 @@ function registerEditorCmds() {
     { id: "e.dup", group: M, label: "Dupliquer la sélection", keys: "Ctrl+D", run: () => dupTargets() }, { id: "e.off", group: M, label: "Activer / désactiver la sélection", keys: "Maj+E", run: () => toggleOff(selTargets()) },
     { id: "e.desel", group: M, label: "Désélectionner", keys: "Échap", run: () => { selItem = null; msel = new Set(); actSel = new Set(); drawMaster(); renderPanel(); dirty = true; } },
     { id: "e.in", group: M, label: "Début de la séquence ici", keys: "I", run: trimIn }, { id: "e.out", group: M, label: "Fin de la séquence ici", keys: "O", run: trimOut },
+    { id: "e.aa", group: M, label: "Ajouter une auto-attaque (épée)", keys: "X", kw: "aa attaque frise", run: () => addAttack() },
     { id: "e.mark", group: M, label: "Poser un marqueur", keys: "M", run: addMarker }, { id: "e.seg", group: M, label: "Ajouter une séquence (10 s)", run: addSeg },
     { id: "e.undo", group: M, label: "Annuler", keys: "Ctrl+Z", run: undo }, { id: "e.redo", group: M, label: "Rétablir", keys: "Ctrl+Y · Ctrl+Maj+Z", run: redo },
     { id: "e.punch", group: M, label: "Zoom punch sur tous mes kills", kw: "impact", run: punchKills }, { id: "e.snap", group: M, label: "Magnétisme : activer / couper", keys: "S", kw: "aimant snapping", run: toggleSnap },
@@ -1674,13 +1715,13 @@ function registerEditorCmds() {
     { id: "n.zf", group: N, label: "Zoom de la timeline : tout voir", keys: "Maj+Z", run: () => setTz(1) },
     { id: "n.fs", group: N, label: "Plein écran de l'aperçu", keys: "F", run: togglePreviewFs }, { id: "n.safe", group: N, label: "Zones de sécurité TikTok / Shorts", run: click("#safeb") },
     { id: "n.mfit", group: N, label: "Moniteur : ajuster à la fenêtre", run: () => setMonitorZoom("fit") }, { id: "n.m100", group: N, label: "Moniteur : taille réelle 100 %", run: () => setMonitorZoom("100") },
-    { id: "p.exp", group: P, label: "Exporter le short", keys: "Ctrl+E", kw: "rendu video mp4", run: () => void exportNow() }, { id: "p.can", group: P, label: "Annuler l'export en cours", run: () => void invoke("cancel_export") },
+    { id: "p.exp", group: P, label: "Exporter le short", keys: "Ctrl+E", kw: "rendu video mp4", run: () => void exportNow() }, { id: "p.can", group: P, label: "Annuler l'export en cours", run: cancelExport },
     { id: "p.ver", group: P, label: "Enregistrer une version maintenant", keys: "Ctrl+S", kw: "sauvegarde snapshot", run: () => void quickVersion() }, { id: "p.vers", group: P, label: "Ouvrir les versions du montage", kw: "historique restaurer", run: () => void versionsDrawer() },
     { id: "p.pk", group: P, label: "Détecter les moments forts audio", kw: "pics suggestions", run: () => void detect() }, { id: "p.back", group: P, label: "Fermer l'éditeur", run: click("#eback") },
     ...Object.keys(ASP).map((a): Cmd => ({ id: "f." + a, group: "Format", label: `Format de sortie ${a}`, kw: "ratio aspect", run: () => { const sl = document.querySelector<HTMLSelectElement>("#asp"); if (sl) sl.value = a; setAspect(a); } })),
     ...TABS.map(([k, l]): Cmd => ({ id: "t." + k, group: "Panneau", label: `Panneau : ${l}`, run: click(`#tabs [data-t="${k}"]`) })),
     ...PRESET_GROUPS.flatMap(([, gn, items]) => items.map((it): Cmd => ({ id: "x." + it.id, group: gn, label: it.name, kw: `${it.sub} effet preset`, run: () => applyFxPreset(it.id) }))),
-    ...allPresets().map((p): Cmd => ({ id: "m." + p.id, group: "Presets de montage", label: `Preset de montage : ${p.name}`, kw: `montage automatique recette ${p.desc}`, run: () => runMontage(p) })),
+    ...listPresets().map((p): Cmd => ({ id: "m." + p.id, group: "Presets de montage", label: `${p.isFavorite ? "★ " : ""}Preset de montage : ${p.name}`, kw: `montage automatique recette ${p.desc}`, run: () => void runMontage(p) })),
     { id: "m.cap", group: "Presets de montage", label: "Enregistrer mon montage actuel comme preset", kw: "capturer style recette", run: () => { tab = "pre"; resetMontageUi(); renderPanel(); document.querySelector<HTMLElement>("#mcap")?.click(); } },
   ];
   registerCmds("editor", list);
@@ -1752,6 +1793,7 @@ function draw() {
   else { compose(tc); cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); cv.drawImage(tc.canvas, (W * (1 - z)) / 2, (H * (1 - z)) / 2, W * z, H * z); }
   paintSpot();
   paintTransition();   // transition d'entree de la sequence (apercu approche : l'export utilise le vrai filtre xfade)
+  applyLook();   // rendu couleur
   applyFx();   // effets de la piste « Effets » : sur la video seule, avant incrustations, textes et actions
   if (shown("ovl")) for (const o of ovls) if (!o.off && cursor >= o.at && cursor < o.at + o.len && o.el.readyState >= 2 && o.el.videoWidth) {
     const w = o.w * W, h = w * (o.el.videoHeight / o.el.videoWidth);
@@ -2002,7 +2044,7 @@ function drawMaster() {
   const on = (k: Kind, i: number) => ((selItem && selItem.k === k && selItem.i === i) || msel.has(`${k}:${i}`) ? " sel" : "") + (itemsOf(k)[i]?.off ? " off" : "");
   const LH = 20, pps = wpx / T, laneEnd: number[] = [];
   // anti-spam : memes cat+nom dans 0,3 s = 1 marqueur ; au dezoom, les epees (auto-attaques) se regroupent par paquets de 16 px
-  const A2 = groupNear(kbActions(false), a => a.cat === "aa" ? "aa" : `${a.cat}|${a.key}|${a.name}|${a.ghost ? 1 : 0}`, a => a.cat === "aa" ? Math.max(0.3, 40 / pps) : 0.3);
+  const A2 = groupNear(kbActions(false), a => a.cat === "aa" ? `aa|${a.ghost ? 1 : 0}` : `${a.cat}|${a.key}|${a.name}|${a.ghost ? 1 : 0}`, a => a.cat === "aa" ? Math.max(0.3, 16 / pps) : 0.3);
   // un couloir se libere a la fin du bloc AFFICHE (groupe compris) ; jusqu'a 6 couloirs pour que les combos restent lisibles
   const lanes = A2.map(g => {
     let l = laneEnd.findIndex(en => en <= g.T + 0.001);
@@ -2359,17 +2401,33 @@ const montEnv = (): MEnv => ({
   events: g.events as unknown as MEvent[], duration: dur(), champion: g.champion, maxTotal: MAXT, maxSegs: 30,
   labelOf: e => label(g, e as never).title, fxDef: k => (k in FXD ? FXD[k as FxKind] : null), transOk: k => TRANS.some(t => t[0] === k),
 });
-const montState = (): MState => ({ segs: structuredClone(segs), fxs: structuredClone(fxs), txts: structuredClone(txts), aspect: asp, layout, kb: { on: kb.on, scale: kb.scale } });
+const montState = (): MState => ({ segs: structuredClone(segs), fxs: structuredClone(fxs), txts: structuredClone(txts), caps: structuredClone(caps), look, loud, aspect: asp, layout, kb: { on: kb.on, scale: kb.scale } });
 function setLayoutTo(l: Layout) { layout = l; active = "A"; resetBoxes(); selectedLayer = layout === "blur" ? "gameplay" : null; buildBoxes(); saveComposition(); dirty = true; }
-/** Applique un preset de montage : un seul pas d'annulation (Ctrl+Z), version de securite « Avant preset », puis resume. */
-function runMontage(p: MontagePreset) {
-  if (!alive || exporting) return;
-  if (p.cut.on && isLocked("seg")) return ctx.toast("La piste Vidéo est verrouillée : déverrouille-la pour appliquer ce preset.");
+/** Applique un preset de montage au montage en cours. Faux si rien n'a ete applique. */
+function runMontage(p: MontagePreset): boolean {
+  if (!alive) return false;
+  const env = montEnv(), r = applyMontage(p, montState(), env), all: [number, number] = [Math.min(...segs.map(x => x.s)), Math.max(...segs.map(x => x.e))];
+  if (p.auto?.fallback === "silence" && !env.sound && (!p.cut.on || !planCut(p.cut, env.events, env.duration, all, env.maxTotal, env.maxSegs).spans.length))
+    r.notes.push("Silences non coupés ici : passe par l'auto-montage (onglet Presets du menu)");
+  return applyResult(p, r);
+}
+/** Plan deja construit (autoassemble.ts) : son etat est pris tel quel, les effets, textes et sous-titres poses a la main sont gardes. */
+function runPlan(plan: MontagePlan): boolean {
+  if (!alive) return false;
+  const st = structuredClone(plan.state), d = dur(), mine = <T extends { tag?: string }>(a: T[]) => structuredClone(a.filter(x => x.tag !== MONT));
+  st.fxs = [...mine(fxs), ...st.fxs]; st.txts = [...mine(txts), ...st.txts]; st.caps = [...mine(caps), ...(st.caps ?? [])].sort((a, b) => a.s - b.s);
+  for (const x of st.segs) if (x.e > d && d - x.s >= 0.2) x.e = d;   // duree lue par ffmpeg et par le lecteur : quelques millisecondes d'ecart
+  return applyResult(plan.preset, { state: st, notes: plan.notes.slice(), stats: plan.stats, export: false });
+}
+/** Pose un resultat de montage : un seul pas d'annulation (Ctrl+Z), version de securite « Avant preset », puis resume. */
+function applyResult(p: MontagePreset, r: MResult): boolean {
+  if (!alive || exporting) return false;
+  if (p.cut.on && isLocked("seg")) { ctx.toast("La piste Vidéo est verrouillée : déverrouille-la pour appliquer ce preset."); return false; }
   v.pause(); checkpoint();
   void snapNow("safety", `Avant preset « ${p.name} »`).catch(() => { /* la version de securite est un plus */ });
-  const r = applyMontage(p, montState(), montEnv()), s = r.state;
+  const s = r.state;
   if (p.format.on) { if (s.aspect !== asp) setAspect(s.aspect); if (s.layout !== layout) setLayoutTo(s.layout as Layout); }
-  segs = s.segs as Seg[]; fxs = s.fxs as Fx[]; txts = s.txts as Txt[];
+  segs = s.segs as Seg[]; fxs = s.fxs as Fx[]; txts = s.txts as Txt[]; caps = s.caps ?? caps; look = lookOf(s.look); loud = loudOf(s.loud);
   if (p.frame) {
     if (p.frame.asp === asp && p.frame.layout === layout) applyPreset({ name: "", ...p.frame });
     else r.notes.push("Cadrage du preset ignoré : son format ou sa mise en page a changé (« Actualiser » dans le preset)");
@@ -2383,6 +2441,7 @@ function runMontage(p: MontagePreset) {
   checkpoint();   // tout le preset = une seule etape d'annulation
   ctx.toast(`Preset « ${p.name} » appliqué : ${segs.length} séquence${segs.length > 1 ? "s" : ""} · ${total.toFixed(1)} s · ${r.stats.fx} effet${r.stats.fx > 1 ? "s" : ""}${r.notes.length ? " — " + r.notes.join(" ; ") : ""} (Ctrl+Z pour annuler)`);
   if (r.export) void exportNow();
+  return true;
 }
 /** Musique du preset : posee en boucle sur toute la duree (remplace celle d'un preset precedent ; les autres pistes ne bougent pas). */
 function setMusic(m: PMusic | undefined) {
@@ -2395,56 +2454,68 @@ function setMusic(m: PMusic | undefined) {
 }
 const currentFrame = (): PFrame => ({ layout, asp, A: { ...boxes.A }, B: { ...boxes.B }, pipTop, pipRatio, rects: { gameplay: { ...rects.gameplay }, background: { ...rects.background } }, bgCrop: { ...bgCrop }, blurSigma });
 const currentOverlay = (): POverlay => ({ x: kb.x, y: kb.y, orient: kb.orient, gap: kb.gap, opacity: kb.opacity, dur: kb.dur, hist: kb.hist, rc: kb.rc, letters: kb.letters, cats: { ...kb.cats } });
-async function pickMusic(): Promise<PMusic | null> {
-  const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
-  if (typeof p !== "string") return null;
-  const d = await probeDur(p, "audio");
-  if (!d) { ctx.toast("Ce fichier audio est illisible."); return null; }
-  return { path: p, name: p.split(/[\\/]/).pop() ?? p, dur: d, vol: 0.5 };
-}
+const pickMusic = () => pickMusicFile(m => ctx.toast(m));
 const montHost: MHost = {
-  apply: runMontage, toast: m => ctx.toast(m), frame: currentFrame, overlay: currentOverlay, pickMusic,
+  apply: p => void runMontage(p), toast: m => ctx.toast(m), frame: currentFrame, overlay: currentOverlay, pickMusic,
   capture: name => {
     const music = auds.find(a => !a.off);
-    return { ...captureStyle(montState(), { events: montEnv().events, duration: dur() }, name), frame: currentFrame(), overlay: currentOverlay(), ...(music ? { music: { path: music.path, name: music.name, dur: music.fdur, vol: music.vol } } : {}) };
+    return { ...captureStyle(montState(), { events: montEnv().events, duration: dur() }, name), frame: currentFrame(), overlay: currentOverlay(), ...(music ? { music: { path: music.path, name: music.name, dur: music.fdur, vol: music.vol } } : {}),
+      ...(look !== "none" || loud ? { auto: { ...defaultAuto(), look, loud, captions: caps.some(c => c.tag === MONT) } } : {}) };
   },
-  fxList: () => (Object.entries(FXD) as [FxKind, FxDef][]).map(([k, d]) => [k, `${d.ico} ${d.name}`] as [string, string]),
-  transList: () => [...TRANS, [TR_MIXED, "Variées (alternées)"]], changed: () => registerEditorCmds(), redraw: () => renderPanel(),
+  fxList: fxCatalog, transList: transCatalog, changed: () => registerEditorCmds(), redraw: () => renderPanel(),
 };
 /** Menu rapide de la barre du haut : un preset = un clic. */
 function montMenu(e: MouseEvent) {
-  const list = allPresets();
-  contextMenu(e, [...list.map(p => ({ label: `${p.ico}  ${p.name}`, hint: getAuto() === p.id ? "auto" : undefined, run: () => runMontage(p) })), { sep: true, label: "" },
+  const list = listPresets();
+  contextMenu(e, [...list.map(p => ({ label: `${p.isFavorite ? "★ " : ""}${p.ico}  ${p.name}`, hint: getAuto() === p.id ? "auto" : undefined, run: () => void runMontage(p) })), { sep: true, label: "" },
     { label: "Gérer mes presets…", run: () => { tab = "pre"; resetMontageUi(); renderPanel(); } }]);
 }
 
 /* ---- montage en un geste : lire la video (sorts, score), appliquer le preset, exporter ---- */
-export interface AutoMontage { preset: MontagePreset; export: boolean }
-async function autoMontage({ preset, export: doExport }: AutoMontage) {
-  const gid = g.id, still = () => alive && g.id === gid;
-  let stop = false;
+export interface AutoMontage { preset: MontagePreset; export: boolean; /** Plan deja construit (autoassemble.ts) : ouvert tel quel. */ plan?: MontagePlan; /** Element de la file (renderqueue.ts) a completer. */ itemId?: number }
+/** Catalogues d'effets et de transitions, et choix d'une musique : pour l'onglet Presets et le montage automatique. */
+export function fxCatalog(): [string, string][] { return (Object.entries(FXD) as [FxKind, FxDef][]).map(([k, d]) => [k, `${d.ico} ${d.name}`]); }
+export function transCatalog(): [string, string][] { return [...TRANS, [TR_MIXED, "Variées (alternées)"]]; }
+export const fxDefaults = (k: string) => (k in FXD ? FXD[k as FxKind] : null);
+export const transKnown = (k: string) => TRANS.some(t => t[0] === k);
+export async function pickMusicFile(toast: (m: string) => void): Promise<PMusic | null> {
+  const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
+  if (typeof p !== "string") return null;
+  const d = await probeDur(p, "audio");
+  if (!d) { toast("Ce fichier audio est illisible."); return null; }
+  return { path: p, name: p.split(/[\\/]/).pop() ?? p, dur: d, vol: 0.5 };
+}
+async function autoMontage({ preset, export: doExport, plan, itemId }: AutoMontage) {
+  const ses = session, still = () => alive && session === ses;
+  let stop = false, over = false;
   const host = $("#ed");
   host.querySelector("#autom")?.remove();
   host.insertAdjacentHTML("afterbegin", `<div id="autom" class="autom" role="status"><b>⚡ Montage auto</b><span class="am"></span><span class="sp"></span><button class="btn s">Arrêter</button></div>`);
   const box = host.querySelector<HTMLElement>("#autom")!, say = (m: string) => { box.querySelector(".am")!.textContent = `${preset.name} — ${m}`; };
-  box.querySelector("button")!.addEventListener("click", () => { stop = true; scrStop = true; cancelScan(); if (exporting) void invoke("cancel_export"); box.remove(); });
+  box.querySelector("button")!.addEventListener("click", () => { if (over) return; stop = true; scrStop = true; cancelScan(); if (still()) cancelExport(); box.remove(); });
   const done = () => { if (box.isConnected) box.remove(); };
-  if (g.duration <= SHORT_VIDEO) { segs = [{ ...segs[0], s: 0, e: Math.min(g.duration, MAXT) }]; sel = 0; lay(); update(); drawMaster(); }
-  if (!ownEvents.length || g.duration <= SHORT_VIDEO) { say("lecture de ta vidéo (sorts et score)…"); await readScreenNow(); }   // longue partie enregistree : seules les sequences du montage seront lues
-  if (!still() || stop) return done();
-  if (g.duration > SHORT_VIDEO && preset.cut.on && !planCut(preset.cut, montEnv().events, dur(), [0, dur()], MAXT, 30).spans.length) {
-    done(); return ctx.toast("Montage auto : aucun moment fort trouvé dans cette partie. Choisis les passages à la main, puis applique ton preset.");
+  if (plan) {   // tout est deja calcule : le montage s'affiche tout de suite, la lecture qui suit ne sert qu'a la frise d'actions
+    say("montage avec ton preset…");
+    if (!runPlan(plan)) return done();
+    say("lecture de ta vidéo (sorts et score)…");
+  } else {
+    if (g.duration <= SHORT_VIDEO) { segs = [{ ...segs[0], s: 0, e: Math.min(g.duration, MAXT) }]; sel = 0; lay(); update(); drawMaster(); }
+    if (!ownEvents.length || g.duration <= SHORT_VIDEO) { say("lecture de ta vidéo (sorts et score)…"); await readScreenNow(); }   // longue partie enregistree : seules les sequences du montage seront lues
+    if (!still() || stop) return done();
+    if (g.duration > SHORT_VIDEO && preset.cut.on && !planCut(preset.cut, montEnv().events, dur(), [0, dur()], MAXT, 30).spans.length) {
+      done(); return ctx.toast("Montage auto : aucun moment fort trouvé dans cette partie. Choisis les passages à la main, puis applique ton preset.");
+    }
+    say("montage avec ton preset…");
+    runMontage({ ...preset, export: false });
   }
-  say("montage avec ton preset…");
-  runMontage({ ...preset, export: false });
   await readScreenNow();   // partie complete : les nouvelles sequences sont lues avant l'export
   if (!still() || stop) return done();
   if (!doExport) return done();
   say("export de la vidéo…");
   await new Promise(res => window.setTimeout(res, 100));   // l'apercu est a jour avant de calculer l'overlay
-  const out = still() && !stop ? await exportNow() : null;
+  const out = still() && !stop ? await exportNow(itemId) : null;
   if (!still()) return;
-  if (out) { box.querySelector("b")!.textContent = "✅ Montage auto terminé"; say("ta vidéo est prête."); box.querySelector("button")!.textContent = "Fermer"; box.querySelector("button")!.addEventListener("click", () => box.remove()); }
+  if (out) { over = true; box.querySelector("b")!.textContent = "✅ Montage auto terminé"; say("ta vidéo est prête."); box.querySelector("button")!.textContent = "Fermer"; box.querySelector("button")!.addEventListener("click", () => box.remove()); }
   else done();
 }
 
@@ -2682,7 +2753,7 @@ function panelKb(pn: HTMLElement) {
     ${!kb.screen ? "" : scan.running && scan.id === g.id ? `<div class="mu" id="scrprog">Lecture de la vidéo… ${scan.pct} %</div><div class="edrow"><button class="btn s" id="scrcx">Annuler</button></div>`
       : scrErr ? `<div class="mu">${esc(scrErr)}</div><div class="edrow"><button class="btn s" id="scrgo">Réessayer</button></div>`
       : `<div class="mu">${spells ? `<b>${spells}</b> sort${spells > 1 ? "s" : ""} dans la frise.` : scr.spans.length ? "Aucun sort lancé dans les zones lues." : "Pas encore lu."}</div>${scrStop || !scr.spans.length ? `<div class="edrow"><button class="btn s" id="scrgo">Lire maintenant</button></div>` : ""}`}
-    <p class="hint">Une recharge qui apparaît sur ta barre de sorts = un lancer. Un appui sans effet (recharge, pas de mana) n'apparaît pas. Rien à régler : marche aussi sur une vidéo importée.${legacy ? " Partie enregistrée avant cette mise à jour : tes touches AZERTY sont réinterprétées (A = 1er sort) ; la touche C n'était pas écoutée, donc pas d'AA ici." : ""}</p>
+    <p class="hint">Une recharge qui apparaît sur ta barre de sorts = un lancer. Un appui sans effet (recharge, pas de mana) n'apparaît pas. Rien à régler : marche aussi sur une vidéo importée.${legacy ? " Partie enregistrée avant cette mise à jour : tes touches AZERTY sont réinterprétées (A = 1er sort) ; la touche C n'était pas écoutée : pose les AA toi-même avec X." : ""}</p>
     ${row("Lettres affichées", `<div class="seg" id="klet">${([["me", "Mon clavier"], ["qwerty", "Q W E R"]] as const).map(([c, l]) => `<button data-l="${c}" class="${kb.letters === c ? "on" : ""}">${l}</button>`).join("")}</div>`)}</div>
     ${n ? `<div class="grp"><div class="lbl">Sorts retenus</div>
       <div class="seg" id="kcast">${([[0, "Tous les appuis"], [1, "Lancers réels"], [2, "Strict"]] as [CastMode, string][]).map(([c, l]) => `<button data-c="${c}" class="${kb.cast === c ? "on" : ""}">${l}</button>`).join("")}</div>
@@ -2694,6 +2765,7 @@ function panelKb(pn: HTMLElement) {
     ${KCATS.map(([c, l, d]) => `<label class="chk kc" title="${esc(d)}"><input type="checkbox" data-cat="${c}"${kb.cats[c] ? " checked" : ""}><span class="kdot c-${c}"></span><span>${l} <b class="mu">${cnt(c)}</b></span></label>`).join("")}
     ${row("Inclure les clics droits (RC)", `<input type="checkbox" id="kbrc"${kb.rc ? " checked" : ""}>`)}</div>
     <div class="grp"><div class="lbl">Frise d'actions</div>${selUi}
+    <div class="edrow"><button class="btn s" id="actaa" title="Pose une épée à la tête de lecture (X), même pendant la lecture">⚔ Ajouter une AA (X)</button></div>
     <div class="edrow"><button class="btn s" id="actall">Tout sélectionner</button><button class="btn s" id="actdel"${sA.length ? "" : " disabled"}>Supprimer</button><button class="btn s" id="actrt"${sA.length ? "" : " disabled"} title="Remet début et durée d'origine">Réinitialiser le timing</button><button class="btn s" id="actrs"${nDel ? "" : " disabled"}>Restaurer (${nDel})</button></div>
     <p class="hint">Glisse un bloc pour le déplacer, ses bords pour régler début et fin. Suppr efface la sélection.</p></div>
     <div class="grp" data-fold="closed"><div class="lbl">Apparence de l'overlay</div>
@@ -2721,7 +2793,7 @@ function panelKb(pn: HTMLElement) {
   pn.querySelectorAll<HTMLInputElement>("input[data-cat]").forEach(c => (c.onchange = () => { kb.cats[c.dataset.cat as ActCat] = c.checked; actSel = new Set([...actSel].filter(id => kbActions(false).some(a => a.id === id))); touch(); renderPanel(); }));
   $("#actall").onclick = () => { actSel = new Set(kbActions(false).map(a => a.id)); drawMaster(); renderPanel(); };
   $("#actdel").onclick = deleteActs;
-  $("#actrt").onclick = () => { for (const id of actSel) delete actEd[id]; actsTouched(); };
+  $("#actrt").onclick = resetTiming; $("#actaa").onclick = () => addAttack();
   $("#actrs").onclick = () => { for (const id of Object.keys(actEd)) { delete actEd[id].del; if (!Object.keys(actEd[id]).length) delete actEd[id]; } actsTouched(); };
   const setTiming = (st: number | null, en: number | null) => {
     if (!one) return; const ed = (actEd[one.id] ??= {}), a0 = one.T, e0 = one.T + one.len;
@@ -2764,10 +2836,13 @@ function panelText(pn: HTMLElement) {
 function panelAudio(pn: HTMLElement) {
   pn.innerHTML = `<div class="grp"><div class="lbl">Audio du jeu : <b id="mvv">${Math.round(mainVol * 100)} %</b></div>
     <input id="mv" type="range" min="0" max="200" value="${Math.round(mainVol * 100)}"></div>
+    <div class="grp"><label class="chk" title="Règle le volume de la vidéo exportée au niveau attendu par YouTube, TikTok et Instagram"><input id="loudb" type="checkbox"${loud ? " checked" : ""}><span>Volume normalisé (−${Math.abs(loud || -14)} LUFS)</span></label>
+    <p class="hint">Appliqué à l'export seulement.</p></div>
     <div class="grp"><div class="lbl">Musiques / effets sonores (fichiers audio)</div><button class="btn" id="aadd">+ Importer et ajouter un son</button></div>
     <div id="alist"></div>
     <p class="hint">Chaque piste a son volume, ses fondus et son point de départ (glisse son bloc dans la timeline, scinde-la avec S). « Atténuation auto » baisse la musique quand l'audio du jeu est fort (appliquée à l'export). L'aperçu limite le volume à 100 %.</p>`;
   const mv = $<HTMLInputElement>("#mv"); mv.oninput = () => { mainVol = Number(mv.value) / 100; $("#mvv").textContent = mv.value + " %"; v.volume = gameVol(); drawMaster(); };
+  const lb = $<HTMLInputElement>("#loudb"), aim = loud || -14; lb.onchange = () => { loud = lb.checked ? aim : 0; };
   $("#aadd").onclick = async () => {
     const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
     const path = Array.isArray(p) ? p[0] : p; if (!path || typeof path !== "string") return;
@@ -2876,29 +2951,44 @@ async function emojiPng(emoji: string): Promise<number[]> {
   const blob = await new Promise<Blob | null>(r => c.toBlob(r, "image/png"));
   return blob ? Array.from(new Uint8Array(await blob.arrayBuffer())) : [];
 }
-async function exportNow(): Promise<string | null> {
+/** Export lance par CET editeur (id = 0 : pas encore dans la file). */
+let curExp: { id: number; stop: boolean } | null = null;
+function cancelExport() { if (!curExp) return; curExp.stop = true; if (curExp.id) cancelItem(curExp.id); }
+/** Met le montage dans la file d'export (renderqueue.ts). `itemId` : element deja cree par le montage auto. L'editeur peut etre ferme pendant le rendu :
+ *  tout ce qui sert ensuite (elements, contexte, donnees) est capture ici, l'etat global n'est relu que si c'est toujours la meme ouverture. */
+async function exportNow(itemId?: number): Promise<string | null> {
   if (exporting) return null;
   if (total > MAXT) { ctx.toast(`Durée maximale : ${MAXT} s`); return null; }
   if (document.querySelector("#rec.live")) ctx.toast("Partie en cours d'enregistrement : l'export peut faire baisser tes images par seconde en jeu.");
-  exporting = true; v.pause(); $("#eprog").hidden = false;
-  const btn = $<HTMLButtonElement>("#eexp"), pg = $("#eprog");
-  btn.disabled = true; pg.hidden = false; $("#ebar").style.width = "0%"; $("#epct").textContent = "0 %";
+  exporting = true; v.pause();
+  const ses = session, c = ctx, size = `${OW}×${OH}`, video = g.video, name = g.title || g.champion || "Partie récupérée", job = (curExp = { id: 0, stop: false });
+  const btn = $<HTMLButtonElement>("#eexp"), pg = $("#eprog"), bar = $("#ebar"), num = $("#epct");
+  let un: (() => void) | null = null;
+  btn.disabled = true; pg.hidden = false; bar.style.width = "0%"; num.textContent = "0 %";
   try {
-    const stickers = await Promise.all((shown("txt") ? stks.filter(x => !x.off) : []).map(async s => ({ png: await emojiPng(s.emoji), x: s.x, y: s.y, w: s.size, start: s.s, end: s.e })));
     const ki = kb.on && shown("act") ? kbInst().filter(k => k.icon && k.ts < total) : [];
     const kbIcons = [...new Set(ki.map(k => k.icon))].map(u => ({ id: u, url: u }));
     const kbOut = ki.map(k => ({ icon: k.icon, x0: k.x0, y0: k.y0 - k.cardH / 2 + k.S / 2, x1: k.x1, y1: k.y1 - k.cardH / 2 + k.S / 2, ts: k.ts, te: Math.min(k.te, total), slide: k.slide, fi: k.fi, fo: k.fo, size: Math.round(k.S - 2 * kbBd(k.S)), r: kbRad(k.S) - kbBd(k.S), opacity: kb.opacity }));
-    const spec = {
+    const spec = structuredClone({   // copie : le montage peut etre retouche pendant que l'export attend son tour
       kb_icons: kbIcons, kb: kbOut,
       video: g.video, out_w: OW, out_h: OH, fg_rect: rects.gameplay, bg_rect: rects.background, bg_crop: bgCrop, blur_sigma: blurSigma, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(), ass_top: buildAssTop(),
       segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd, off: !!s.off, zf: clampZf(s.zf), sp: clampSp(s.sp) })),
-      main_vol: gameVol(), stickers, fx: shown("fx") ? fxs.filter(f => !f.off).map(f => ({ kind: f.kind, s: f.s, e: f.e, a: f.a })) : [],
+      main_vol: gameVol(), stickers: [] as object[], fx: shown("fx") ? fxs.filter(f => !f.off).map(f => ({ kind: f.kind, s: f.s, e: f.e, a: f.a })) : [],
       audios: (audible("aud") ? auds.filter(a => !a.off) : []).map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),
+      look: look === "none" ? "" : look, loud,
       overlays: (shown("ovl") ? ovls.filter(o => !o.off) : []).map(o => ({ path: o.path, src_in: o.src_in, len: o.len, at: o.at, x: o.x, y: o.y, w: o.w, vol: o.vol })),
-    };
-    const p = await invoke<string>("render_vertical", { spec });
-    ctx.toast(`Short exporté (${OW}×${OH}, 60 fps)`, p); ctx.changed?.();
+    });
+    // seule attente avant la file : le reste du montage est deja copie dans `spec`
+    spec.stickers = await Promise.all((shown("txt") ? stks.filter(x => !x.off) : []).map(async s => { const { x, y, size: w, s: start, e: end } = s; return { png: await emojiPng(s.emoji), x, y, w, start, end }; }));
+    if (job.stop) throw new Error("Annulé");
+    const given = queueItems().find(x => x.id === itemId && !activeItem(x)), id = job.id = (given ?? addItem(name, "")).id;
+    un = onQueue(() => {   // progression de CE rendu, pas d'un autre export de la file
+      const it = queueItems().find(x => x.id === id), p = Math.round((it?.pct ?? 0) * 100);
+      bar.style.width = p + "%"; num.textContent = it?.status === "attente" ? "En attente" : p + " %";
+    });
+    const p = await enqueueRender({ label: name, preset: given?.preset ?? "", video, spec, itemId: id });
+    c.toast(`Short exporté (${size}, 60 fps)`, p); c.changed?.();
     return p;
-  } catch (e) { ctx.toast(String(e)); return null; }
-  finally { exporting = false; btn.disabled = false; pg.hidden = true; }
+  } catch (e) { const m = String(e).replace(/^Error: /, ""); c.toast(m === "Annulé" ? "Export annulé" : m); return null; }
+  finally { un?.(); if (session === ses) exporting = false; if (curExp === job) curExp = null; btn.disabled = false; pg.hidden = true; }
 }

@@ -104,11 +104,14 @@ pub const INPUT_CTRL: u8 = 1;
 /// Chat probablement ouvert (Entree) : la lettre est du texte tape, pas un sort.
 pub const INPUT_CHAT: u8 = 2;
 fn is_zero(x: &u8) -> bool { *x == 0 }
+fn is_zero_f(x: &f64) -> bool { *x == 0.0 }
 
 /// Rangs des sorts (0 = pas encore appris) et hate de competence du joueur, releves quand ils changent : permet de savoir
 /// si une pression de touche a pu lancer un sort (recharge exacte) au lieu de la compter a tort.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-pub struct SkillSnap { pub t: f64, pub q: u8, pub w: u8, pub e: u8, pub r: u8, #[serde(default)] pub haste: f64 }
+pub struct SkillSnap { pub t: f64, pub q: u8, pub w: u8, pub e: u8, pub r: u8, #[serde(default)] pub haste: f64,
+    /// Vitesse d'attaque (attaques par seconde), 0 = inconnue (anciennes parties) : une seule auto-attaque affichee par attaque possible.
+    #[serde(default, skip_serializing_if = "is_zero_f")] pub aspd: f64 }
 
 /// Vie du joueur a un instant donne (temps video).
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

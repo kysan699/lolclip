@@ -17,7 +17,7 @@ import { recastOf } from "./spells";
 /** 0 = tout afficher, 1 = equilibre (conseille), 2 = strict. */
 export type CastMode = 0 | 1 | 2;
 /** Rangs des sorts (0 = pas appris) et hate de competence releves pendant la partie (`haste` < 0 : hate non fournie par le jeu). */
-export interface SkillSnap { t: number; q: number; w: number; e: number; r: number; haste: number }
+export interface SkillSnap { t: number; q: number; w: number; e: number; r: number; haste: number; /** Attaques par seconde (absente ou 0 : inconnue). */ aspd?: number }
 /** Bits de `InputEv.x` (voir models.rs). */
 export const IN_CTRL = 1, IN_CHAT = 2;
 /** Verdict de la lecture des icones pour un appui : `cast` = l'icone s'est assombrie (lancer confirme), `cooldown` = l'icone etait deja assombrie,
@@ -141,6 +141,27 @@ export function resolveCasts(inputs: readonly { t: number; k: string; x?: number
       if (gap >= 0 && gap < need) { out[i] = { keep: false, ph: 0, why: `${why} (${gap.toFixed(1)} s après le précédent)` }; continue; }
     }
     out[i] = { keep: true, ph: 0 }; st.set(k, { last: t, ph: 0 });
+  }
+  return out;
+}
+
+/** Ecart minimal entre deux auto-attaques quand la vitesse d'attaque n'a pas ete enregistree (2,5 attaques/s, le plafond habituel du jeu). */
+const AA_MIN = 0.4;
+/** Touche d'auto-attaque (« A ») : motif d'exclusion par indice. On martele cette touche : un seul appui par attaque possible est garde. */
+export function dropAttacks(inputs: readonly { t: number; k: string; x?: number }[], env: Pick<CastEnv, "skills" | "dead">, opts: CastOpts): Map<number, string> {
+  const out = new Map<number, string>(); if (opts.mode === 0) return out;
+  let last = -Infinity, si = 0, aspd = 0;
+  const idx = inputs.map((_, i) => i).filter(i => inputs[i].k === "A" && Number.isFinite(inputs[i].t)).sort((a, b) => inputs[a].t - inputs[b].t);
+  for (const i of idx) {
+    const { t, x = 0 } = inputs[i], sk = env.skills ?? [];
+    while (si < sk.length && sk[si].t <= t + 1.5) aspd = sk[si++].aspd ?? 0;
+    if (!opts.force?.(i)) {
+      if (x & IN_CTRL) { out.set(i, "Ctrl enfoncé"); continue; }
+      if (x & IN_CHAT) { out.set(i, "chat ouvert (texte tapé)"); continue; }
+      if (isDead(env.dead, t)) { out.set(i, "tu étais mort"); continue; }
+      if (t - last < (aspd > 0 ? 0.85 / aspd : AA_MIN)) { out.set(i, "attaque précédente en cours"); continue; }
+    }
+    last = t;
   }
   return out;
 }

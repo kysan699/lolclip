@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use crate::{fsutil::{blocking, io_msg, write_atomic}, AppState};
 
-pub const NAV: [&str; 4] = ["games", "clips", "editor", "settings"];
+pub const NAV: [&str; 5] = ["games", "clips", "editor", "presets", "settings"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)] #[serde(default)]
 pub struct SharePrefs { pub limit_mb: f64, pub link_mode: String, pub template: String }
@@ -39,8 +39,12 @@ impl UiPrefs {
         let t = self.share.template.trim();
         if self.share.link_mode == "template" && !(t.starts_with("https://") || t.starts_with("http://")) { self.share.link_mode = "path".into(); }
         let mut order: Vec<String> = Vec::new();
-        for k in self.nav.order.iter().chain(NAV.iter().map(|s| s.to_string()).collect::<Vec<_>>().iter()) {
-            if NAV.contains(&k.as_str()) && !order.contains(k) { order.push(k.clone()); }
+        for k in &self.nav.order { if NAV.contains(&k.as_str()) && !order.contains(k) { order.push(k.clone()); } }
+        // page absente (preferences d'une version precedente) : juste apres celle qui la precede dans l'ordre normal
+        for (i, k) in NAV.iter().enumerate() {
+            if order.iter().any(|o| o == k) { continue; }
+            let at = i.checked_sub(1).and_then(|p| order.iter().position(|o| o == NAV[p])).map_or(0, |p| p + 1);
+            order.insert(at, k.to_string());
         }
         self.nav.order = order;
         self.nav.hidden.retain(|k| NAV.contains(&k.as_str()) && k != "settings");
@@ -92,7 +96,7 @@ mod tests {
         p.nav.order = vec!["clips".into(), "clips".into(), "bidon".into()]; p.nav.hidden = vec!["settings".into(), "games".into(), "zzz".into()];
         let s = p.sanitize();
         assert_eq!((s.theme.as_str(), s.share.limit_mb, s.share.link_mode.as_str()), ("dark", 10.0, "path"));
-        assert_eq!(s.nav.order, vec!["clips", "games", "editor", "settings"]);
+        assert_eq!(s.nav.order, vec!["games", "clips", "editor", "presets", "settings"]);
         assert_eq!(s.nav.hidden, vec!["games"]);                       // « settings » jamais masque
         p2_bornes();
         assert_eq!(UiPrefs { share: SharePrefs { limit_mb: 9999.0, ..Default::default() }, ..Default::default() }.sanitize().share.limit_mb, 500.0);
@@ -103,6 +107,12 @@ mod tests {
         assert_eq!((s.sizes.evw, s.sizes.lw, s.sizes.pw, s.sizes.bh, s.a11y.scale), (220, 700, 0, 300, 160));
         assert_eq!((s.a11y.accent.as_str(), s.a11y.contrast.as_str(), s.theme.as_str()), ("", "normal", "auto"));
         let mut q = UiPrefs::default(); q.a11y.accent = "#5B8cFF".into(); assert_eq!(q.sanitize().a11y.accent, "#5B8cFF");
+    }
+    #[test]
+    fn nouvelle_page_a_sa_place() {
+        let order = |v: &[&str]| { let mut p = UiPrefs::default(); p.nav.order = v.iter().map(|s| s.to_string()).collect(); p.sanitize().nav.order };
+        assert_eq!(order(&["games", "clips", "editor", "settings"]), NAV);
+        assert_eq!(order(&["settings", "editor", "clips", "games"]), ["settings", "editor", "presets", "clips", "games"]);   // ordre personnel garde
     }
     #[test]
     fn json_partiel_ok() { let p: UiPrefs = serde_json::from_str(r#"{"theme":"light"}"#).unwrap_or_default(); assert_eq!(p.theme, "light"); assert!(p.clean); }

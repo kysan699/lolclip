@@ -364,3 +364,23 @@ CE QUI A CHANGE
   ou l'ultime vole puis lance).
 - Export : au-dela d'environ 25 actions affichees, la commande d'export depassait la limite de Windows. Corrige.
   Si un export echoue encore, la raison est notee dans lolclip.log.
+
+======================================================================
+ V7 : AUTO-ATTAQUES (EPEE) DANS LA FRISE
+======================================================================
+- Parties enregistrees avec cette version : chaque appui sur ta touche d'auto-attaque (C en AZERTY) pose une epee « AA ».
+  Touche martelee : une seule epee par attaque possible, d'apres ta vitesse d'attaque.
+- Anciennes parties et videos importees (touche non enregistree) : pose les epees toi-meme avec X, meme pendant la lecture,
+  ou clic droit sur la piste Actions > « Ajouter une auto-attaque ici ». Suppr efface, Ctrl+Z annule.
+- Limite : l'app voit l'appui, pas le coup. Une attaque lancee au clic droit n'est pas comptee.
+
+======================================================================
+ V8 : ONGLET PRESETS + AUTO-MONTAGE
+======================================================================
+- Onglet « Presets » : creer, modifier, dupliquer, supprimer (avec confirmation), favoris (etoile). C'est la MEME liste que dans Montage.
+- Auto-montage : 1. choisis une video, 2. un preset, 3. « Lancer l'auto-montage ». Le montage s'ouvre tout pret dans l'editeur ;
+  avec « Exporter des que c'est pret », la video part aussi a l'export. Tu peux quitter l'editeur pendant l'export.
+- « File des montages » : progression, annuler, reessayer, lire, ouvrir dans Montage. Elle se vide a la fermeture de l'application.
+- Un montage identique deja exporte est reutilise au lieu d'etre recalcule.
+- Dans un preset, « 12 - Automatisation » : que faire sans moment fort, rendu couleur, volume normalise, sous-titres des moments.
+- Limites : les sous-titres affichent le nom des moments (« Double kill »), pas la parole ; pas de fichiers LUT (.cube) ; un export a la fois.

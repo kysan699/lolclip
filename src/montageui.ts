@@ -1,14 +1,16 @@
 /* Panneau « Presets » de l'editeur : liste (un clic = montage automatique), edition d'une recette, capture du style actuel, import / export.
-   Aucune logique de montage ici (voir montage.ts) : ce module ne manipule que les presets et le DOM de son panneau. */
-import { allPresets, autoName, BUILTIN, blankPreset, fromType, getAuto, loadPresets, onePreset, sanitizePreset, savePresets, setAuto, setOne, shareable, TARGETS, TYPES, uniqueName, FX_TARGETS, type FxRule, type MontagePreset, type PFrame, type PMusic, type POverlay, type Target } from "./montage";
+   Le formulaire sert aussi a l'onglet « Presets » (openPresetForm). Aucune logique de montage ici (voir montage.ts) et aucune ecriture directe
+   (voir presetstore.ts) : ce module ne manipule que le DOM de son panneau. */
+import { autoName, blankPreset, defaultAuto, FALLBACKS, fromType, getAuto, loadPresets, LOOKS, sanitizePreset, shareable, TARGETS, TYPES, uniqueName, FX_TARGETS, type AutoRecipe, type FxRule, type MontagePreset, type PFrame, type PMusic, type POverlay, type Target } from "./montage";
+import { choosePreset, chosenPreset, createPreset, deletePreset, duplicatePreset, isBuiltin, listPresets, savePreset, setFavorite, setOpenPreset } from "./presetstore";
 
 export interface MHost {
-  /** Applique le preset au montage en cours (annulable d'un Ctrl+Z). */ apply(p: MontagePreset): void;
-  /** Recette deduite du montage actuel. */ capture(name: string): MontagePreset;
+  /** Applique le preset au montage en cours (annulable d'un Ctrl+Z). Absent hors de l'editeur (onglet Presets). */ apply?(p: MontagePreset): void;
+  /** Recette deduite du montage actuel. Absent hors de l'editeur. */ capture?(name: string): MontagePreset;
   toast(m: string): void;
   fxList(): [string, string][]; transList(): [string, string][];
-  /** Cadrage et style d'overlay actuels, et choix d'une musique sur le PC (null = annule). */
-  frame(): PFrame; overlay(): POverlay; pickMusic(): Promise<PMusic | null>;
+  /** Cadrage et style d'overlay actuels (absents hors de l'editeur), et choix d'une musique sur le PC (null = annule). */
+  frame?(): PFrame; overlay?(): POverlay; pickMusic(): Promise<PMusic | null>;
   /** La liste des presets a change (menu du haut, palette de commandes). */ changed(): void;
   /** Reaffiche le panneau (apres une action asynchrone). */ redraw(): void;
 }
@@ -20,6 +22,8 @@ const LAYOUT_NAMES: [string, string][] = [["blur", "Fond flouté"], ["center", "
 const KIND_NAMES = Object.fromEntries(TARGETS) as Record<string, string>;
 
 let view: "list" | "pick" | "edit" = "list", draft: MontagePreset | null = null, isNew = false, importOpen = false;
+/** Previent la page quand le formulaire se ferme (preset enregistre, ou null si annule). Null dans l'editeur : retour a la liste du panneau. */
+let onClose: ((saved: MontagePreset | null) => void) | null = null;
 
 /** Resume lisible d'un preset (pastilles de la carte). */
 export function summary(p: MontagePreset, fxName: (k: string) => string = k => k): string[] {
@@ -36,9 +40,41 @@ export function summary(p: MontagePreset, fxName: (k: string) => string = k => k
   if (p.frame) out.push("Cadrage perso");
   if (p.overlay) out.push("Overlay perso");
   if (p.music) out.push(`Musique : ${p.music.name.slice(0, 24)}`);
+  if (p.auto && p.auto.look !== "none") out.push(`Couleur : ${LOOKS.find(l => l[0] === p.auto!.look)?.[1] ?? p.auto.look}`);
+  if (p.auto?.loud) out.push("Volume normalisé");
+  if (p.auto?.captions) out.push("Sous-titres");
+  if (p.auto && p.auto.fallback !== "auto") out.push(`Sans moment : ${(FALLBACKS.find(f => f[0] === p.auto!.fallback)?.[1] ?? p.auto.fallback).toLowerCase()}`);
   if (p.export) out.push("Export auto");
   return out;
 }
+/** Nom d'un effet sans son icone, d'apres le catalogue de l'editeur. */
+export const fxNamer = (list: [string, string][]) => (k: string) => list.find(f => f[0] === k)?.[1].replace(/^\S+\s/, "") ?? k;
+
+/* ---------- actions partagees avec l'onglet « Presets » ---------- */
+/** Pourquoi une ecriture a ete refusee (`adding` : elle ajoutait un preset). 40 = limite de presetstore.ts. */
+export const refused = (adding: boolean) => adding && loadPresets().length >= 40 ? "Limite de 40 presets atteinte : supprimes-en un, puis réessaie." : "Enregistrement impossible : l'espace de stockage est plein.";
+/** Copie la recette (texte) dans le presse-papiers. */
+export function copyPreset(p: MontagePreset, toast: (m: string) => void) {
+  const { isFavorite: _f, ...c } = shareable(p), ko = () => toast("Copie impossible");
+  if (!navigator.clipboard) return ko();
+  void navigator.clipboard.writeText(JSON.stringify(c)).then(() => toast("Preset copié : colle-le dans un message pour le partager"), ko);
+}
+/** Ajoute un preset colle. Null si refuse : le message est deja affiche et la saisie doit rester. */
+export function importPreset(text: string, toast: (m: string) => void): MontagePreset | null {
+  let raw: MontagePreset | null = null; try { raw = sanitizePreset(JSON.parse(text)); } catch { raw = null; }
+  if (!raw) { toast("Texte non reconnu : copie un preset depuis LoL Clip (bouton « Copier »)"); return null; }
+  const p = createPreset(raw); toast(p ? `Preset « ${p.name} » importé` : refused(true)); return p;
+}
+/** Prepare le formulaire pour `p` : un preset integre est personnalise dans une copie. */
+function startEdit(p: MontagePreset) {
+  draft = structuredClone(p); isNew = isBuiltin(p.id); view = "edit";
+  if (isNew) { draft.id = blankPreset().id; draft.name = p.name + " (perso)"; draft.type = TYPES.find(t => t.make().name === p.name)?.id; }
+}
+/** Hors de l'editeur : ouvre le formulaire sur `p`, ou sur le choix du type si null. L'afficher ensuite avec `panelMontage` ; `closed` est appele une fois, a la fermeture. */
+export function openPresetForm(p: MontagePreset | null, closed: (saved: MontagePreset | null) => void) {
+  resetMontageUi(); onClose = closed; if (p) startEdit(p); else view = "pick";
+}
+function closeForm(h: MHost, saved: MontagePreset | null) { const f = onClose; view = "list"; draft = null; onClose = null; if (f) f(saved); else h.redraw(); }
 
 const kindBoxes = (path: string, sel: Target[]) => `<div class="mpks">${TARGETS.map(([k, l]) => `<label class="mpk"><input type="checkbox" data-g="${path}" value="${k}"${sel.includes(k) ? " checked" : ""}> ${l}</label>`).join("")}</div>`;
 const opt = (list: [string, string][], cur: string) => list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("");
@@ -48,48 +84,52 @@ const step = (path: string, on: boolean, title: string, hint: string, body: stri
   `<section class="mps${on ? " on" : ""}"><label class="mpsh"><input type="checkbox" data-b="${path}.on" data-r="1"${on ? " checked" : ""}><b>${title}</b><small>${hint}</small></label>${on ? `<div class="mpsb">${body}</div>` : ""}</section>`;
 
 /** Ligne « garde dans le preset » (cadrage, overlay) : enregistre, a mettre a jour ou a retirer. */
-const kept = (what: "frame" | "overlay", has: boolean, title: string, hint: string, add: string) =>
-  line(title, has ? `<span class="mkept"><span class="mu" title="${hint}">Enregistré ✓</span> <button class="btn s" data-keep="${what}" title="Remplacer par le réglage actuel">Actualiser</button> <button class="btn s" data-keep="${what}" data-drop="1">Retirer</button></span>`
+const kept = (what: "frame" | "overlay", has: boolean, title: string, hint: string, add: string, can: boolean) =>   // can : reglage actuel disponible (editeur ouvert)
+  !has && !can ? "" : line(title, has ? `<span class="mkept"><span class="mu" title="${hint}">Enregistré ✓</span> ${can ? `<button class="btn s" data-keep="${what}" title="Remplacer par le réglage actuel">Actualiser</button> ` : ""}<button class="btn s" data-keep="${what}" data-drop="1">Retirer</button></span>`
     : `<button class="btn s" data-keep="${what}">${add}</button>`);
 
 function renderList(pn: HTMLElement, h: MHost) {
-  const list = allPresets(), auto = getAuto(), one = onePreset().id, fxName = (k: string) => h.fxList().find(f => f[0] === k)?.[1].replace(/^\S+\s/, "") ?? k;
+  const list = listPresets(), auto = getAuto(), one = chosenPreset().id, fxName = fxNamer(h.fxList());
   pn.innerHTML = `<div class="grp"><div class="lbl">Presets de montage</div>
     <p class="hint">Un clic applique toute la recette à ton montage : découpe sur tes moments forts, ralenti, zoom, effets, transitions, titre… <b>Ctrl+Z</b> annule tout d'un coup, et une version « Avant preset » est gardée dans « Versions ».</p></div>
     <div class="mpl">${list.map(p => `<article class="mpc${auto === p.id ? " auto" : ""}" data-id="${esc(p.id)}">
-      <div class="mph"><span class="mpi" aria-hidden="true">${esc(p.ico)}</span><div><b>${esc(p.name)}</b>${BUILTIN.some(b => b.id === p.id) ? ` <em class="mpb">intégré</em>` : ""}<small>${esc(p.desc || "Preset personnalisé")}</small></div></div>
+      <div class="mph"><span class="mpi" aria-hidden="true">${esc(p.ico)}</span><div><b>${esc(p.name)}</b>${isBuiltin(p.id) ? ` <em class="mpb">intégré</em>` : ""}<small>${esc(p.desc || "Preset personnalisé")}</small></div>
+        <button class="star" data-a="fav" aria-pressed="${!!p.isFavorite}" aria-label="Favori : ${esc(p.name)}" title="${p.isFavorite ? "Retirer des favoris" : "Ajouter aux favoris"}">${p.isFavorite ? "★" : "☆"}</button></div>
       <div class="mpt">${summary(p, fxName).map(s => `<span>${esc(s)}</span>`).join("")}</div>
-      <div class="edrow"><button class="btn pri s" data-a="apply" title="Applique cette recette à ton montage">⚡ Appliquer</button>
-        <button class="btn s" data-a="edit">${BUILTIN.some(b => b.id === p.id) ? "Personnaliser" : "Modifier"}</button>
-        ${BUILTIN.some(b => b.id === p.id) ? "" : `<button class="btn s" data-a="dup">Dupliquer</button><button class="btn s" data-a="share" title="Copie la recette (texte) pour l'envoyer à un ami">Copier</button><button class="btn s danger-t" data-a="del">Supprimer</button>`}</div>
+      <div class="edrow">${h.apply ? `<button class="btn pri s" data-a="apply" title="Applique cette recette à ton montage">⚡ Appliquer</button>` : ""}
+        <button class="btn s" data-a="edit">${isBuiltin(p.id) ? "Personnaliser" : "Modifier"}</button>
+        ${isBuiltin(p.id) ? "" : `<button class="btn s" data-a="dup">Dupliquer</button><button class="btn s" data-a="share" title="Copie la recette (texte) pour l'envoyer à un ami">Copier</button><button class="btn s danger-t" data-a="del">Supprimer</button>`}</div>
       <label class="mpa"><input type="radio" name="mpone" data-a="one"${one === p.id ? " checked" : ""}> Preset du « Montage auto » (vidéo déposée → short)</label>
       <label class="mpa"><input type="checkbox" data-a="auto"${auto === p.id ? " checked" : ""}> Appliquer automatiquement à l'ouverture de l'éditeur</label></article>`).join("")}</div>
-    <div class="grp"><div class="edrow"><button class="btn s" id="mnew">+ Nouveau preset</button><button class="btn s" id="mcap" title="Retient le format, les marges, les effets, les transitions, le zoom… de ton montage actuel">📸 Enregistrer mon montage actuel</button><button class="btn s" id="mimp">Importer…</button></div>
+    <div class="grp"><div class="edrow"><button class="btn s" id="mnew">+ Nouveau preset</button>${h.capture ? `<button class="btn s" id="mcap" title="Retient le format, les marges, les effets, les transitions, le zoom… de ton montage actuel">📸 Enregistrer mon montage actuel</button>` : ""}<button class="btn s" id="mimp">Importer…</button></div>
       ${importOpen ? `<textarea id="mtxt" rows="5" placeholder="Colle ici le texte d'un preset copié depuis LoL Clip" spellcheck="false"></textarea><div class="edrow"><button class="btn s pri" id="mok">Importer</button><button class="btn s" id="mno">Annuler</button></div>` : ""}</div>`;
 
   const find = (el: Element) => list.find(p => p.id === (el.closest(".mpc") as HTMLElement).dataset.id)!;
   pn.querySelectorAll<HTMLElement>(".mpc [data-a]").forEach(b => {
     const a = b.dataset.a!;
-    if (a === "one") { (b as HTMLInputElement).onchange = () => { setOne(find(b).id); h.toast(`« Montage auto » utilisera « ${find(b).name} »`); }; return; }
-    if (a === "auto") { (b as HTMLInputElement).onchange = () => { setAuto((b as HTMLInputElement).checked ? find(b).id : ""); h.toast((b as HTMLInputElement).checked ? `Appliqué à chaque ouverture de l'éditeur : « ${find(b).name} »` : "Application automatique désactivée"); renderList(pn, h); }; return; }
+    if (a === "one") { (b as HTMLInputElement).onchange = () => { choosePreset(find(b).id); h.toast(`« Montage auto » utilisera « ${find(b).name} »`); }; return; }
+    if (a === "auto") { (b as HTMLInputElement).onchange = () => { setOpenPreset((b as HTMLInputElement).checked ? find(b).id : ""); h.toast((b as HTMLInputElement).checked ? `Appliqué à chaque ouverture de l'éditeur : « ${find(b).name} »` : "Application automatique désactivée"); renderList(pn, h); }; return; }
     b.onclick = () => {
       const p = find(b);
-      if (a === "apply") h.apply(p);
-      else if (a === "edit") { draft = structuredClone(p); isNew = BUILTIN.some(x => x.id === p.id); if (isNew) { draft.id = blankPreset().id; draft.name = p.name + " (perso)"; draft.type = TYPES.find(t => t.make().name === p.name)?.id; } view = "edit"; h.redraw(); }
-      else if (a === "dup") { const c = { ...structuredClone(p), id: blankPreset().id, name: p.name + " (copie)" }; savePresets([...loadPresets(), c]); h.changed(); h.toast("Preset dupliqué"); renderList(pn, h); }
-      else if (a === "del") { savePresets(loadPresets().filter(x => x.id !== p.id)); if (getAuto() === p.id) setAuto(""); h.changed(); h.toast(`Preset « ${p.name} » supprimé`); renderList(pn, h); }
-      else if (a === "share") { void navigator.clipboard?.writeText(JSON.stringify(shareable(p))).then(() => h.toast("Preset copié : colle-le dans un message pour le partager"), () => h.toast("Copie impossible")); }
+      if (a === "apply") h.apply?.(p);
+      else if (a === "fav") {   // la carte change de place : le focus la suit
+        setFavorite(p.id, !p.isFavorite); h.changed(); renderList(pn, h);
+        [...pn.querySelectorAll<HTMLElement>(".mpc")].find(c => c.dataset.id === p.id)?.querySelector<HTMLElement>(".star")?.focus();
+      } else if (a === "edit") { startEdit(p); h.redraw(); }
+      else if (a === "dup") { if (!duplicatePreset(p.id)) return h.toast(refused(true)); h.changed(); h.toast("Preset dupliqué"); renderList(pn, h); }
+      else if (a === "del") { if (!deletePreset(p.id)) return h.toast("Suppression impossible"); h.changed(); h.toast(`Preset « ${p.name} » supprimé`); renderList(pn, h); }
+      else if (a === "share") copyPreset(p, h.toast);
     };
   });
   pn.querySelector<HTMLElement>("#mnew")!.onclick = () => { view = "pick"; h.redraw(); };
-  pn.querySelector<HTMLElement>("#mcap")!.onclick = () => { draft = h.capture("Mon style"); draft.desc = "Capturé depuis mon montage."; draft.autoName = true; draft.name = autoName(draft); isNew = true; view = "edit"; h.toast("Style capturé : vérifie les réglages puis enregistre"); h.redraw(); };
+  const cap = h.capture, capBtn = pn.querySelector<HTMLElement>("#mcap");
+  if (cap && capBtn) capBtn.onclick = () => { draft = cap("Mon style"); draft.desc = "Capturé depuis mon montage."; draft.autoName = true; draft.name = autoName(draft); isNew = true; view = "edit"; h.toast("Style capturé : vérifie les réglages puis enregistre"); h.redraw(); };
   pn.querySelector<HTMLElement>("#mimp")!.onclick = () => { importOpen = !importOpen; renderList(pn, h); };
   if (importOpen) {
     pn.querySelector<HTMLElement>("#mno")!.onclick = () => { importOpen = false; renderList(pn, h); };
     pn.querySelector<HTMLElement>("#mok")!.onclick = () => {
-      let p: MontagePreset | null = null; try { p = sanitizePreset(JSON.parse(pn.querySelector<HTMLTextAreaElement>("#mtxt")!.value)); } catch { p = null; }
-      if (!p) return h.toast("Texte non reconnu : copie un preset depuis LoL Clip (bouton « Copier »)");
-      p.id = blankPreset().id; savePresets([...loadPresets(), p]); importOpen = false; h.changed(); h.toast(`Preset « ${p.name} » importé`); renderList(pn, h);
+      if (!importPreset(pn.querySelector<HTMLTextAreaElement>("#mtxt")!.value, h.toast)) return;
+      importOpen = false; h.changed(); renderList(pn, h);
     };
   }
 }
@@ -100,15 +140,18 @@ function renderPick(pn: HTMLElement, h: MHost) {
     <div class="lbl">Nouveau preset : quel type de montage ?</div>
     <p class="hint">Point de départ de la recette et base du nom (modifiable).</p></div>
     <div class="mtl">${TYPES.map(t => `<button class="mtype" data-type="${t.id}"><span class="mpi" aria-hidden="true">${esc(t.ico)}</span><span><b>${esc(t.label)}</b><small>${esc(t.desc)}</small></span></button>`).join("")}</div>`;
-  pn.querySelector<HTMLElement>("#mback")!.onclick = () => { view = "list"; h.redraw(); };
+  pn.querySelector<HTMLElement>("#mback")!.onclick = () => closeForm(h, null);
   pn.querySelectorAll<HTMLElement>(".mtype").forEach(b => (b.onclick = () => { draft = fromType(b.dataset.type!); isNew = true; view = "edit"; h.redraw(); }));
 }
 
 const get = (o: unknown, path: string): unknown => path.split(".").reduce<unknown>((a, k) => (a as Record<string, unknown> | undefined)?.[k], o);
 function set(o: unknown, path: string, v: unknown) { const ks = path.split("."), last = ks.pop()!; const t = ks.reduce<Record<string, unknown>>((a, k) => a[k] as Record<string, unknown>, o as Record<string, unknown>); t[last] = v; }
 
+/** Vrai si l'etape « Automatisation » change quelque chose au montage. */
+const autoOn = (a: AutoRecipe | undefined) => !!a && (a.fallback !== "auto" || a.look !== "none" || a.loud !== 0 || a.captions);
+
 function renderEdit(pn: HTMLElement, h: MHost) {
-  const d = draft!, fxs = h.fxList(), trs = h.transList();
+  const d = draft!, fxs = h.fxList(), trs = h.transList(), au = d.auto ?? defaultAuto();   // au : valeurs affichees, `d.auto` n'est cree qu'au premier changement
   const fxRow = (r: FxRule, i: number) => `<div class="mpf"><select data-fx="${i}.kind" aria-label="Effet">${opt(fxs, r.kind)}</select><select data-fx="${i}.on" aria-label="Quand">${opt(FX_TARGETS, r.on)}</select><button class="btn s" data-fxdel="${i}" title="Retirer cet effet" aria-label="Retirer cet effet">×</button></div>`;
   pn.innerHTML = `<div class="grp"><div class="edrow"><button class="back" id="mback">← Presets</button></div>
     <div class="lbl">${isNew ? "Nouveau preset" : "Modifier le preset"}</div>
@@ -117,7 +160,7 @@ function renderEdit(pn: HTMLElement, h: MHost) {
     <label class="chk mpauto"><input type="checkbox" data-b="autoName" id="mauto"${d.autoName ? " checked" : ""}><span>Nom automatique <small class="mu">type · format · durée · style, mis à jour quand tu changes la recette</small></span></label>
     <input class="tx" data-b="desc" maxlength="200" placeholder="Description (facultative)" value="${esc(d.desc)}" style="margin-top:6px"></div>
     <p class="hint">Coche les étapes voulues : elles s'appliquent dans cet ordre. Une étape décochée ne touche à rien.</p>
-    ${step("format", d.format.on, "1 · Format", "cadre de sortie", line("Format", `<select data-b="format.aspect">${opt(ASPECT_NAMES, d.format.aspect)}</select>`) + line("Mise en page", `<select data-b="format.layout">${opt(LAYOUT_NAMES, d.format.layout)}</select>`) + kept("frame", d.frame !== undefined, "Cadrage", "Zones de capture du jeu", "Utiliser mon cadrage actuel"))}
+    ${step("format", d.format.on, "1 · Format", "cadre de sortie", line("Format", `<select data-b="format.aspect">${opt(ASPECT_NAMES, d.format.aspect)}</select>`) + line("Mise en page", `<select data-b="format.layout">${opt(LAYOUT_NAMES, d.format.layout)}</select>`) + kept("frame", d.frame !== undefined, "Cadrage", "Zones de capture du jeu", "Utiliser mon cadrage actuel", !!h.frame))}
     ${step("cut", d.cut.on, "2 · Découpe automatique", "ne garde que tes moments forts", `<div class="lbl">Moments à garder (les tiens)</div>${kindBoxes("cut.kinds", d.cut.kinds)}
       ${line("Marges", `<select data-b="cut.auto" data-t="bool" data-r="1"><option value="1"${d.cut.auto ? " selected" : ""}>Auto · selon le moment</option><option value="0"${d.cut.auto ? "" : " selected"}>Manuelles</option></select>`)}
       ${d.cut.auto ? "" : line("Avant / après (s)", `<span class="mp2"><input class="tx" type="number" min="0" max="60" step="0.5" data-b="cut.pre" value="${d.cut.pre}"><input class="tx" type="number" min="0" max="60" step="0.5" data-b="cut.post" value="${d.cut.post}"></span>`)}
@@ -134,19 +177,26 @@ function renderEdit(pn: HTMLElement, h: MHost) {
       ${d.fx.map(fxRow).join("") || `<p class="hint">Aucun effet. Ex. : Zoom punch sur chaque kill, Flash sur chaque multikill, Vignette sur toute la vidéo.</p>`}
       <div class="edrow"><button class="btn s" id="mfxadd"${d.fx.length >= 12 ? " disabled" : ""}>+ Ajouter un effet</button></div></div></section>
     ${step("trans", d.trans.on, "7 · Transitions", "entre les plans", `${line("Type", `<select data-b="trans.kind">${opt(trs, d.trans.kind)}</select>`)}${line(`Durée : <b>${d.trans.dur.toFixed(2)} s</b>`, `<input type="range" min="10" max="150" data-b="trans.dur" data-s="0.01" data-r="0" value="${Math.round(d.trans.dur * 100)}">`)}`)}
-    ${step("actions", d.actions.on, "8 · Overlay d'actions", "sorts, objets, touches", `${line("Overlay", `<select data-b="actions.visible" data-t="bool"><option value="1"${d.actions.visible ? " selected" : ""}>Affiché</option><option value="0"${d.actions.visible ? "" : " selected"}>Masqué</option></select>`)}${line(`Taille : <b>${d.actions.scale} %</b>`, `<input type="range" min="40" max="250" data-b="actions.scale" data-r="0" value="${d.actions.scale}">`)}${kept("overlay", d.overlay !== undefined, "Position et style", "Ceux de mon overlay actuel", "Utiliser mon overlay actuel")}`)}
+    ${step("actions", d.actions.on, "8 · Overlay d'actions", "sorts, objets, touches", `${line("Overlay", `<select data-b="actions.visible" data-t="bool"><option value="1"${d.actions.visible ? " selected" : ""}>Affiché</option><option value="0"${d.actions.visible ? "" : " selected"}>Masqué</option></select>`)}${line(`Taille : <b>${d.actions.scale} %</b>`, `<input type="range" min="40" max="250" data-b="actions.scale" data-r="0" value="${d.actions.scale}">`)}${kept("overlay", d.overlay !== undefined, "Position et style", "Ceux de mon overlay actuel", "Utiliser mon overlay actuel", !!h.overlay)}`)}
     ${step("title", d.title.on, "9 · Titre", "texte au début", `${line("Texte", `<input class="tx" data-b="title.text" maxlength="80" value="${esc(d.title.text)}">`)}<p class="hint">Variables : <code>{champion}</code> <code>{moment}</code> (le plus marquant) <code>{kills}</code> <code>{n}</code> (nombre de moments).</p>${line(`Durée : <b>${d.title.dur} s</b>`, `<input type="range" min="1" max="10" step="0.5" data-b="title.dur" data-r="0" value="${d.title.dur}">`)}`)}
     <section class="mps${d.music ? " on" : ""}"><div class="mpsh"><b>10 · Musique</b><small>jouée pendant toute la vidéo, baissée quand le jeu parle</small></div><div class="mpsb">
       ${d.music ? `${line("Fichier", `<span class="mu" title="${esc(d.music.path)}">${esc(d.music.name)}</span>`)}${line(`Volume : <b>${Math.round(d.music.vol * 100)} %</b>`, `<input type="range" min="0" max="150" id="mmvol" value="${Math.round(d.music.vol * 100)}">`)}` : `<p class="hint">Aucune musique.</p>`}
       <div class="edrow"><button class="btn s" id="mmpick">${d.music ? "Changer…" : "Choisir une musique…"}</button>${d.music ? `<button class="btn s" id="mmdel">Retirer</button>` : ""}</div></div></section>
     <section class="mps"><label class="mpsh"><input type="checkbox" data-b="export"${d.export ? " checked" : ""}><b>11 · Exporter ensuite</b><small>lance l'export dès que le montage est prêt (le « Montage auto » exporte toujours)</small></label></section>
-    <div class="edrow mpbar"><button class="btn pri" id="msave">Enregistrer</button><button class="btn" id="mtry" title="Applique la recette sans l'enregistrer">⚡ Essayer</button><button class="btn" id="mcancel">Annuler</button></div>`;
+    <section class="mps${autoOn(d.auto) ? " on" : ""}" id="mauts"><div class="mpsh"><b>12 · Automatisation</b><small>finitions et plan de secours</small></div><div class="mpsb">
+      ${line("Si aucun moment", `<select data-au="fallback" aria-label="Si aucun moment">${opt(FALLBACKS, au.fallback)}</select>`)}
+      ${au.fallback === "silence" ? line("Silence : sous (dB)", `<input class="tx" type="number" min="-80" max="-10" step="1" data-au="silence.db" value="${au.silence.db}" aria-label="Seuil de silence en décibels" title="Plus la valeur est basse, plus il faut que ce soit silencieux">`)
+        + line("Silence : durée minimale (s)", `<input class="tx" type="number" min="0.2" max="10" step="0.1" data-au="silence.min" value="${au.silence.min}" aria-label="Durée minimale d'un silence en secondes">`) : ""}
+      ${line("Rendu couleur", `<select data-au="look" aria-label="Rendu couleur">${opt(LOOKS, au.look)}</select>`)}
+      <label class="chk"><input type="checkbox" data-au="loud"${au.loud ? " checked" : ""}><span>Volume normalisé <small class="mu">${au.loud || -14} LUFS, le niveau des plateformes vidéo</small></span></label>
+      <label class="chk"><input type="checkbox" data-au="captions"${au.captions ? " checked" : ""}><span>Sous-titres des moments <small class="mu">« Double kill », « Dragon »…</small></span></label></div></section>
+    <div class="edrow mpbar"><button class="btn pri" id="msave">Enregistrer</button>${h.apply ? `<button class="btn" id="mtry" title="Applique la recette sans l'enregistrer">⚡ Essayer</button>` : ""}<button class="btn" id="mcancel">Annuler</button></div>`;
 
   // cadrage / overlay : copie de ce qui est regle dans l'editeur au moment du clic
   pn.querySelectorAll<HTMLElement>("[data-keep]").forEach(b => (b.onclick = () => {
     const what = b.dataset.keep!, drop = b.dataset.drop === "1";
-    if (what === "frame") { if (drop) delete d.frame; else { d.frame = h.frame(); d.format = { on: true, aspect: d.frame.asp, layout: d.frame.layout }; } }
-    else if (drop) delete d.overlay; else { d.overlay = h.overlay(); d.actions = { ...d.actions, on: true }; }
+    if (what === "frame") { if (drop) delete d.frame; else if (h.frame) { d.frame = h.frame(); d.format = { on: true, aspect: d.frame.asp, layout: d.frame.layout }; } }
+    else if (drop) delete d.overlay; else if (h.overlay) { d.overlay = h.overlay(); d.actions = { ...d.actions, on: true }; }
     h.redraw();
   }));
   pn.querySelector<HTMLElement>("#mmpick")!.onclick = async () => { const m = await h.pickMusic(); if (m && draft === d) { d.music = { ...m, vol: d.music?.vol ?? m.vol }; h.redraw(); } };
@@ -177,18 +227,31 @@ function renderEdit(pn: HTMLElement, h: MHost) {
   pn.querySelectorAll<HTMLSelectElement>("[data-fx]").forEach(el => (el.onchange = () => { const [i, k] = el.dataset.fx!.split("."); (d.fx[+i] as unknown as Record<string, string>)[k] = el.value; refreshName(); }));
   pn.querySelectorAll<HTMLElement>("[data-fxdel]").forEach(b => (b.onclick = () => { d.fx.splice(+b.dataset.fxdel!, 1); refreshName(); h.redraw(); }));
   pn.querySelector<HTMLElement>("#mfxadd")!.onclick = () => { d.fx.push({ kind: fxs[0]?.[0] ?? "punch", on: "kill" }); refreshName(); h.redraw(); };
+  pn.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-au]").forEach(el => {
+    const path = el.dataset.au!, numeric = el instanceof HTMLInputElement && el.type === "number";
+    const upd = () => {
+      if (numeric && !Number.isFinite(el.valueAsNumber)) return;   // champ vide pendant la saisie : l'ancienne valeur reste
+      const a = (d.auto ??= defaultAuto());
+      if (path === "loud") a.loud = (el as HTMLInputElement).checked ? -14 : 0;
+      else set(a, path, numeric ? Math.min(Number(el.max), Math.max(Number(el.min), el.valueAsNumber)) : el instanceof HTMLInputElement ? el.checked : el.value);
+      pn.querySelector("#mauts")?.classList.toggle("on", autoOn(a));
+    };
+    if (numeric) { el.oninput = upd; el.onchange = () => { el.value = String(get(d.auto ?? au, path)); }; }   // a la sortie du champ : valeur ramenee dans ses bornes
+    else el.onchange = () => { upd(); if (path === "fallback") h.redraw(); };
+  });
   const clean = () => {
     const p = sanitizePreset(d); if (!p) { h.toast("Donne un nom à ton preset."); return null; }
-    if (p.autoName) p.name = uniqueName(autoName(p), allPresets().filter(x => x.id !== p.id).map(x => x.name));   // jamais deux presets au meme nom
+    if (p.autoName) p.name = uniqueName(autoName(p), listPresets().filter(x => x.id !== p.id).map(x => x.name));   // jamais deux presets au meme nom
     return p;
   };
-  pn.querySelector<HTMLElement>("#mback")!.onclick = pn.querySelector<HTMLElement>("#mcancel")!.onclick = () => { view = "list"; draft = null; h.redraw(); };
-  pn.querySelector<HTMLElement>("#mtry")!.onclick = () => { const p = clean(); if (p) h.apply(p); };
+  pn.querySelector<HTMLElement>("#mback")!.onclick = pn.querySelector<HTMLElement>("#mcancel")!.onclick = () => closeForm(h, null);
+  const tryBtn = pn.querySelector<HTMLElement>("#mtry"); if (tryBtn) tryBtn.onclick = () => { const p = clean(); if (p) h.apply?.(p); };
   pn.querySelector<HTMLElement>("#msave")!.onclick = () => {
     const p = clean(); if (!p) return;
-    const mine = loadPresets(), i = mine.findIndex(x => x.id === p.id);
-    if (i >= 0) mine[i] = p; else mine.push(p);
-    savePresets(mine); view = "list"; draft = null; h.changed(); h.toast(`Preset « ${p.name} » enregistré`); h.redraw();
+    const adding = !loadPresets().some(x => x.id === p.id), saved = savePreset(p);
+    // relu apres coup : une modification refusee par un stockage plein laisse l'ancienne recette en place
+    if (!saved || JSON.stringify(loadPresets().find(x => x.id === saved.id)) !== JSON.stringify(saved)) return h.toast(refused(adding));
+    h.changed(); h.toast(`Preset « ${saved.name} » enregistré`); closeForm(h, saved);
   };
 }
 
@@ -199,4 +262,4 @@ export function panelMontage(pn: HTMLElement, h: MHost) {
   if (view === "edit" && draft) renderEdit(pn, h); else if (view === "pick") renderPick(pn, h); else { view = "list"; renderList(pn, h); }
 }
 /** Retour a la liste (ouverture de l'editeur, changement de partie). */
-export function resetMontageUi() { view = "list"; draft = null; importOpen = false; }
+export function resetMontageUi() { view = "list"; draft = null; importOpen = false; onClose = null; }

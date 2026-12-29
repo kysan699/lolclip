@@ -107,7 +107,7 @@ impl LiveClient {
 
 /// Etat du joueur actif : vie en fraction, et `skills` = ([Q, W, E, R] rangs, hate de competence ou -1 si absente) quand l'API les fournit.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Vitals { pub hp: f64, pub skills: Option<([u8; 4], f64)> }
+pub struct Vitals { pub hp: f64, pub skills: Option<([u8; 4], f64)>, /** Attaques par seconde, 0 = inconnue. */ pub aspd: f64 }
 
 /// Lit la reponse de `/activeplayer` : `championStats.currentHealth / maxHealth`, `abilities.<Q|W|E|R>.abilityLevel`, `championStats.abilityHaste`.
 pub fn parse_vitals(v: &Value) -> Result<Vitals> {
@@ -123,7 +123,8 @@ pub fn parse_vitals(v: &Value) -> Result<Vitals> {
         let haste = s["abilityHaste"].as_f64().filter(|h| h.is_finite()).map_or(-1.0, |h| h.clamp(0.0, 1000.0));
         Some(([n(0), n(1), n(2), n(3)], haste))
     } else { None };
-    Ok(Vitals { hp, skills })
+    let aspd = s["attackSpeed"].as_f64().filter(|a| a.is_finite()).map_or(0.0, |a| a.clamp(0.0, 10.0));
+    Ok(Vitals { hp, skills, aspd })
 }
 
 pub fn same_player(a: &str, b: &str) -> bool { norm(a) == norm(b) }
@@ -136,17 +137,18 @@ mod tests {
 
     #[test]
     fn lit_vie_rangs_et_hate() {
-        let v = json!({"championStats":{"currentHealth":300.0,"maxHealth":600.0,"abilityHaste":25.5},
+        let v = json!({"championStats":{"currentHealth":300.0,"maxHealth":600.0,"abilityHaste":25.5,"attackSpeed":1.25},
             "abilities":{"Q":{"abilityLevel":3},"W":{"abilityLevel":1},"E":{"abilityLevel":2},"R":{"abilityLevel":0},"Passive":{}}});
         let r = parse_vitals(&v).unwrap();
         assert!((r.hp - 0.5).abs() < 1e-9);
         assert_eq!(r.skills, Some(([3, 1, 2, 0], 25.5)));
+        assert_eq!(r.aspd, 1.25);
     }
     #[test]
     fn rangs_absents_ne_bloquent_pas_la_vie() {
         let v = json!({"championStats":{"currentHealth":10.0,"maxHealth":10.0}});
         let r = parse_vitals(&v).unwrap();
-        assert_eq!((r.hp, r.skills), (1.0, None));
+        assert_eq!((r.hp, r.skills, r.aspd), (1.0, None, 0.0));
         assert!(parse_vitals(&json!({"championStats":{"currentHealth":1.0,"maxHealth":0.0}})).is_err());
         assert!(parse_vitals(&json!({})).is_err());
     }

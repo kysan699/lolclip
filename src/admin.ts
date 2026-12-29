@@ -93,7 +93,7 @@ export function reportText(d: Diag, s: Settings): string {
 /** Tout ce que l'interface garde (presets, calibrage HUD, retouches...) + preferences + reglages. */
 export async function collectBackup(): Promise<string> {
   const local: Record<string, string> = {};
-  for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i)!; local[k] = localStorage.getItem(k)!; }
+  for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i)!; if (k.startsWith("vauto:")) continue; /* caches recalculables */ local[k] = localStorage.getItem(k)!; }
   const [settings, prefs] = await Promise.all([invoke("get_settings"), invoke("get_prefs")]);
   return JSON.stringify({ app: "LoLClip", v: 1, at: Date.now(), local, settings, prefs });
 }

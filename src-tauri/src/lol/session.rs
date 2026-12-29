@@ -172,8 +172,8 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
             hp_log.push(HpSample { t, hp: (vt.hp * 1000.0).round() / 1000.0 });
             // rangs des sorts + hate de competence (meme appel) : on ne note que les changements
             if let Some(([q, w, e, r], haste)) = vt.skills {
-                let s = SkillSnap { t, q, w, e, r, haste: (haste * 10.0).round() / 10.0 };
-                if skill_log.last().map_or(true, |l| (l.q, l.w, l.e, l.r) != (s.q, s.w, s.e, s.r) || (l.haste - s.haste).abs() >= 1.0) { skill_log.push(s); }
+                let s = SkillSnap { t, q, w, e, r, haste: (haste * 10.0).round() / 10.0, aspd: (vt.aspd * 100.0).round() / 100.0 };
+                if skill_log.last().map_or(true, |l| (l.q, l.w, l.e, l.r) != (s.q, s.w, s.e, s.r) || (l.haste - s.haste).abs() >= 1.0 || (l.aspd - s.aspd).abs() >= 0.05) { skill_log.push(s); }
             }
         }
         if n % 5 == 0 || ended {
