@@ -12,7 +12,15 @@ export type FxTarget = Target | "start" | "end" | "whole";
 export const TARGETS: [Target, string][] = [["kill", "Kills"], ["multikill", "Multikills"], ["death", "Morts"], ["assist", "Assists"], ["objective", "Objectifs"]];
 export const FX_TARGETS: [FxTarget, string][] = [["kill", "chaque kill"], ["multikill", "chaque multikill"], ["death", "chaque mort"], ["assist", "chaque assist"], ["objective", "chaque objectif"],
   ["start", "au début"], ["end", "à la fin"], ["whole", "sur toute la vidéo"]];
-export interface FxRule { kind: string; on: FxTarget; a?: number; len?: number }
+/** Regle d'ancrage : l'effet `kind` est pose sur chaque moment `on` (l'« anchorEvent »). Les champs facultatifs absents gardent le comportement d'origine. */
+export interface FxRule {
+  kind: string; on: FxTarget; a?: number; len?: number;
+  /** Debut de l'effet par rapport au moment (ms, negatif = avant). Absent : calage habituel de l'effet autour de l'impact. */ offsetMs?: number;
+  /** Delai minimal entre deux poses de cette regle (ms). Jamais moins de 500. */ cooldownMs?: number;
+  /** 0 a 10. Deux regles posent le MEME effet au meme endroit : seule la plus prioritaire le garde. Absent = 5. */ priority?: number;
+  /** Aucun moment dans le montage. skip : rien n'est pose ; start : l'effet est pose au debut. */ fallbackPolicy?: "skip" | "start";
+}
+export const RULE_BOUNDS = { offsetMs: [-10_000, 10_000], cooldownMs: [0, 120_000], priority: [0, 10], len: [0.3, 30] } as const;
 export interface MontagePreset {
   v: 1; id: string; name: string; ico: string; desc: string;
   format: { on: boolean; aspect: string; layout: "center" | "blur" | "split" };
@@ -138,8 +146,10 @@ export function sanitizePreset(raw: unknown): MontagePreset | null {
   const fo = o("format"), co = o("cut"), so = o("speed"), zo = o("zoom"), po = o("spot"), to = o("trans"), ao = o("actions"), io = o("title");
   const fx: FxRule[] = (Array.isArray((raw as { fx?: unknown }).fx) ? (raw as { fx: unknown[] }).fx : []).slice(0, 12).flatMap(x => {
     const f = x as Partial<FxRule>; if (!f || typeof f.kind !== "string" || !/^[a-z]{2,12}$/.test(f.kind)) return [];
-    const on = FX_TARGETS.some(t => t[0] === f.on) ? (f.on as FxTarget) : "kill";
-    return [{ kind: f.kind, on, ...(typeof f.a === "number" && Number.isFinite(f.a) ? { a: f.a } : {}), ...(typeof f.len === "number" && Number.isFinite(f.len) ? { len: num(f.len, 0.6, 0.3, 30) } : {}) }];
+    const want = f.on ?? (x as { anchorEvent?: unknown }).anchorEvent, on = FX_TARGETS.some(t => t[0] === want) ? (want as FxTarget) : "kill";
+    const ms = (k: "offsetMs" | "cooldownMs" | "priority") => (typeof f[k] === "number" && Number.isFinite(f[k]) ? { [k]: Math.round(num(f[k], 0, RULE_BOUNDS[k][0], RULE_BOUNDS[k][1])) } : {});
+    return [{ kind: f.kind, on, ...(typeof f.a === "number" && Number.isFinite(f.a) ? { a: f.a } : {}), ...(typeof f.len === "number" && Number.isFinite(f.len) ? { len: num(f.len, 0.6, 0.3, 30) } : {}),
+      ...ms("offsetMs"), ...ms("cooldownMs"), ...ms("priority"), ...(f.fallbackPolicy === "skip" || f.fallbackPolicy === "start" ? { fallbackPolicy: f.fallbackPolicy } : {}) }];
   });
   return {
     v: 1, id: /^[ub]:[\w-]{1,24}$/.test(str((raw as { id?: unknown }).id, "", 40)) ? (raw as { id: string }).id : b.id, name, ico: str((raw as { ico?: unknown }).ico, "⚡", 4) || "⚡", desc: str((raw as { desc?: unknown }).desc, "", 200),
@@ -328,18 +338,28 @@ export function applyMontage(p: MontagePreset, st0: MState, env: MEnv): MResult 
 
   const L = layoutOf(st.segs); let fxCount = 0;
   const kept = env.events.filter(e => e.mine && outTime(st.segs, L, e.video_time) !== null);
-  for (const r of p.fx) {
+  const prio = (r: FxRule) => r.priority ?? 5, placed: { r: FxRule; s: number; e: number }[] = [];
+  for (const r of p.fx.slice().sort((x, y) => prio(y) - prio(x))) {   // tri stable : sans priorite, l'ordre du preset est garde
     const d = env.fxDef(r.kind); if (!d) { notes.push(`Effet inconnu ignoré : ${r.kind}`); continue; }
     const len = r.len ?? d.len, a = Math.min(d.hi, Math.max(d.lo, r.a ?? d.a)), lastStart: number[] = [];
-    const times: number[] = r.on === "whole" || r.on === "start" || r.on === "end" ? [0]
+    const fixed = r.on === "whole" || r.on === "start" || r.on === "end", gap = Math.max(0.5, (r.cooldownMs ?? 0) / 1000);
+    let on = r.on, times: number[] = fixed ? [0]
       : kept.filter(e => targetOf(e.kind) === r.on).map(e => outTime(st.segs, L, e.video_time) as number).sort((x, y) => x - y);
-    for (const T of times) {
-      const [s, e] = fxWindow(r.kind, r.on, T, L.total, len);
-      if (e - s < 0.3 && L.total >= 0.3) continue;
-      if (lastStart.length && s - lastStart[lastStart.length - 1] < 0.5) continue;   // deux memes effets a moins de 0,5 s : un seul
-      if (st.fxs.length >= 200) break;
-      st.fxs.push({ kind: r.kind, s, e: Math.max(e, s + 0.3), a, tag: TAG }); lastStart.push(s); fxCount++;
+    if (!times.length && r.fallbackPolicy) {
+      const what = `Aucun moment « ${TARGETS.find(t => t[0] === r.on)?.[1] ?? r.on} » : ${(FX_SHORT[r.kind] ?? r.kind).toLowerCase()}`;
+      if (r.fallbackPolicy === "start") { on = "start"; times = [0]; notes.push(`${what} posé au début`); } else notes.push(`${what} ignoré`);
     }
+    let late = 0;
+    for (const T of times) {
+      let [s, e] = fxWindow(r.kind, on, T, L.total, len);
+      if (r.offsetMs !== undefined && !fixed && on === r.on) { s = Math.max(0, T + r.offsetMs / 1000); e = Math.min(L.total, s + len); if (s > L.total - 0.3) { late++; continue; } }   // decale au-dela de la fin : rien
+      if (e - s < 0.3 - 1e-6 && L.total >= 0.3) continue;   // marge : sans elle, un flash de 0,3 s disparaissait selon l'arrondi de sa position
+      if (lastStart.length && s - lastStart[lastStart.length - 1] < gap - 1e-6) continue;   // delai de la regle (0,5 s minimum entre deux memes effets)
+      if (placed.some(q => q.r !== r && q.r.kind === r.kind && prio(q.r) > prio(r) && s < q.e && q.s < e)) continue;   // une regle plus prioritaire a deja pose cet effet ici
+      if (st.fxs.length >= 200) break;
+      st.fxs.push({ kind: r.kind, s, e: Math.max(e, s + 0.3), a, tag: TAG }); lastStart.push(s); placed.push({ r, s, e }); fxCount++;
+    }
+    if (late) notes.push(`${FX_SHORT[r.kind] ?? r.kind} : ${late} hors du montage (décalage après la fin)`);
   }
 
   if (p.title.on) {
@@ -455,7 +475,7 @@ export const TYPES: MontageType[] = [
   }) },
   { id: "custom", label: "Vierge", ico: "✏️", desc: "Pars de zéro : seule la découpe sur tes kills est cochée.", make: () => blankPreset() },
 ];
-const FX_SHORT: Record<string, string> = { punch: "Punch", zin: "Zoom avant", zout: "Zoom arrière", shake: "Tremblement", flash: "Flash", dip: "Fondu noir", vig: "Vignette", bars: "Bandes", mblur: "Flou", glitch: "Glitch" };
+export const FX_SHORT: Record<string, string> = { punch: "Punch", zin: "Zoom avant", zout: "Zoom arrière", shake: "Tremblement", flash: "Flash", dip: "Fondu noir", vig: "Vignette", bars: "Bandes", mblur: "Flou", glitch: "Glitch" };
 const defKinds = new Map<string, Target[]>();
 const momentsLabel = (k: readonly Target[]) => (k.length >= 4 ? "Temps forts" : k.map(x => TARGETS.find(t => t[0] === x)?.[1] ?? x).join(" + "));
 /** Nom genere : type de montage (ou moments gardes) · format · duree visee · style le plus marquant. Pur et deterministe. */

@@ -19,6 +19,7 @@ Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 - Types : `EdGame`, `Ctx`, `AutoMontage` (`editor.ts`) ; `MState`, `MEnv`, `MEvent`, `MResult`, `FxDefLite` (`montage.ts`) ; `MHost` (`montageui.ts`)
 - Types de la recette d'automatisation : `AutoRecipe`, `Look`, `Fallback` (`montage.ts`), `PresetsHost`, `Source` (`presetspage.ts`)
 - Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache), `src/renderqueue.ts` (file d'export)
+- Génération par texte ou voix : `src/promptpreset.ts` (phrase → brouillon, règles et mots-clés, sans IA ni clé ; `validateDraft` avant tout enregistrement), `src/voice.ts` (dictée) ; champs d'ancrage de `FxRule` (`offsetMs`, `cooldownMs`, `priority`, `fallbackPolicy`)
 - Données et commandes : `src-tauri/src/models.rs`, `src-tauri/src/media.rs`, `src-tauri/src/main.rs`
 - Raccourcis : `src/shortcuts.ts` (registre central, seule source des touches), `src/cmd.ts` (exécution), `src/keyhelp.ts` (aide)
 - Modules communs : `src/clipplan.ts`, `labels.ts`, `prefs.ts`, `jobs.ts`, `cmd.ts`

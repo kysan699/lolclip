@@ -2,6 +2,7 @@ import { confirmDialog, contextMenu, inlineRename } from "./dialog";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, fxDefaults, transKnown, pickMusicFile, EdGame } from "./editor";
+import { targetOf, type Target } from "./montage";
 import { chosenPreset, choosePreset, listPresets, getPreset } from "./presetstore";
 import { autoAssemble, Cancelled, type Deps, type MediaInfo } from "./autoassemble";
 import { addItem, patchItem, queueItems } from "./renderqueue";
@@ -956,7 +957,7 @@ async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: s
       openEditor(data, { toast, back: () => go("editor"), changed: () => { refresh(); } }, 0, null, { preset: plan.preset, export: exp, plan, itemId: it.id });
     };
     patchItem(it.id, { status: "pret", pct: null, text: plan.notes.join(" · "), open: () => openPlan(false) });
-    if (here === visit && !isEditorOpen() && !document.querySelector("#page .pedit")) openPlan(exportAfter);   // jamais par-dessus un preset en cours d'edition
+    if (here === visit && !isEditorOpen() && !document.querySelector("#page :is(.pedit, .pgn)")) openPlan(exportAfter);   // jamais par-dessus un preset en cours d'edition
     else notify(`Montage prêt : ${name}`, { level: "ok", acts: [{ label: "Ouvrir", run: () => openPlan(exportAfter) }] });
   } catch (e) {
     if (e instanceof Cancelled || gone()) return;
@@ -982,6 +983,12 @@ const presetsHost: PresetsHost = {
   },
   play: path => playClip({ path, name: fileName(path), created: 0, size: 0, short: true }, false, queueItems().find(x => x.path === path)?.open),
   reveal: path => void invoke("reveal", { path }),
+  moments: async s => {
+    const k = s.key.slice(2), c = clips.find(x => x.path === k), g = games.find(x => x.id === k), ev = c ? (await clipData(c)).events : g ? (await fullGame(g)).events : [];
+    if (!ev.length) return null;
+    const n: Partial<Record<Target, number>> = {}; for (const e of ev) { const t = e.mine ? targetOf(e.kind) : null; if (t) n[t] = (n[t] ?? 0) + 1; }
+    return n;
+  },
 };
 let importing = false;
 /** Videos deposees ou choisies : deja dans la bibliotheque, elles sont montees directement ; sinon elles y sont copiees d'abord. */

@@ -5,7 +5,7 @@ import { applyMontage, isLong, onePreset, planCut, type FxDefLite, type MEvent, 
 import { getPreset } from "./presetstore";
 
 /** A augmenter des que le resultat d'un meme preset sur un meme clip change : tous les caches sont alors ignores. */
-export const PIPELINE_VERSION = 1;
+export const PIPELINE_VERSION = 2;
 export const MAX_TOTAL = 180, MAX_SEGS = 30;
 
 export interface MediaInfo { size: number; mtime: number; duration: number; width: number; height: number; fps: number; audio: boolean }

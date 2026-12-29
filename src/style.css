@@ -1154,3 +1154,91 @@ pre.log { max-height: 240px; overflow: auto; margin-top: 8px; padding: 10px; bor
 /* --- infobulle : plusieurs touches possibles, texte au-dessus de 4,5:1 --- */
 #tip:has(kbd) { max-width: min(380px, calc(100vw - 12px)); }
 #tip kbd { display: inline-block; max-width: 100%; margin: 1px 0 1px 8px; padding: 1px 7px; line-height: 1.45; white-space: normal; background: color-mix(in srgb, var(--ac) 38%, transparent); border-color: var(--ac); }
+
+/* =====================================================================================================
+   Presets : generation par texte ou voix (.pgn demande, .pgr apercu, .pgi avertissements, .mpfd calage d'un effet)
+   ===================================================================================================== */
+.pgn, .pgr { container: pg / inline-size; max-width: 1080px; padding: 20px; border: 1px solid var(--line); border-radius: var(--r-l); background: linear-gradient(180deg, var(--sheen), transparent 60px), var(--panel); }
+.pgn { border-color: var(--edge); } .pgr { margin-top: var(--sp4); }
+/* --- demande : champ et micro accoles, chacun garde son propre focus --- */
+.pgn-in > .lbl { display: block; margin: 0 0 var(--sp2); font-size: var(--fs-m); font-weight: 650; color: var(--tx); }
+.pgn-box { display: flex; border-radius: var(--r-m); }
+.pgn-t { flex: 1; min-width: 0; min-height: 112px; max-height: 50vh; padding: 12px 14px; resize: vertical; background: var(--bg); color: var(--tx); border: 1px solid color-mix(in srgb, var(--mu) 55%, var(--line)); border-radius: var(--r-m) 0 0 var(--r-m); font: inherit; font-size: 16px; line-height: 1.55; }
+.pgn-t::placeholder { color: var(--mu); opacity: 1; }
+.pgn-t:focus, .pgn-mic:focus-visible { position: relative; z-index: 1; }
+.pgn-mic { --c: var(--mu); flex: none; width: 124px; margin-left: -1px; padding: 10px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; border-color: color-mix(in srgb, var(--mu) 55%, var(--line)); border-radius: 0 var(--r-m) var(--r-m) 0; font-weight: 600; line-height: 1.3; text-align: center; overflow-wrap: anywhere; }
+.pgn-mic:active:not(:disabled) { transform: none; }
+/* pastille : une FORME par etat (anneau, anneau ouvert, disque a halo, carre, triangle), la couleur ne fait que confirmer */
+.pgn-dot { position: relative; flex: none; width: 18px; height: 18px; border: 2.5px solid var(--c); border-radius: 50%; }
+.pgn[data-v=starting] .pgn-mic { --c: var(--gold); } .pgn[data-v=starting] .pgn-dot { border-style: dashed; }
+.pgn[data-v=listening] .pgn-mic { --c: var(--hex); border-color: var(--hex); background: color-mix(in srgb, var(--hex) 14%, var(--panel)); }
+.pgn[data-v=listening] .pgn-t { border-color: var(--hex); } .pgn[data-v=listening] .pgn-t:focus { border-color: var(--gold); }
+.pgn[data-v=listening] .pgn-box { box-shadow: 0 0 0 2px var(--hex); }
+.pgn[data-v=listening] .pgn-dot { background: var(--c); box-shadow: 0 0 0 5px color-mix(in srgb, var(--c) 30%, transparent); }
+.pgn[data-v=stopping] .pgn-dot { border-radius: 3px; background: var(--c); }
+.pgn[data-v=error] .pgn-mic { --c: var(--bad); border-color: var(--bad); } .pgn[data-v=error] .pgn-dot { border: 0; border-radius: 0; background: var(--c); clip-path: polygon(50% 4%, 100% 96%, 0 96%); }
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.a-calm) .pgn[data-v=starting] .pgn-dot { animation: spin 1.6s linear infinite; }
+  body:not(.a-calm) .pgn[data-v=listening] .pgn-dot { animation: pgnp 1.4s ease-in-out infinite; }
+}
+@keyframes pgnp { 50% { box-shadow: 0 0 0 9px color-mix(in srgb, var(--c) 12%, transparent); } }
+/* ligne d'etat : hauteur toujours reservee (trois lignes), la page ne saute ni au demarrage ni sur une erreur */
+.pgn-v { display: flex; flex-wrap: wrap; align-items: center; align-content: center; gap: 4px 10px; min-height: 66px; margin: 6px 0 8px; font-size: 13px; line-height: 1.45; color: var(--tx2); }
+.pgn-st { flex: none; max-width: 100%; font-weight: 600; color: var(--tx); } .pgn-st:empty { display: none; }
+/* texte provisoire : deux lignes au plus, on garde la FIN de la phrase */
+.pgn-live { flex: 1 1 160px; min-width: 0; max-height: 2.9em; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; overflow-wrap: anywhere; font-style: italic; color: var(--mu); }
+.pgn-v > .btn { flex: none; }
+.pgn-err { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; font-weight: 600; color: color-mix(in srgb, var(--bad) 80%, var(--tx)); } .pgn-help { min-width: 0; color: var(--tx2); overflow-wrap: anywhere; }
+:root[data-theme=light] .pgn[data-v=error] .pgn-mic { --c: color-mix(in srgb, var(--bad) 70%, var(--tx)); border-color: var(--c); }
+:root[data-theme=light] .pgn-err { color: color-mix(in srgb, var(--bad) 50%, var(--tx)); }
+.pgn-help kbd { display: inline-block; min-width: 24px; padding: 2px 7px; text-align: center; font: 600 11.5px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; color: var(--tx); background: var(--hover); border: 1px solid color-mix(in srgb, var(--mu) 45%, var(--line)); border-bottom-width: 3px; border-radius: 6px; }
+.pgn-ex > .lbl { margin: 0 0 6px; } .pgn-ex > .chips { max-height: none; overflow: visible; }
+.pgn-ex .chip { max-width: 100%; padding: 4px 12px; border-radius: 14px; text-align: left; line-height: 1.4; overflow-wrap: anywhere; color: var(--tx2); } .pgn-ex .chip:hover { border-color: var(--edge); color: var(--tx); }
+.pgn > .edrow, .pgr > .edrow { margin: var(--sp4) 0 0; padding-top: var(--sp4); border-top: 1px solid var(--line); }
+.pgn > .edrow .btn, .pgr > .edrow .btn { min-height: 38px; padding: 8px 18px; } .pgn > .edrow .btn.pri, .pgr > .edrow .btn.pri { min-width: 160px; }
+/* focus clavier : trait dore plein (l'anneau bleu translucide se voit mal sur ces panneaux) */
+:is(.pgn, .pgr) :is(.btn, .chip):focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; box-shadow: none; }
+/* --- apercu --- */
+.pgr-h { display: flex; align-items: center; gap: var(--sp2); }
+.pgr-h > .pgr-n { flex: 1; min-width: 0; min-height: 42px; padding: 6px 12px; background: var(--bg); color: var(--tx); border: 1px solid color-mix(in srgb, var(--mu) 55%, var(--line)); border-radius: var(--r-s); font: inherit; font-size: var(--fs-l); font-weight: 650; text-overflow: ellipsis; }
+.pgr-h > .pgr-n:focus { border-color: var(--gold); }
+.pgr-h > .star { --s: 42px; align-self: center; margin: 0; font-size: 22px; }
+.pgr-w { display: grid; gap: 6px; margin-top: var(--sp3); } .pgr-w:empty { display: none; }
+.pgi { --c: var(--hex); --i: "i"; display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 10px; align-items: start; margin: 0; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--c) 45%, var(--line)); border-radius: var(--r-s); background: color-mix(in srgb, var(--c) 9%, transparent); color: var(--tx2); font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.pgi[data-l=warn] { --c: var(--warn); --i: "!"; color: var(--tx); }
+.pgi::before { content: var(--i) / ""; width: 18px; height: 18px; display: grid; place-items: center; border: 1.5px solid var(--c); border-radius: 50%; font: 700 11px/1 "Segoe UI", system-ui, sans-serif; color: color-mix(in srgb, var(--c) 45%, var(--tx)); }
+.pgi[data-l=warn]::before { border-radius: 4px; }
+.pgr-l { list-style: none; margin: var(--sp3) 0 0; padding: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content max-content; border: 1px solid var(--line); border-radius: var(--r-m); overflow: hidden; }
+.pgr-l:empty { display: none; }
+.pgr-i { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; column-gap: var(--sp3); align-items: center; min-height: 48px; padding: 7px 10px 7px 14px; background: color-mix(in srgb, var(--gold) 5%, transparent); }
+.pgr-i + .pgr-i { border-top: 1px solid var(--line); }
+.pgr-i > div { grid-column: 2; min-width: 0; overflow-wrap: anywhere; } .pgr-i b { display: block; font-weight: 600; line-height: 1.4; } .pgr-i small { display: block; color: var(--mu); font-size: var(--fs-s); line-height: 1.4; } .pgr-i small:empty { display: none; }
+.pgr-ico { grid-column: 1; width: 30px; height: 32px; display: grid; place-items: center; font-size: 16px; line-height: 1; }
+/* regle ancree sur un moment : icone dans l'hexagone + lisere (les autres : icone nue) */
+.pgr-i.anchor { box-shadow: inset 3px 0 0 var(--hex); } .pgr-i.anchor > .pgr-ico { clip-path: var(--hexclip); background: color-mix(in srgb, var(--hex) 26%, var(--panel)); }
+.pgr-b { grid-column: 3; justify-self: end; padding: 1px 9px; border: 1px solid var(--gold); border-radius: 999px; background: color-mix(in srgb, var(--gold) 15%, transparent); color: var(--gold2); font-size: var(--fs-xs); font-style: normal; font-weight: 600; line-height: 1.6; white-space: nowrap; }
+.pgr-x { grid-column: 4; }
+.pgr-i[data-asked="0"] { background: none; } .pgr-i[data-asked="0"] b { font-weight: 500; color: var(--tx2); }
+.pgr-i[data-asked="0"] > .pgr-b { border-color: var(--line); border-style: dashed; background: none; color: var(--mu); font-weight: 500; }
+@container pg (max-width: 560px) {
+  .pgn-box { flex-direction: column; } .pgn-t { flex: none; border-radius: var(--r-m) var(--r-m) 0 0; }
+  .pgn-mic { width: auto; min-height: 44px; margin: -1px 0 0; flex-direction: row; gap: 14px; border-radius: 0 0 var(--r-m) var(--r-m); }
+  .pgr-l { grid-template-columns: max-content minmax(0, 1fr) max-content; } .pgr-i > .pgr-b { grid-column: 2; grid-row: 2; justify-self: start; margin-top: 4px; } .pgr-i > .pgr-x { grid-column: 3; grid-row: 1 / span 2; }
+}
+/* --- « Calage » d'une ligne d'effet : sous les deux listes, libelle a gauche et champ a droite (tient dans 320 px) --- */
+.mpf > .mpfd { grid-column: 1 / -1; min-width: 0; font-size: var(--fs-s); }
+.mpfd > summary { display: inline-flex; align-items: center; gap: 7px; min-height: 26px; padding: 2px 8px 2px 4px; border-radius: 6px; color: var(--mu); cursor: pointer; list-style: none; user-select: none; } .mpfd > summary::-webkit-details-marker { display: none; }
+.mpfd > summary::before { content: ""; flex: none; width: 6px; height: 6px; margin-left: 2px; border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor; transform: rotate(-45deg); transition: transform .15s; } .mpfd[open] > summary::before { transform: rotate(45deg); }
+.mpfd > summary:hover { color: var(--tx); background: var(--hover); } .mpfd > summary:focus-visible { outline: 2px solid var(--gold); outline-offset: 0; color: var(--tx); }
+/* deux ecritures acceptees : <label>texte <input></label>, ou <label> suivi de son champ */
+.mpfd label { display: inline-block; width: 52%; margin: 5px 0 0; padding-right: 8px; vertical-align: middle; line-height: 1.35; color: var(--tx2); overflow-wrap: anywhere; }
+.mpfd label:has(input, select) { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 46%); gap: 8px; align-items: center; width: 100%; padding: 0; }
+:is(#pn, .pedit) .mpfd :is(input:not([type=checkbox]), select) { width: 46%; min-width: 0; min-height: 30px; margin: 5px 0 0; padding: 4px 8px; vertical-align: middle; font-size: var(--fs-s); text-overflow: ellipsis; }
+/* rangees .srow (deja en grille) : le libelle n'y prend pas sa largeur en ligne */
+.mpfd .srow { grid-template-columns: minmax(0, 1fr) minmax(0, 46%); gap: 8px; margin: 5px 0 0; font-size: inherit; } .mpfd .srow > label { width: auto; margin: 0; }
+:is(#pn, .pedit) .mpfd :is(label, .srow) :is(input:not([type=checkbox]), select) { width: 100%; margin: 0; }
+.mpfd[open] { padding-bottom: 6px; border-bottom: 1px dashed var(--line); }
+/* --- themes --- */
+:root[data-theme=light] :is(.pgn, .pgr) .btn.pri { --gold: var(--gold3); }
+:root[data-contrast=high] :is(.pgn, .pgr, .pgr-l, .pgn-t, .pgr-n, .pgi, .pgr-b) { border-width: 2px; }
+.pgn [hidden], .pgr [hidden] { display: none; }

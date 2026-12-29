@@ -397,3 +397,18 @@ La liste complete, avec recherche : touche « ? » (ou Reglages > Raccourcis cla
 - Lecture : Espace, J K L (appuie encore pour 2x puis 4x), fleches = 1 image, Maj = 5 images, Ctrl = 5 s.
 TOUCHES QUI ONT CHANGE dans l'editeur : auto-attaque = A (avant X) ; C = outil lame (avant : coupe directe) ; Ctrl+D = deselectionner
 (avant : dupliquer) ; I / O = zone (avant : rogner) ; fleches = 1 image (avant 1 s). Dans le lecteur : J / L = navette (avant 10 s).
+
+======================================================================
+ V10 : GENERER UN PRESET EN L'ECRIVANT OU EN LE DICTANT
+======================================================================
+Onglet « Presets » > « Generer un preset (IA / Vocal) ». Ecris ou dicte, verifie les regles, nomme, mets en favori, enregistre.
+Exemple : « Cree un preset qui ajoute un zoom et un flash apres chaque kill ».
+- Ca marche par mots-cles, sur ton PC : aucun service d'IA, aucune cle. Ce qui n'est pas compris est affiche, jamais devine en silence.
+- Mots compris : zoom (lent, arriere, dynamique), flash, tremblement, glitch, flou, vignette, bandes noires, fondu au noir, ralenti,
+  speed ramp, spotlight ; kill, multikill, mort, assist, objectif, debut, fin, toute la video ; « 0,5 s apres », « avant »,
+  « pendant 2 s », « gros », « leger », « 40 % », « au maximum une fois toutes les 10 s », « priorite haute »,
+  « s'il n'y a pas de kill, mets-le au debut » ; TikTok, YouTube, carre ; « 30 secondes max » ; transitions, couleurs, titre, volume,
+  sous-titres ; « nomme-le X », « mets-le en favori ».
+- Pas possible par phrase : choisir la musique, bruitages, voix off, stickers, distinguer un penta d'un double kill.
+- MICRO : si la dictee integree ne marche pas sur ton PC, clique dans le champ et appuie sur Windows + H (dictee de Windows).
+- Reglages fins de chaque effet : « Modifier » > Effets > « Calage » (decalage, delai mini, priorite, si aucun moment).

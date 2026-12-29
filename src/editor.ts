@@ -1253,12 +1253,12 @@ function histRestore(st: HState) {
 function undo() {
   checkpoint();
   const st = undoS.pop(); if (!st || !histCur) return ctx.toast("Rien à annuler");
-  redoS.push(histCur); histRestore(st); ctx.toast("Annulé");
+  redoS.push(histCur); histRestore(st); queueDraft(g.video, projectJson); ctx.toast("Annulé");   // sans quoi le brouillon garderait ce qui vient d'etre annule
 }
 function redo() {
   checkpoint();
   const st = redoS.pop(); if (!st || !histCur) return ctx.toast("Rien à rétablir");
-  undoS.push(histCur); histRestore(st); ctx.toast("Rétabli");
+  undoS.push(histCur); histRestore(st); queueDraft(g.video, projectJson); ctx.toast("Rétabli");
 }
 /** Zoom de la timeline autour de la tete de lecture (ou du centre de la zone visible si elle est hors ecran). */
 function zoomKey(f: number) {

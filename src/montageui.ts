@@ -1,7 +1,7 @@
 /* Panneau « Presets » de l'editeur : liste (un clic = montage automatique), edition d'une recette, capture du style actuel, import / export.
    Le formulaire sert aussi a l'onglet « Presets » (openPresetForm). Aucune logique de montage ici (voir montage.ts) et aucune ecriture directe
    (voir presetstore.ts) : ce module ne manipule que le DOM de son panneau. */
-import { autoName, blankPreset, defaultAuto, FALLBACKS, fromType, getAuto, loadPresets, LOOKS, sanitizePreset, shareable, TARGETS, TYPES, uniqueName, FX_TARGETS, type AutoRecipe, type FxRule, type MontagePreset, type PFrame, type PMusic, type POverlay, type Target } from "./montage";
+import { autoName, blankPreset, defaultAuto, FALLBACKS, fromType, getAuto, loadPresets, LOOKS, sanitizePreset, RULE_BOUNDS, shareable, TARGETS, TYPES, uniqueName, FX_TARGETS, type AutoRecipe, type FxRule, type MontagePreset, type PFrame, type PMusic, type POverlay, type Target } from "./montage";
 import { choosePreset, chosenPreset, createPreset, deletePreset, duplicatePreset, isBuiltin, listPresets, savePreset, setFavorite, setOpenPreset } from "./presetstore";
 
 export interface MHost {
@@ -20,6 +20,16 @@ const ICONS = ["⚡", "🔥", "🏆", "🎬", "💥", "🎯", "👑", "⚔️", 
 const ASPECT_NAMES: [string, string][] = [["9:16", "9:16 · Vertical (Shorts, TikTok)"], ["16:9", "16:9 · Horizontal (YouTube)"], ["1:1", "1:1 · Carré"], ["4:5", "4:5 · Portrait (Instagram)"]];
 const LAYOUT_NAMES: [string, string][] = [["blur", "Fond flouté"], ["center", "Centré"], ["split", "Deux zones"]];
 const KIND_NAMES = Object.fromEntries(TARGETS) as Record<string, string>;
+/** Calage d'un effet pose sur un moment : champs facultatifs, absents tant que l'utilisateur n'y touche pas. `div` : unite affichee (1000 = secondes). */
+const CAL: [key: "offsetMs" | "cooldownMs" | "priority", label: string, div: number, step: number, ph: string, hint: string][] = [
+  ["offsetMs", "Décalage (s)", 1000, 0.1, "auto", "Début de l'effet par rapport au moment : 2 = 2 s après, -1 = 1 s avant. Vide = calage habituel."],
+  ["cooldownMs", "Délai mini (s)", 1000, 0.5, "aucun", "Temps minimal entre deux poses de cet effet. Vide = aucun."],
+  ["priority", "Priorité (0 à 10)", 1, 1, "5", "Si deux lignes posent le même effet au même endroit, la plus prioritaire le garde. Vide = 5."],
+];
+const NONE: [string, string][] = [["", "Comme d'habitude"], ["skip", "Ignorer l'effet"], ["start", "Le poser au début"]];
+const anchored = (r: FxRule) => TARGETS.some(t => t[0] === r.on);
+const calSet = (r: FxRule) => CAL.some(([k]) => r[k] !== undefined) || r.fallbackPolicy === "start";
+const calOpen = new WeakSet<FxRule>();   // volets « Calage » ouverts, gardes quand le formulaire est reaffiche
 
 let view: "list" | "pick" | "edit" = "list", draft: MontagePreset | null = null, isNew = false, importOpen = false;
 /** Previent la page quand le formulaire se ferme (preset enregistre, ou null si annule). Null dans l'editeur : retour a la liste du panneau. */
@@ -34,6 +44,8 @@ export function summary(p: MontagePreset, fxName: (k: string) => string = k => k
   if (p.zoom.on) out.push(`Zoom ${Math.round(p.zoom.z1 * 100)} %`);
   if (p.spot.on) out.push("Spotlight");
   if (p.fx.length) out.push(p.fx.length > 2 ? `${p.fx.length} effets` : p.fx.map(f => fxName(f.kind)).join(" + "));
+  const cds = [...new Set(p.fx.filter(anchored).map(f => f.cooldownMs ?? 0).filter(x => x > 0))];
+  if (cds.length) out.push(cds.length > 1 ? "Délais mini" : `Délai mini ${String(cds[0] / 1000).replace(".", ",")} s`);
   if (p.trans.on) out.push(`Transitions ${p.trans.dur.toFixed(2)} s`);
   if (p.actions.on) out.push(p.actions.visible ? "Actions affichées" : "Actions masquées");
   if (p.title.on) out.push("Titre");
@@ -152,7 +164,10 @@ const autoOn = (a: AutoRecipe | undefined) => !!a && (a.fallback !== "auto" || a
 
 function renderEdit(pn: HTMLElement, h: MHost) {
   const d = draft!, fxs = h.fxList(), trs = h.transList(), au = d.auto ?? defaultAuto();   // au : valeurs affichees, `d.auto` n'est cree qu'au premier changement
-  const fxRow = (r: FxRule, i: number) => `<div class="mpf"><select data-fx="${i}.kind" aria-label="Effet">${opt(fxs, r.kind)}</select><select data-fx="${i}.on" aria-label="Quand">${opt(FX_TARGETS, r.on)}</select><button class="btn s" data-fxdel="${i}" title="Retirer cet effet" aria-label="Retirer cet effet">×</button></div>`;
+  const cal = (r: FxRule, i: number) => `<details class="mpfd" data-cald="${i}"${calOpen.has(r) ? " open" : ""}><summary>Calage <small class="mu">${calSet(r) ? "personnalisé" : ""}</small></summary>
+    ${CAL.map(([k, l, div, step, ph, hint]) => line(l, `<input class="tx" type="number" min="${RULE_BOUNDS[k][0] / div}" max="${RULE_BOUNDS[k][1] / div}" step="${step}" placeholder="${ph}" data-cal="${i}.${k}" value="${r[k] === undefined ? "" : r[k] / div}" aria-label="${l}" title="${hint}">`)).join("")}
+    ${line("Si aucun moment", `<select data-cal="${i}.fallbackPolicy" aria-label="Si aucun moment pour cet effet">${opt(NONE, r.fallbackPolicy ?? "")}</select>`)}</details>`;
+  const fxRow = (r: FxRule, i: number) => `<div class="mpf"><select data-fx="${i}.kind" aria-label="Effet">${opt(fxs, r.kind)}</select><select data-fx="${i}.on" aria-label="Quand">${opt(FX_TARGETS, r.on)}</select><button class="btn s" data-fxdel="${i}" title="Retirer cet effet" aria-label="Retirer cet effet">×</button>${anchored(r) ? cal(r, i) : ""}</div>`;
   pn.innerHTML = `<div class="grp"><div class="edrow"><button class="back" id="mback">← Presets</button></div>
     <div class="lbl">${isNew ? "Nouveau preset" : "Modifier le preset"}</div>
     ${d.type ? `<div class="mptype">Type de montage : <b>${esc(TYPES.find(t => t.id === d.type)?.label ?? "")}</b></div>` : ""}
@@ -224,7 +239,25 @@ function renderEdit(pn: HTMLElement, h: MHost) {
     const path = el.dataset.g!, cur = (get(d, path) as Target[]).filter(k => k !== el.value); if (el.checked) cur.push(el.value as Target);
     set(d, path, TARGETS.map(t => t[0]).filter(k => cur.includes(k))); refreshName();
   }));
-  pn.querySelectorAll<HTMLSelectElement>("[data-fx]").forEach(el => (el.onchange = () => { const [i, k] = el.dataset.fx!.split("."); (d.fx[+i] as unknown as Record<string, string>)[k] = el.value; refreshName(); }));
+  pn.querySelectorAll<HTMLSelectElement>("[data-fx]").forEach(el => (el.onchange = () => {
+    const [i, k] = el.dataset.fx!.split("."), r = d.fx[+i], was = anchored(r); (r as unknown as Record<string, string>)[k] = el.value;
+    if (k === "on" && !anchored(r)) { for (const [c] of CAL) delete r[c]; delete r.fallbackPolicy; }   // debut, fin, toute la video : pas de moment, donc pas de calage
+    refreshName();
+    if (was !== anchored(r)) { h.redraw(); pn.querySelector<HTMLElement>(`[data-fx="${i}.on"]`)?.focus({ preventScroll: true }); }
+  }));
+  pn.querySelectorAll<HTMLDetailsElement>("[data-cald]").forEach(el => { const r = d.fx[+el.dataset.cald!]; el.ontoggle = () => { if (el.open) calOpen.add(r); else calOpen.delete(r); }; });
+  pn.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-cal]").forEach(el => {
+    const [i, k] = el.dataset.cal!.split("."), r = d.fx[+i], c = CAL.find(x => x[0] === k);
+    const mark = () => { const s = el.closest("details")?.querySelector("summary small"); if (s) s.textContent = calSet(r) ? "personnalisé" : ""; };
+    if (!c || !(el instanceof HTMLInputElement)) { el.onchange = () => { if (el.value === "skip" || el.value === "start") r.fallbackPolicy = el.value; else delete r.fallbackPolicy; mark(); }; return; }
+    const [key, , div] = c, [lo, hi] = RULE_BOUNDS[key], show = () => { el.value = r[key] === undefined ? "" : String(r[key] / div); };
+    el.oninput = () => {
+      if (el.validity.badInput) return;   // « - » en cours de frappe : l'ancienne valeur reste
+      if (el.value === "") delete r[key]; else r[key] = Math.min(hi, Math.max(lo, Math.round(el.valueAsNumber * div)));
+      mark();
+    };
+    el.onchange = show;   // a la sortie du champ : valeur ramenee dans ses bornes
+  });
   pn.querySelectorAll<HTMLElement>("[data-fxdel]").forEach(b => (b.onclick = () => { d.fx.splice(+b.dataset.fxdel!, 1); refreshName(); h.redraw(); }));
   pn.querySelector<HTMLElement>("#mfxadd")!.onclick = () => { d.fx.push({ kind: fxs[0]?.[0] ?? "punch", on: "kill" }); refreshName(); h.redraw(); };
   pn.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-au]").forEach(el => {
