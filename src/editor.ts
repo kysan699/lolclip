@@ -2563,6 +2563,15 @@ async function addToLib(path: string, bad: Lib[]): Promise<Lib | null> {
   if (!m.ok) bad.push(item);
   saveLib(); return item;
 }
+/** Ajoute un fichier a la mediatheque enregistree, meme editeur ferme (page « Enregistrer »). `ok` : lisible dans l'apercu. null : format non gere. */
+export async function addToMediaLibrary(path: string): Promise<{ added: boolean; ok: boolean } | null> {
+  const kind = kindOf(path); if (!kind) return null;
+  const m = await probeMedia(path, kind);
+  if (!alive) { try { const l = JSON.parse(localStorage.getItem("vlib") ?? "[]"); lib = Array.isArray(l) ? l : []; } catch { lib = []; } }   // relue apres l'attente : elle a pu changer
+  const old = lib.find(l => l.path === path); if (!old) lib.push({ path, name: base(path), kind, dur: m.dur || 60 }); else if (m.dur) old.dur = m.dur;
+  saveLib(); if (alive && tab === "media") renderPanel();
+  return { added: !old, ok: m.ok };
+}
 const badMsg = (bad: Lib[]) => `${bad.length > 1 ? `${bad.length} fichiers illisibles` : `« ${bad[0].name} » est illisible`} dans l'aperçu. ${bad.some(l => l.kind === "video") ? "Dépose la vidéo dans Vidéos\\LoLClip\\Clips : elle sera convertie en MP4, puis importe ce MP4." : "Fichier abîmé ou format non géré : essaie un autre MP3 ou WAV."}`;
 async function importPaths(paths: string[]) {
   const bad: Lib[] = []; let n = 0; for (const p of paths) { if (await addToLib(p, bad)) n++; }

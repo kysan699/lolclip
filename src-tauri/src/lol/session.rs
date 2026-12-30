@@ -10,14 +10,15 @@ use tokio::time::{interval, sleep, MissedTickBehavior};
 
 use super::{client::{same_player, LiveClient, Snapshot}, events::classify, input, process::Watcher};
 use crate::{
+    highlight::{signals, Engine, Signal},
     applog, fsutil::Gate, models::{AudioMode, GameMeta, HpSample, InputEv, ItemSnap, Loadout, Settings, SkillSnap},
     recorder::{self, Recorder, RecorderConfig}, storage,
 };
 
 const POLL: Duration = Duration::from_secs(1);
 const TAIL: Duration = Duration::from_secs(4);
-/// Delai demarrage ffmpeg -> premiere image. A ajuster si les marqueurs sont decales.
-const STARTUP_LATENCY: f64 = 0.6;
+/// Delai demarrage ffmpeg -> premiere image quand il n'a pas pu etre mesure (voir `Recorder::latency`).
+const STARTUP_LATENCY: f64 = 0.4;
 /// Essais par partie (ffmpeg qui meurt, capture perdue...) : au-dela on attend la partie suivante.
 const MAX_TRIES: u32 = 3;
 
@@ -34,7 +35,7 @@ fn current() -> MutexGuard<'static, RecState> { STATE.lock().unwrap_or_else(|e| 
 #[tauri::command]
 pub fn rec_state() -> RecState { current().clone() }
 /// Enregistrement ou finalisation en cours : pas de travail lourd pendant ce temps.
-pub fn busy() -> bool { BUSY.load(Ordering::SeqCst) }
+pub fn busy() -> bool { BUSY.load(Ordering::SeqCst) || crate::capture::active() || crate::highlight::simulating() }
 pub fn request_stop() { STOP.store(true, Ordering::SeqCst); }
 fn stopping() -> bool { STOP.load(Ordering::SeqCst) }
 /// Attend la fin d'un enregistrement (bornee : on ne bloque jamais la fermeture indefiniment).
@@ -101,7 +102,8 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
     let my_team = players.iter().find(|p| same_player(&p.name, &me)).map(|p| p.team.clone());
 
     if let Some(free) = storage::free_space(dir) {
-        if free < storage::MIN_FREE_START {
+        let need = if Settings::snapshot(settings).highlight.on { storage::GB } else { storage::MIN_FREE_START };
+        if free < need {
             report(app, &format!("Espace disque insuffisant ({} libres) : la partie n'est pas enregistrée. Libère de la place (Réglages → Stockage).", storage::human(free)));
             return Ok(Outcome::Skipped);
         }
@@ -110,11 +112,14 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
     // 2. Demarrer l'enregistrement et calibrer temps de jeu -> temps video
     let started_at = applog::now();
     let id = format!("game_{started_at}");
-    let video = dir.join(format!("{id}.mp4"));
+    let conf = Settings::snapshot(settings).highlight.sanitize();
     // Reglages lus a chaque partie : un changement est pris en compte sans redemarrer l'app.
     let cfg = RecorderConfig::from_settings(&Settings::snapshot(settings));
     let pid = w.lol_pid();
     let _busy = Gate::enter(&BUSY);
+    // « Moments seulement » : un tampon circulaire remplace le fichier de la partie
+    let mut hl = if conf.on { Some(Engine::new(app, dir, &id, conf, false).map_err(|e| anyhow::anyhow!(e))?) } else { None };
+    let video = hl.as_ref().map_or_else(|| dir.join(format!("{id}.mp4")), |h| h.output());
     let before = (api.game_time().await?, Instant::now());
     let mut rec = match Recorder::start(&cfg, &video, pid).await {
         Ok(r) => r,
@@ -134,8 +139,10 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
         loadout.item_log.push(ItemSnap { t: 0.0, items: mi.items });
     }
     // API muette juste apres le demarrage : on extrapole depuis la lecture precedente plutot que de perdre la video
+    let latency = rec.latency().unwrap_or(STARTUP_LATENCY);
+    applog::line(&format!("première image après {latency:.2} s{}", if rec.latency().is_none() { " (estimation)" } else { "" }));
     let g1 = api.game_time().await.unwrap_or_else(|_| before.0 + before.1.elapsed().as_secs_f64());
-    let offset = g1 - (rec.elapsed().as_secs_f64() - STARTUP_LATENCY);
+    let offset = g1 - (rec.elapsed().as_secs_f64() - latency);
 
     // 3. Polling leger
     let (mut events, mut last_id) = (Vec::new(), -1i64);
@@ -144,6 +151,8 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
     let (mut snap, mut result) = (Snapshot::default(), None);
     let (mut fails, mut n, mut ended) = (0u8, 0u32, false);
     let (mut died, mut disk_full) = (None, false);
+    let keys = hl.as_ref().and_then(|h| h.key()).zip(pid).map(|(vk, p)| input::KeyWatch::start(rec.started(), p, vk));
+    let mut hp = 0.0;
     let mut tick = interval(POLL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -160,7 +169,10 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
                     if ev["EventName"] == "GameEnd" {
                         result = ev["Result"].as_str().map(String::from);
                         ended = true;
-                    } else if let Some(e) = classify(ev, &me, offset) {
+                    }
+                    let known = classify(ev, &me, offset);
+                    if let Some(h) = &mut hl { for s in signals(ev, known.as_ref(), &players, my_team.as_deref(), hp, offset) { h.signal(&s); } }
+                    if let Some(e) = known {
                         // reprise en cours de partie : les evenements anterieurs a la video ne s'empilent pas a 0:00
                         if e.game_time >= offset - 1.0 { events.push(e); }
                     }
@@ -170,7 +182,8 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
         }
         // vie du joueur chaque seconde (estimation des objets "clutch" : boucliers, Ange gardien)
         if let Ok(vt) = api.vitals().await {
-            let t = (rec.elapsed().as_secs_f64() - STARTUP_LATENCY).max(0.0);
+            let t = (rec.elapsed().as_secs_f64() - latency).max(0.0);
+            hp = vt.hp;
             hp_log.push(HpSample { t, hp: (vt.hp * 1000.0).round() / 1000.0 });
             // rangs des sorts + hate de competence (meme appel) : on ne note que les changements
             if let Some(([q, w, e, r], haste)) = vt.skills {
@@ -186,9 +199,14 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
                 if loadout.spell_d.is_empty() { loadout.spell_d = mi.spell_d.clone(); }
                 if loadout.spell_f.is_empty() { loadout.spell_f = mi.spell_f.clone(); }
                 if loadout.item_log.last().map_or(true, |l| l.items != mi.items) {
-                    loadout.item_log.push(ItemSnap { t: (rec.elapsed().as_secs_f64() - STARTUP_LATENCY).max(0.0), items: mi.items });
+                    loadout.item_log.push(ItemSnap { t: (rec.elapsed().as_secs_f64() - latency).max(0.0), items: mi.items });
                 }
             }
+        }
+        if let Some(h) = &mut hl {
+            for t in keys.iter().flat_map(|k| k.presses()) { h.signal(&Signal { kind: "manual", t: (t - latency).max(0.0) }); }
+            let base = GameMeta { id: id.clone(), started_at, champion: snap.champion.clone(), kills: snap.kills, deaths: snap.deaths, assists: snap.assists, events: events.clone(), players: players.clone(), my_team: my_team.clone(), loadout: loadout.clone(), hp_log: hp_log.clone(), skill_log: skill_log.clone(), ..Default::default() };
+            h.tick(rec.elapsed().as_secs_f64() - latency, fails == 0, &base).await;
         }
         if n % 10 == 0 && storage::free_space(dir).is_some_and(|f| f < storage::MIN_FREE_RUN) { disk_full = true; break; }
         if ended || fails >= 5 || !w.lol_running() || stopping() { break; }
@@ -196,11 +214,12 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
 
     // 4. Finalisation
     if ended && !stopping() { sleep(TAIL).await; }
+    drop(keys);
     let (inputs, keys) = input_log.map(|l| l.finish()).unwrap_or_default();
     let inputs: Vec<InputEv> = inputs.into_iter()
-        .map(|e| InputEv { t: (e.t - STARTUP_LATENCY).max(0.0), ..e }).collect();
+        .map(|e| InputEv { t: (e.t - latency).max(0.0), ..e }).collect();
     let mut duration = rec.stop().await?;
-    if died.is_some() {
+    if died.is_some() && hl.is_none() {
         // ffmpeg s'est arrete avant nous : la duree reelle est celle du fichier
         duration = crate::ffmpeg::info(&video).await.and_then(|t| crate::ffmpeg::duration(&t)).unwrap_or(0.0);
         if duration < 5.0 {
@@ -215,11 +234,16 @@ async fn record_game(app: &AppHandle, api: &LiveClient, w: &mut Watcher, auto: &
         result, events, players, my_team, inputs, keys, loadout, hp_log, skill_log,
         fps: (cfg.fps != 60).then_some(cfg.fps), ..Default::default()
     };
+    if let Some(h) = hl {
+        let done = h.finish(duration - latency, &GameMeta { duration: duration - latency, ..meta }, false).await;
+        for p in &done.kept { let _ = app.emit("clip-saved", p); }
+    } else {
     // fiche AVANT le remux : la partie reste visible meme si l'app est fermee pendant celui-ci
     crate::fsutil::write_atomic(&dir.join(format!("{id}.json")), &serde_json::to_vec_pretty(&meta)?)?;   // atomique : jamais de JSON tronque
     recorder::finalize(&video).await;
     let _ = app.emit("game-saved", &id);
     applog::line(&format!("partie enregistrée : {id}, {:.0} s", duration));
+    }
 
     if disk_full {
         report(app, "Disque presque plein : l'enregistrement a été arrêté pour protéger la vidéo.");

@@ -61,10 +61,17 @@ pub struct GameMeta {
     /// Video deposee dans le dossier des replays (ni score ni moments forts).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub imported: bool,
+    /// Clip du mode « Moments seulement » : ce qui l'a declenche et l'issue de la partie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Highlight>,
     /// Images par seconde de la video (absent : 60, anciennes parties).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
 }
+
+/// `tags` : temps dans le clip (s).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Highlight { pub tags: Vec<crate::highlight::Tag>, #[serde(default)] pub result: Option<String>, #[serde(default)] pub len: f64 }
 
 /// Vue legere d'une partie pour les listes : les gros tableaux (touches, vie, objets) sont ignores a la lecture sans etre alloues.
 /// Le detail complet (editeur) vient de `get_game`.
@@ -134,7 +141,7 @@ pub struct ItemSnap { pub t: f64, pub items: Vec<ItemSlot> }
 pub struct Loadout { pub champion_id: String, pub spell_d: String, pub spell_f: String, pub item_log: Vec<ItemSnap> }
 
 #[derive(Serialize)]
-pub struct ClipInfo { pub path: String, pub name: String, pub created: u64, pub size: u64, pub short: bool }
+pub struct ClipInfo { pub path: String, pub name: String, pub created: u64, pub size: u64, pub short: bool, #[serde(skip_serializing_if = "Option::is_none")] pub highlight: Option<Highlight> }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -170,14 +177,32 @@ pub struct Settings {
     pub cap_gb: u32,
     /// Touche d'attaque-deplacement en jeu (vide = automatique : C sur un clavier AZERTY, A sinon).
     pub attack_key: String,
+    /// Applications ajoutees au son du jeu dans les parties enregistrees (ex. Mecha Key). Vide : jeu seul, comme avant.
+    pub extra_audio: Vec<ExtraAudio>,
+    /// N'enregistrer que les moments choisis au lieu de la partie entiere.
+    pub highlight: crate::highlight::HlSettings,
 }
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ExtraAudio { pub exe: String, #[serde(default = "full")] pub gain: u16 }
+fn full() -> u16 { 100 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { audio: Default::default(), colors: Default::default(), capture: Default::default(), quality: Default::default(), auto: true, cap_gb: 0, attack_key: String::new() }
+        Self { audio: Default::default(), colors: Default::default(), capture: Default::default(), quality: Default::default(), auto: true, cap_gb: 0, attack_key: String::new(), extra_audio: Vec::new(), highlight: Default::default() }
     }
 }
 
 impl Settings {
+    /// Applications en plus : noms valides, sans doublon, 4 au maximum, volume de 0 a 200 %.
+    pub fn sanitize(mut self) -> Self {
+        let mut out: Vec<ExtraAudio> = Vec::new();
+        for x in std::mem::take(&mut self.extra_audio) {
+            let exe = x.exe.trim().to_string();
+            if out.len() < 4 && crate::recorder::sources::valid_exe(&exe) && !out.iter().any(|o| o.exe.eq_ignore_ascii_case(&exe)) { out.push(ExtraAudio { exe, gain: x.gain.min(200) }); }
+        }
+        self.extra_audio = out;
+        self.highlight = self.highlight.sanitize();
+        self
+    }
     pub fn snapshot(l: &std::sync::RwLock<Settings>) -> Settings { l.read().map(|g| g.clone()).unwrap_or_default() }
 }
 
@@ -195,6 +220,12 @@ mod tests {
         assert!(!out.contains("favorite") && !out.contains("recovered") && !out.contains("fps"));
         let l: GameLite = serde_json::from_str(&out).unwrap();
         assert_eq!((l.favorite, l.size), (false, 0));
+    }
+    #[test]
+    fn applications_en_plus_du_jeu() {
+        let s: Settings = serde_json::from_str(r#"{"extra_audio":[{"exe":" MechaKeys.exe "},{"exe":"mechakeys.EXE","gain":50},{"exe":"C:\\x.exe"},{"exe":"b.exe","gain":900}]}"#).unwrap();
+        assert_eq!(s.sanitize().extra_audio, [ExtraAudio { exe: "MechaKeys.exe".into(), gain: 100 }, ExtraAudio { exe: "b.exe".into(), gain: 200 }]);
+        assert!(serde_json::from_str::<Settings>("{}").unwrap().extra_audio.is_empty());
     }
     #[test]
     fn qualites() {

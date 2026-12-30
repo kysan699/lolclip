@@ -11,7 +11,7 @@ export interface Prefs {
 }
 /** Bornes (px) des panneaux redimensionnables : memes valeurs que `SIZE_BOUNDS` cote Rust. */
 export const SIZE_BOUNDS = { evw: [220, 560], lw: [220, 700], pw: [250, 1000], bh: [170, 800] } as const;
-export const NAVS: [string, string][] = [["games", "Parties"], ["clips", "Clips"], ["editor", "Éditeur"], ["presets", "Presets"], ["settings", "Réglages"]];
+export const NAVS: [string, string][] = [["games", "Parties"], ["clips", "Clips"], ["editor", "Éditeur"], ["presets", "Presets"], ["record", "Enregistrer"], ["settings", "Réglages"]];
 export const PANELS: [keyof Prefs["panels"], string][] = [["events", "Moments forts"], ["zoom", "Zoom et filtres de la timeline"], ["hints", "Astuces et raccourcis"], ["events_left", "Moments forts à gauche"]];
 export const defaults = (): Prefs => ({ v: 1, theme: "dark", clean: true, share: { limit_mb: 10, link_mode: "path", template: "" },
   nav: { order: NAVS.map(n => n[0]), hidden: [] }, panels: { events: true, zoom: true, hints: false, events_left: false }, sizes: { evw: 0, lw: 0, pw: 0, bh: 0 },

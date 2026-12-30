@@ -1,9 +1,10 @@
 /* Recherche, filtres et tri des listes (Parties, Clips) : logique PURE, testee sous Node. */
 import { fold } from "./cmd";
+import { tagText } from "./highlights";
 
 export interface GameRow { champion: string; title?: string | null; started_at: number; duration: number; kills: number; deaths: number; assists: number;
   result?: string | null; favorite?: boolean; recovered?: boolean; imported?: boolean; size?: number }
-export interface ClipRow { name: string; created: number; size: number; short: boolean }
+export interface ClipRow { name: string; created: number; size: number; short: boolean; highlight?: import("./highlights").Highlight | null }
 
 export type GameFilter = "all" | "win" | "lose" | "fav";
 export type GameSort = "new" | "old" | "long" | "big" | "kda";
@@ -36,7 +37,7 @@ export function pickGames<T extends GameRow>(games: readonly T[], q: string, f: 
 }
 
 export function pickClips<T extends ClipRow>(clips: readonly T[], q: string, k: ClipKind, s: ClipSort): T[] {
-  const keep = clips.filter(c => (k === "all" || (k === "short") === c.short) && matches(q, `${c.name} ${dayText(c.created)}`));
+  const keep = clips.filter(c => (k === "all" || (k === "short") === c.short) && matches(q, `${c.name} ${dayText(c.created)} ${tagText(c.highlight)}`));
   const by: Record<ClipSort, (a: T, b: T) => number> = {
     new: (a, b) => b.created - a.created, big: (a, b) => b.size - a.size, name: (a, b) => a.name.localeCompare(b.name, "fr", { numeric: true }),
   };

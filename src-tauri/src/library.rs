@@ -1,7 +1,7 @@
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{atomic::Ordering, Mutex, MutexGuard, OnceLock}, time::{SystemTime, UNIX_EPOCH}};
 use tauri::{AppHandle, Emitter, Manager, State};
 use serde::Serialize;
-use crate::{fsutil::{blocking, check_stem, io_msg, lib_clip, write_atomic}, models::{ClipInfo, GameLite, GameMeta, Settings}, recorder, AppState};
+use crate::{fsutil::{blocking, check_stem, io_msg, lib_clip, write_atomic}, models::{ClipInfo, GameLite, GameMeta, Highlight, Settings}, recorder, AppState};
 
 /// Cache des parties lues : (date de modification, taille) -> vue legere. Un fichier inchange n'est ni relu ni reparse.
 type Stamp = (SystemTime, u64);
@@ -67,6 +67,20 @@ pub async fn get_game(state: State<'_, AppState>, id: String) -> Result<Option<G
     }).await
 }
 
+/// Etiquettes d'un clip du mode « Moments » (sa fiche est petite). Les fiches sont relues seulement si elles changent.
+fn highlight_of(video: &Path, short: bool) -> Option<Highlight> {
+    #[derive(serde::Deserialize)] struct Only { #[serde(default)] highlight: Option<Highlight> }
+    static SEEN: OnceLock<Mutex<HashMap<PathBuf, (Stamp, Option<Highlight>)>>> = OnceLock::new();
+    if short { return None; }
+    let p = video.with_extension("json");
+    let m = std::fs::metadata(&p).ok()?;
+    let stamp = (m.modified().unwrap_or(UNIX_EPOCH), m.len());
+    let mut g = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((s, h)) = g.get(&p) { if *s == stamp { return h.clone(); } }
+    let h = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<Only>(&b).ok()).and_then(|o| o.highlight);
+    g.insert(p, (stamp, h.clone())); h
+}
+
 #[tauri::command]
 pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipInfo>, String> {
     let dir = state.dir.clone();
@@ -81,7 +95,7 @@ pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipInfo>, Str
                     Some(ClipInfo {
                         path: e.path().to_string_lossy().into_owned(),
                         name: e.file_name().to_string_lossy().into_owned(),
-                        created, size: m.len(), short,
+                        created, size: m.len(), short, highlight: highlight_of(&e.path(), short),
                     })
                 }));
         }
@@ -114,6 +128,7 @@ pub fn get_settings(state: State<AppState>) -> Settings { Settings::snapshot(&st
 /// Pris en compte des le prochain enregistrement, sans redemarrer l'app.
 #[tauri::command]
 pub async fn set_settings(state: State<'_, AppState>, mut settings: Settings) -> Result<(), String> {
+    settings = settings.sanitize();
     settings.auto = state.auto.load(Ordering::Relaxed);   // ne change que par `set_auto` (l'icone peut l'avoir modifie entre-temps)
     if let Ok(mut w) = state.settings.write() { *w = settings.clone(); }
     let json = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;

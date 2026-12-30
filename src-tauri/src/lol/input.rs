@@ -159,6 +159,27 @@ impl InputLog {
     }
 }
 
+/// Une seule touche, lue seulement quand le jeu est au premier plan : chaque appui donne son heure (mode « Moments »).
+pub struct KeyWatch { stop: Arc<AtomicBool>, rx: std::sync::mpsc::Receiver<f64> }
+impl KeyWatch {
+    pub fn start(base: Instant, pid: u32, vk: i32) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, (tx, rx)) = (stop.clone(), std::sync::mpsc::channel());
+        thread::spawn(move || {
+            let mut was = true;   // touche deja enfoncee au depart : ignoree
+            while !flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(15));
+                let on = foreground_is(pid) && is_down(vk);
+                if on && !was && tx.send(base.elapsed().as_secs_f64()).is_err() { return; }
+                was = on;
+            }
+        });
+        Self { stop, rx }
+    }
+    pub fn presses(&self) -> Vec<f64> { self.rx.try_iter().collect() }
+}
+impl Drop for KeyWatch { fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); } }
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,7 +7,7 @@ import { confirmDialog } from "./dialog";
 import { bytes } from "./listing";
 
 export type Quality = "high" | "standard" | "light";
-export interface Settings { audio: "game" | "global"; colors: "exact" | "fast"; capture: "window" | "screen"; quality: Quality; auto: boolean; cap_gb: number; attack_key: string }
+export interface Settings { audio: "game" | "global"; colors: "exact" | "fast"; capture: "window" | "screen"; quality: Quality; auto: boolean; cap_gb: number; attack_key: string; /** Applications melangees au son du jeu. */ extra_audio?: { exe: string; gain: number }[]; /** Mode « Moments seulement ». */ highlight?: import("./highlights").HlSettings }
 /** (valeur, nom, detail, octets pour une partie de 30 min) : memes debits que le moteur (models.rs). */
 export const QUALITY: [Quality, string, string, number][] = [
   ["high", "Haute", "60 i/s · 12 Mb/s", 2.55 * 1024 ** 3], ["standard", "Standard", "60 i/s · 8 Mb/s", 1.71 * 1024 ** 3], ["light", "Légère", "30 i/s · 5 Mb/s", 1.08 * 1024 ** 3],

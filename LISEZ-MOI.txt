@@ -424,3 +424,40 @@ Dossier des replays : Videos\LoLClip (parties) et Videos\LoLClip\Clips (clips).
 - Si la conversion echoue, l'original reste a sa place et la raison est affichee en haut de « Parties », avec « Reessayer ».
 - Rien n'est converti pendant une partie de LoL : la conversion reprend apres.
 - Replay qui ne se lit pas : bouton « Reparer la video ». La raison exacte est notee dans lolclip.log (Reglages > Diagnostic).
+
+======================================================================
+ V12 : ENREGISTREUR, SONS ET ANIMATIONS
+======================================================================
+ENREGISTRER (onglet « Enregistrer »)
+- Image : son seul, un ecran ou une fenetre. Son : une ou plusieurs applications (ex. Mecha Key), tout le PC, le micro.
+- Parle ou tape : les barres de niveau montrent ce qui sera enregistre. Pause, reprise et arret quand tu veux.
+- « Ajouter a mes parties » : la video arrive dans « Parties », prete pour le lecteur et Montage. Sinon elle est dans LoLClip\Enregistrements.
+- Une application absente de la liste ? Fais-lui jouer un son, puis « Rafraichir », ou tape son nom (ex. MechaKeys.exe).
+MECHA KEY DANS TES PARTIES
+- Reglages > Enregistrement > « Ajouter une application au son du jeu ». Tes clips garderont le bruit du clavier, sans Discord.
+SONS DE L'APPLICATION (Reglages > Sons)
+- Clics, sons de clavier (volume, variation, hauteur, relacher, sortie audio), choix du switch, et « Creer mon switch » avec tes propres sons.
+- Ils sonnent quand tu tapes dans LoL Clip, pas dans les autres logiciels. Le bouton « Sons » du menu coupe tout.
+- Ajouter un switch au catalogue : copie une ligne dans src/switches.ts.
+ANIMATIONS
+- « Reduire les animations » (Accessibilite) ou le reglage de Windows les coupe toutes.
+SON EN RETARD CORRIGE
+- Les parties enregistrees avant cette version ont le son environ 0,4 s apres l'image. Les nouvelles n'ont plus ce defaut.
+
+======================================================================
+ V13 : MOMENTS SEULEMENT (AU LIEU DE LA PARTIE ENTIERE)
+======================================================================
+Reglages > Enregistrement > « Que garder de tes parties ? » > « Moments seulement ».
+- L'application garde en permanence les 30 dernieres secondes (reglable). A chaque moment coche (kill, mort, assist, objectif, tour, ace,
+  clutch, touche F9), elle met un clip de cote. La partie entiere n'est PAS gardee.
+- Deux moments proches (15 s) font un seul clip. Un passage n'est jamais garde deux fois.
+- « Victoires » ou « Defaites » : les clips attendent la fin de la partie dans LoLClip\pending, puis sont gardes ou effaces.
+  Resultat inconnu (jeu quitte) : rien n'est efface, tu choisis en haut de la page « Clips ».
+- Les clips gardes sont dans « Clips », en MP4, avec leurs moments : Montage et les presets les utilisent directement.
+- « Montage auto » : un montage est prepare avec ton preset ; il t'attend dans la file de l'onglet Presets.
+- « Tester sans jouer » : filme ton ecran 72 s avec de faux moments, puis une victoire ou une defaite.
+
+ENVOI SUR GITHUB
+- GitHub accepte 100 fichiers par envoi. 11 fichiers, deja dans ton depot grace aux envois precedents, ne sont plus dans le zip :
+  les 6 images (src-tauri/icons, src-tauri/assets, src/assets), index.html, vite.config.ts, src/labels.ts, src-tauri/build.rs et
+  src-tauri/capabilities. Ne les supprime pas de GitHub.

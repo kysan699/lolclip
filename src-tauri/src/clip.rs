@@ -30,7 +30,7 @@ fn load_meta(root: &Path, src: &Path) -> Option<GameMeta> {
 /// Donnees de la partie (touches, objets, vie, evenements) recalees sur le temps du clip : `off` = instant de la source
 /// correspondant au debut du clip, `dur` = duree du clip. Ecrites a cote du clip (`<clip>.json`) pour l'editeur.
 /// Seules les entrees situees dans le clip sont copiees : les gros tableaux de la partie ne sont jamais dupliques en entier.
-fn clip_meta_for(base: &GameMeta, clip: &Path, off: f64, dur: f64) -> Option<GameMeta> {
+pub fn clip_meta_for(base: &GameMeta, clip: &Path, off: f64, dur: f64) -> Option<GameMeta> {
     let keep = |t: f64| t >= -0.05 && t <= dur + 0.05;
     let events = base.events.iter().filter(|e| keep(e.video_time - off)).map(|e| { let mut e = e.clone(); e.video_time -= off; e }).collect();
     let inputs = base.inputs.iter().filter(|e| keep(e.t - off)).map(|e| { let mut e = e.clone(); e.t -= off; e }).collect();

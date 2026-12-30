@@ -3,6 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, fxDefaults, transKnown, pickMusicFile, EdGame } from "./editor";
 import { targetOf, type Target } from "./montage";
+import { CAP_KEY, CAP_LABEL, clock, elapsedMs, IDLE, loadCap, validExe, type AppSrc, type CapState, type Sources } from "./capture";
+import { leaveRecordPage, renderRecordPage, type RecordHost } from "./recordpage";
+import { holdSounds, initSound, setSound, soundPrefs } from "./sound";
+import { bindSound, soundHtml } from "./soundpanel";
+import { HL_IDLE, hlDefaults, stateText, type Highlight, type HlHost, type HlState, type Settled } from "./highlights";
+import { bindPanel, drawPending, updatePanel } from "./highlightpanel";
+import { onSettled, tagsHtml, takeMontages } from "./highlightflow";
+import { pageChanged } from "./motion";
 import { bumpVideo, movePaths, mp4Html, newlyFailed, newlyReady, VIDEO_EXT, videoUrl, type Mp4Item } from "./mp4";
 import { chosenPreset, choosePreset, listPresets, getPreset } from "./presetstore";
 import { autoAssemble, Cancelled, type Deps, type MediaInfo } from "./autoassemble";
@@ -33,8 +41,8 @@ interface Game { title?: string | null; id: string; video: string; started_at: n
   kills: number; deaths: number; assists: number; result?: string | null; events: Ev[];
   players?: { name: string; champion: string; team: string }[]; my_team?: string | null;
   favorite?: boolean; recovered?: boolean; imported?: boolean; fps?: number | null; size?: number }
-interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean }
-type Page = "games" | "clips" | "editor" | "presets" | "settings";
+interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean; highlight?: Highlight | null }
+type Page = "games" | "clips" | "editor" | "presets" | "record" | "settings";
 interface QItem { a: number; b: number; name?: string }
 interface BatchEv { done: number; total: number; path?: string | null; error?: string | null; cancelled?: boolean; name?: string | null }
 
@@ -46,6 +54,9 @@ const ICON = {
   editor: '<svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M10 9l4 3-4 3z"/></svg>',
   presets: '<svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>',
   settings: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>',
+  record: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg>',
+  sound: '<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>',
+  mute: '<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4zM16 9l6 6M22 9l-6 6"/></svg>',
 };
 
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s)!;
@@ -92,9 +103,12 @@ $("#app").innerHTML = `
       <button class="nav" data-p="clips">${ICON.clips}Clips</button>
       <button class="nav" data-p="editor">${ICON.editor}Éditeur</button>
       <button class="nav" data-p="presets">${ICON.presets}Presets</button>
+      <button class="nav" data-p="record">${ICON.record}Enregistrer</button>
       <button class="nav" data-p="settings">${ICON.settings}Réglages</button>
       <span class="grow"></span>
       ${ACTIVITY_BTN}
+      <button class="nav mutebtn" id="mutebtn" aria-pressed="false"></button>
+      <button class="caprun" id="caprun" hidden></button>
       <div class="rec" id="rec"><span class="dot"></span><span id="rect"></span></div>
       ${indicator()}
     </nav>
@@ -119,7 +133,7 @@ function leaveReplay() {
 function paintRec() {
   const el = $("#rec");
   el.classList.toggle("on", auto); el.classList.toggle("live", recState.recording);
-  $("#rect").textContent = recState.recording ? `Enregistrement en cours · ${fmt(Date.now() / 1000 - (recState.since || Date.now() / 1000))}` : auto ? "Enregistrement auto activé" : "Enregistrement auto coupé";
+  $("#rect").textContent = recState.recording && hl.phase !== "idle" ? stateText(hl) : recState.recording ? `Enregistrement en cours · ${fmt(Date.now() / 1000 - (recState.since || Date.now() / 1000))}` : auto ? (settings.highlight?.on ? "Moments auto activés" : "Enregistrement auto activé") : "Enregistrement auto coupé";
 }
 function setRec(st: { recording: boolean; since: number }) {
   recState = st; clearInterval(recTimer);
@@ -127,8 +141,10 @@ function setRec(st: { recording: boolean; since: number }) {
   paintRec();
 }
 let visit = 0;   // change a chaque changement de page : un montage pret ne s'ouvre pas par-dessus autre chose
+let started = false;
 function go(p: Page) {
-  visit++; if (page === "presets") leavePresetsPage();
+  visit++; if (page === "presets") leavePresetsPage(); if (page === "record") leaveRecordPage();
+  const was = started ? page : null; started = true;
   closeEditor();
   if (cur && v) detachPlayer();
   unregisterCmds("replay"); registerApp();
@@ -136,7 +152,8 @@ function go(p: Page) {
   page = p; cur = null;
   document.querySelectorAll<HTMLElement>(".nav").forEach(b => b.classList.toggle("on", b.dataset.p === p));
   paintRec();
-  if (p === "games") renderGames(); else if (p === "clips") renderClips(); else if (p === "editor") renderEditorHome(); else if (p === "presets") renderPresetsPage($("#page"), presetsHost); else renderSettings();
+  if (p === "games") renderGames(); else if (p === "clips") renderClips(); else if (p === "editor") renderEditorHome(); else if (p === "presets") renderPresetsPage($("#page"), presetsHost); else if (p === "record") renderRecordPage($("#page"), recordHost); else renderSettings();
+  if (was !== p) pageChanged(was, p);
 }
 
 /* ---- Listes : recherche, filtres, tri (seules les lignes sont redessinees : le champ garde le focus) ---- */
@@ -158,6 +175,7 @@ const ffmpegWarn = () => diagNow() && !diagNow()!.ffmpeg
 /* Conversion des replays en MP4 (normalize.rs) : bandeau en haut de Parties et Clips, tache dans « Activite », listes relues quand un fichier est pret. */
 let mp4: Mp4Item[] = [];
 function paintMp4() {
+  void paintHighlights();
   const box = document.getElementById("m4"); if (!box) return;
   const had = (document.activeElement as HTMLElement | null)?.dataset?.m4; box.innerHTML = mp4Html(mp4);
   box.querySelectorAll<HTMLElement>("[data-m4]").forEach(b => (b.onclick = () => {
@@ -984,10 +1002,14 @@ async function editClip(c: { path: string; name: string }) {
 
 /* ---- Montage auto : une video -> le preset choisi -> le short exporte ---- */
 /** Ce dont le pipeline (autoassemble.ts) a besoin : sonde ffmpeg, lecture du score a l'ecran, silences, catalogues de l'editeur. */
+let reading: Promise<unknown> = Promise.resolve();
 const autoDeps: Deps = {
   ready: video => invoke<string>("mp4_ensure", { video, repair: false }),
   probe: video => invoke<MediaInfo>("media_info", { video }),
-  readEvents: async (c, d) => (await readScreen(c.id, c.video, [[0, d]], loadData(c.id) ?? emptyData())).events,
+  readEvents: (c, d) => {   // une lecture d'ecran a la fois : un lot de clips attend son tour au lieu d'echouer
+    const r = reading.catch(() => { /* la lecture precedente a deja signale son echec */ }).then(async () => (await readScreen(c.id, c.video, [[0, d]], loadData(c.id) ?? emptyData())).events);
+    reading = r; return r;
+  },
   sound: async (video, db, min, d) => {
     const out: [number, number][] = []; let t = 0;
     for (const [a, b] of await invoke<[number, number][]>("silences", { video, db, min })) { if (a > t) out.push([t, Math.min(a, d)]); t = Math.max(t, b); }
@@ -999,8 +1021,8 @@ const autoDeps: Deps = {
 };
 /** Montage automatique : analyse en arriere-plan, puis le montage s'ouvre pret a retoucher (et s'exporte si demande).
  *  Si l'utilisateur est passe a autre chose entre-temps, rien ne s'ouvre tout seul : le montage l'attend dans la file (onglet Presets). */
-async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: string, exportAfter: boolean) {
-  const p = getPreset(presetId) ?? chosenPreset(), it = addItem(name, p.name), here = visit, again = () => void launchAuto(name, load, presetId, exportAfter);
+async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: string, exportAfter: boolean, quiet = false) {
+  const p = getPreset(presetId) ?? chosenPreset(), it = addItem(name, p.name), here = visit, again = () => void launchAuto(name, load, presetId, exportAfter, quiet);
   const gone = () => queueItems().find(x => x.id === it.id)?.status !== "analyse";
   patchItem(it.id, { retry: again });
   try {
@@ -1013,6 +1035,7 @@ async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: s
       openEditor(data, { toast, back: () => go("editor"), changed: () => { refresh(); } }, 0, null, { preset: plan.preset, export: exp, plan, itemId: it.id });
     };
     patchItem(it.id, { status: "pret", pct: null, text: plan.notes.join(" · "), open: () => openPlan(false) });
+    if (quiet) return;   // lot prepare en arriere-plan : chacun attend dans la file
     if (here === visit && !isEditorOpen() && !document.querySelector("#page :is(.pedit, .pgn)")) openPlan(exportAfter);   // jamais par-dessus un preset en cours d'edition
     else notify(`Montage prêt : ${name}`, { level: "ok", acts: [{ label: "Ouvrir", run: () => openPlan(exportAfter) }] });
   } catch (e) {
@@ -1046,6 +1069,32 @@ const presetsHost: PresetsHost = {
     return n;
   },
 };
+/** Ce que la page « Enregistrer » demande a l'application. */
+const recordHost: RecordHost = {
+  toast: (t, l) => toast(t, undefined, l), reveal: path => void invoke("reveal", { path }).catch(e => toast(String(e), undefined, "err")),
+  play: (path, name) => playClip({ path, name, created: 0, size: 0, short: true }),
+  openGame: id => void withGame(id, g => openGame(g)),
+  editGame: id => void withGame(id, async g => openEditor(await fullGame(g), { toast, back: () => go("record"), changed: () => { refresh(); } }, 0)),
+};
+async function withGame(id: string, f: (g: Game) => unknown) { await refresh(); const g = games.find(x => x.id === id); if (g) await f(g); else toast("Cette partie n'existe plus", undefined, "warn"); }
+/* Enregistrement manuel : visible partout dans le menu, et sons de l'application coupes si le son du PC est capture. */
+/* Mode « Moments seulement » : etat en direct, clips en attente de decision, montages a preparer. */
+let hl: HlState = HL_IDLE;
+async function paintHighlights() { const box = document.getElementById("hlp"); if (box) await drawPending(box, hl, hlHost); }
+const hlHost: HlHost = {
+  toast: (t, l) => toast(t, undefined, l), changed: () => void refresh(),
+  play: (path, name) => playClip({ path, name, created: 0, size: 0, short: true }),
+  save: async h => { const old = settings.highlight; settings.highlight = h; try { await invoke("set_settings", { settings }); paintRec(); return true; } catch (e) { settings.highlight = old; toast("Réglage non enregistré : " + String(e), undefined, "err"); return false; } },
+  montage: (path, name) => void launchAuto(name, () => clipData({ path, name: name + ".mp4" }), chosenPreset().id, false, true),
+};
+function onHl(s: HlState) { hl = s; paintRec(); updatePanel(s); if (s.phase === "idle") void paintHighlights(); }
+let cap: CapState = IDLE, capT = 0;
+function onCap(s: CapState) {
+  cap = s; const b = $("#caprun"), on = s.status !== "idle"; b.hidden = !on; b.dataset.s = s.status; clearInterval(capT);
+  const paint = () => { b.textContent = `${CAP_LABEL[s.status]}${s.status === "recording" || s.status === "paused" ? ` · ${clock(elapsedMs(cap, Date.now()))}` : ""}`; }; paint(); if (s.status === "recording") capT = window.setInterval(paint, 500);
+  holdSounds(on && loadCap(lsGet(CAP_KEY)).audio.some(a => a.kind === "system"));
+}
+function paintMute() { const b = $("#mutebtn"), off = soundPrefs().mute; b.setAttribute("aria-pressed", String(off)); b.innerHTML = `${off ? ICON.mute : ICON.sound}${off ? "Sons coupés" : "Sons"}`; b.title = off ? "Réactiver les sons de l'application" : "Couper tous les sons de l'application"; }
 let importing = false;
 /** Videos deposees ou choisies : deja dans la bibliotheque, elles sont montees directement ; sinon elles y sont copiees d'abord. */
 async function montageFromFiles(paths: string[], presetId = chosenPreset().id, exp = true) {
@@ -1088,7 +1137,7 @@ function bindDrop() {
 /* ---- Page Clips ---- */
 function renderClips() {
   const pg = $("#page"), typing = document.activeElement?.id === "cq";
-  pg.innerHTML = `<h1>Tes clips</h1><p class="sub">Les clips créés depuis tes parties.</p><div id="m4"></div>` + (clips.length
+  pg.innerHTML = `<h1>Tes clips</h1><p class="sub">Les clips créés depuis tes parties.</p><div id="m4"></div><div id="hlp"></div>` + (clips.length
     ? `<div class="lbar" role="search">
         <input type="search" id="cq" placeholder="Nom, date…" aria-label="Rechercher un clip" value="${esc(cq)}">
         <div class="chips" id="cf">${CLIP_KINDS.map(([k, l]) => chip(k, l, ck)).join("")}</div>
@@ -1106,7 +1155,7 @@ function drawClipRows() {
   box.innerHTML = list.length ? list.map(c => `
         <div class="row clip" role="button" tabindex="0" data-p="${esc(c.path)}" style="grid-template-columns:4px 1fr 110px 90px 70px">
           <span class="bar" style="background:var(--ac)"></span>
-          <span class="name"><b title="Double-clic pour renommer">${esc(stem(c.name))}</b><small>${when(c.created)}${c.short ? " · Short 9:16" : ""}</small></span>
+          <span class="name"><b title="Double-clic pour renommer">${esc(stem(c.name))}</b><small>${when(c.created)}${c.short ? " · Short 9:16" : ""}</small>${tagsHtml(c.highlight)}</span>
           <span class="right">${mo(c.size)}</span><span class="right" style="color:var(--ac2)">Lire</span>
           ${ACTS("le clip")}
         </div>`).join("") : noMatch;
@@ -1254,6 +1303,30 @@ const seg = (k: keyof Settings, opts: [string, string][]) =>
 /** Ouvre les Reglages sur une section (stockage, diagnostic). */
 const showSection = (sel: string) => { go("settings"); document.querySelector(sel)?.previousElementSibling?.scrollIntoView({ block: "start" }); };
 
+/** Applications ajoutees au son du jeu dans les parties enregistrees (ex. Mecha Key). */
+async function drawExtraAudio(apps?: AppSrc[]) {
+  const box = document.getElementById("xaud"); if (!box) return;
+  const list = settings.extra_audio ?? [], global = settings.audio === "global";
+  box.innerHTML = `<div class="set col"><div><b>Ajouter une application au son du jeu</b><small>${global ? "« Audio du PC » enregistre déjà toutes les applications." : "Par exemple Mecha Key : tes clips garderont le bruit de ton clavier, sans Discord ni musique. Elle peut être lancée avant ou pendant la partie."}</small></div>
+    ${list.map((x, i) => `<div class="edrow xa"><span>${esc(x.exe)}</span><input type="range" min="0" max="200" step="5" value="${x.gain}" data-xg="${i}" aria-label="Volume de ${esc(x.exe)}"><small>${x.gain} %</small><button class="btn s" data-xd="${i}">Retirer</button></div>`).join("")}
+    ${global || list.length >= 4 ? "" : `<div class="edrow"><select id="xsel" aria-label="Application à ajouter"><option value="">${apps ? "Choisir une application…" : "Recherche…"}</option>${(apps ?? []).filter(a => !list.some(x => x.exe.toLowerCase() === a.exe.toLowerCase())).map(a => `<option value="${esc(a.exe)}">${esc(a.name)}${a.sound ? " (joue du son)" : ""}</option>`).join("")}<option value="?">Autre : taper son nom…</option></select><input type="text" id="xname" hidden placeholder="MechaKeys.exe, puis Entrée" maxlength="100" aria-label="Nom de l'application" spellcheck="false"><button class="btn s" id="xref">Rafraîchir</button></div>`}</div>`;
+  const put = async (l: { exe: string; gain: number }[]) => {
+    const old = settings.extra_audio; settings.extra_audio = l;
+    try { await invoke("set_settings", { settings }); toast("Pris en compte dès la prochaine partie", undefined, "ok"); } catch (e) { settings.extra_audio = old; toast("Réglage non enregistré : " + String(e), undefined, "err"); }
+    void drawExtraAudio(apps);
+  };
+  box.querySelectorAll<HTMLElement>("[data-xd]").forEach(b => (b.onclick = () => void put(list.filter((_, i) => i !== +b.dataset.xd!))));
+  box.querySelectorAll<HTMLInputElement>("[data-xg]").forEach(r => { r.oninput = () => { r.nextElementSibling!.textContent = `${r.value} %`; }; r.onchange = () => void put(list.map((x, i) => (i === +r.dataset.xg! ? { ...x, gain: +r.value } : x))); });
+  const sel = box.querySelector<HTMLSelectElement>("#xsel"); if (!sel) return;
+  const add = (raw: string) => {
+    let exe = raw.trim(); if (exe && !/\.exe$/i.test(exe)) exe += ".exe";
+    if (!validExe(exe)) return toast("Ce nom d'application n'est pas valide", undefined, "warn"); void put([...list, { exe, gain: 100 }]);
+  };
+  const name = box.querySelector<HTMLInputElement>("#xname")!; name.onkeydown = e => { if (e.key === "Enter" && name.value.trim()) add(name.value); };
+  sel.onchange = () => { name.hidden = sel.value !== "?"; if (sel.value === "?") name.focus(); else if (sel.value) add(sel.value); };
+  const load = async () => { const s = await invoke<Sources | null>("cap_sources").catch(() => null); void drawExtraAudio(s?.apps ?? []); };
+  box.querySelector<HTMLElement>("#xref")!.onclick = () => void load(); if (!apps) void load();
+}
 function renderSettings() {
   const pg = $("#page"), [, , qDetail, qBytes] = QUALITY.find(x => x[0] === settings.quality) ?? QUALITY[0];
   pg.innerHTML = `<h1>Réglages</h1><p class="sub">Les changements s'appliquent dès la prochaine partie, sans redémarrer l'app.</p>${ffmpegWarn()}
@@ -1272,6 +1345,10 @@ function renderSettings() {
       <div class="set"><div><b>Touche d'auto-attaque</b><small>Ta touche « attaquer-déplacer » en jeu : elle s'affiche « AA » sur la frise. Vide = automatique (${azertyKb ? "C" : "A"}).</small></div>
         <input type="text" id="akey" maxlength="1" value="${esc(settings.attack_key ?? "")}" placeholder="${azertyKb ? "C" : "A"}" aria-label="Touche d'auto-attaque" autocomplete="off" spellcheck="false" style="width:56px;text-align:center;text-transform:uppercase"></div>
     </div>
+    <div class="card" id="xaud"></div>
+    <div class="card" id="hls"></div>
+    <h3 class="sec">Sons</h3>
+    <div class="card" id="snd">${soundHtml()}</div>
     <h3 class="sec">Stockage</h3>
     <div class="card" id="stor">${storageHtml(settings)}</div>
     <h3 class="sec">Application</h3>
@@ -1304,7 +1381,7 @@ function renderSettings() {
         <span><input type="color" id="aac" value="${prefs.a11y.accent || "#5b8cff"}" aria-label="Couleur d'accent" style="width:44px;height:32px;padding:2px"> <button class="btn s" id="aacr">Par défaut</button></span></div>
       ${[["big_targets", "Grandes cibles cliquables", "Boutons et lignes de 44 px minimum."], ["thick_focus", "Focus clavier renforcé", "Contour épais et très visible."], ["reduce_motion", "Réduire les animations", "Supprime transitions et animations."], ["autosave", "Sauvegarde automatique", "Brouillon du montage, repris après un plantage."]]
         .map(([k, l, d]) => `<div class="set"><div><b>${l}</b><small>${d}</small></div><button class="switch ${(prefs.a11y as any)[k] ? "on" : ""}" data-ak="${k}" aria-pressed="${(prefs.a11y as any)[k]}" aria-label="${l}"></button></div>`).join("")}
-      <div class="set"><div><b>Raccourcis clavier</b><small>Alt+1 à 5 : pages · Ctrl+Maj+P : palette de commandes · ? : liste des raccourcis · flèches : menu et séparateurs.</small></div><button class="btn" id="akeys">Voir la liste</button></div>
+      <div class="set"><div><b>Raccourcis clavier</b><small>Alt+1 à 6 : pages · Ctrl+Maj+P : palette de commandes · ? : liste des raccourcis · flèches : menu et séparateurs.</small></div><button class="btn" id="akeys">Voir la liste</button></div>
       <div class="set"><div><b>Tout réinitialiser</b><small>Rétablit aussi thème, accessibilité et partage.</small></div><button class="btn danger" id="uall">Tout réinitialiser</button></div>
     </div>
     <h3 class="sec">Diagnostic</h3>
@@ -1314,6 +1391,7 @@ function renderSettings() {
       <li>Fermer cette fenêtre ne coupe pas l'enregistrement : l'app reste dans la barre des tâches.</li>
       <li>Pour quitter complètement : clic droit sur l'icône près de l'horloge → Quitter.</li>
     </ul>`;
+  bindSound($("#snd"), { toast: (t, l) => toast(t, undefined, l) }); void drawExtraAudio(); bindPanel($("#hls"), settings.highlight ?? hlDefaults(), hl, hlHost);
   $("#sw").onclick = () => void toggleAuto();
   const ui = $("#uic"), persist = async (msg = "Préférence enregistrée") => { if (await savePrefs()) toast(msg); else toast("Enregistrement impossible"); renderSettings(); };
   ui.querySelectorAll<HTMLElement>(".seg[data-u] button").forEach(b => b.onclick = () => { prefs.theme = b.dataset.v === "light" ? "light" : b.dataset.v === "auto" ? "auto" : "dark"; void persist(); });
@@ -1445,7 +1523,7 @@ function registerReplay() {
 const showKeys = () => openKeyHelp(isEditorOpen() ? "editor" : cur ? "replay" : "app");
 document.addEventListener("keydown", e => {
   const tg = e.target as HTMLElement, typing = ["INPUT", "SELECT", "TEXTAREA"].includes(tg.tagName) || tg.isContentEditable;
-  const dg = /^(?:Digit|Numpad)([1-5])$/.exec(e.code)?.[1] ?? (/^[1-5]$/.test(e.key) ? e.key : "");   // touche physique : sur clavier AZERTY, Alt+& ne produit jamais key "1"
+  const dg = /^(?:Digit|Numpad)([1-6])$/.exec(e.code)?.[1] ?? (/^[1-6]$/.test(e.key) ? e.key : "");   // touche physique : sur clavier AZERTY, Alt+& ne produit jamais key "1"
   if (e.altKey && dg) { const k = prefs.nav.order.filter(x => x === "settings" || !prefs.nav.hidden.includes(x))[Number(dg) - 1]; if (k) { e.preventDefault(); go(k as Page); } }
   else if (e.key === "?" && !typing && !e.ctrlKey && !e.altKey) { e.preventDefault(); showKeys(); }
 });
@@ -1475,7 +1553,7 @@ async function recover() {
 /* ---- Demarrage ---- */
 async function refresh() {
   [games, clips] = await Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
-  if (!cur && !isEditorOpen() && page !== "presets") go(page);   // l'onglet Presets lit la bibliotheque lui-meme : ne pas interrompre une saisie
+  if (!cur && !isEditorOpen() && page !== "presets" && page !== "record" && page !== "settings") go(page);   // l'onglet Presets lit la bibliotheque lui-meme : ne pas interrompre une saisie
 }
 /** Avancement d'un lot de clips (tache de fond). */
 function onBatch(e: { payload: BatchEv }) {
@@ -1496,7 +1574,14 @@ function onBatch(e: { payload: BatchEv }) {
 }
 wirePalette();
 // les ecouteurs d'abord : la reprise d'une video interrompue peut finir tres tot apres le demarrage
+initSound(); paintMute(); addEventListener("sound-prefs", paintMute);
+$("#mutebtn").onclick = () => { setSound({ ...soundPrefs(), mute: !soundPrefs().mute }); paintMute(); if (page === "settings" && !cur) renderSettings(); };
+$("#caprun").onclick = () => go("record");
+void invoke<CapState | null>("cap_state").then(s => { if (s) onCap(s); }).catch(() => { /* hors de l'application */ });
+void invoke<HlState | null>("hl_state").then(s => { if (s) onHl(s); }).catch(() => { /* hors de l'application */ });
 const subs = Promise.all([
+  listen<HlState>("hl-state", e => onHl(e.payload)), listen<Settled>("hl-done", e => { void refresh(); void onSettled(e.payload, hlHost); }),
+  listen<CapState>("cap-state", e => onCap(e.payload)),
   listen<Mp4Item[]>("mp4-state", e => onMp4(e.payload)),
   listen<number>("import-progress", e => jobUpdate("import", { pct: e.payload, text: `Conversion en MP4 : ${Math.round(e.payload * 100)} %` })),
   listen("game-saved", refresh),
@@ -1519,7 +1604,7 @@ auto = autoOn; settings = { ...settings, ...cfg };
 go(page);
 void invoke<Mp4Item[] | null>("mp4_state").then(l => { if (l?.length && !mp4.length) { mp4 = l; moveMedia(l); paintMp4(); } }).catch(() => { /* hors de l'application */ });
 bindDrop();
-void recover();
+void recover(); void takeMontages(hlHost);
 void invoke<boolean>("kb_azerty").then(a => { azertyKb = !!a; if (azertyKb && page === "settings" && !cur) renderSettings(); }).catch(() => { /* hors de l'application */ });
 void invoke<{ recording: boolean; since: number } | null>("rec_state").then(st => { if (st) setRec(st); }).catch(() => {});
 void loadDiag().then(d => {
