@@ -14,8 +14,10 @@ export interface MontagePlan {
   v: typeof PIPELINE_VERSION; key: string; preset: MontagePreset; state: MState; stats: MResult["stats"];
   /** Remarques a montrer : plans B utilises, etapes ignorees. */ notes: string[];
   /** Vrai si le plan vient du cache. */ cached?: boolean;
+  /** Fichier reellement utilise (MP4 controle). */ video?: string;
 }
 export interface Deps {
+  /** Garantit un MP4 lisible avant tout calcul et renvoie son chemin (mp4_ensure). Immediat si la video est deja controlee. */ ready?(video: string): Promise<string>;
   probe(video: string): Promise<MediaInfo>;
   /** Moments lus a l'ecran, pour une video sans donnees de partie. */ readEvents(clip: ClipRef, duration: number): Promise<MEvent[]>;
   /** Passages sonores [debut, fin] : la video sans ses silences. */ sound(video: string, db: number, min: number, duration: number): Promise<[number, number][]>;
@@ -51,7 +53,7 @@ export const planKey = (fingerprint: string, p: MontagePreset, events: readonly 
 
 /* ---------- cache des plans ---------- */
 const CACHE = "vauto:plans", KEEP = 12;
-type Entry = [string, Omit<MontagePlan, "preset" | "cached">];
+type Entry = [string, Omit<MontagePlan, "preset" | "cached" | "video">];
 function readCache(d: Deps): Entry[] { try { const a = JSON.parse(d.store.get(CACHE) ?? "[]"); return Array.isArray(a) ? a.filter(e => Array.isArray(e) && e[1]?.v === PIPELINE_VERSION && Array.isArray(e[1]?.state?.segs) && e[1].state.segs.length) : []; } catch { return []; } }
 
 /* ---------- validation ---------- */
@@ -74,6 +76,7 @@ export async function autoAssemble(clip: ClipRef, presetId: string, d: Deps, o: 
   if (!chosen) { chosen = onePreset(); notes.push(`Preset introuvable : « ${chosen.name} » utilisé à la place`); }
 
   say("Vérification de la vidéo…");
+  if (d.ready) { clip = { ...clip, video: await d.ready(clip.video) }; alive(); }
   const info = await d.probe(clip.video); alive();
   const ok = validateClip(info, chosen), p = ok.preset, dur = info.duration; notes.push(...ok.notes);
 
@@ -86,7 +89,7 @@ export async function autoAssemble(clip: ClipRef, presetId: string, d: Deps, o: 
   }
 
   const key = planKey(clipFingerprint(clip.video, info), p, events), cache = readCache(d), hit = cache.find(e => e[0] === key);
-  if (hit) return { ...structuredClone(hit[1]), preset: chosen, notes: [...new Set([...notes, ...hit[1].notes])], cached: true };
+  if (hit) return { ...structuredClone(hit[1]), preset: chosen, notes: [...new Set([...notes, ...hit[1].notes])], cached: true, video: clip.video };
 
   const base: MState = { segs: [{ s: 0, e: Math.min(dur, MAX_TOTAL), speed: 1, zoom: 1, anim: false, tr: "fade", trd: 0.4 }], fxs: [], txts: [], caps: [], look: "none", loud: 0, aspect: p.format.aspect, layout: p.format.layout, kb: { on: p.actions.visible, scale: p.actions.scale } };
   const found = p.cut.on && planCut(p.cut, events, dur, [0, dur], MAX_TOTAL, MAX_SEGS).spans.length > 0, fb = p.auto?.fallback ?? "auto";
@@ -103,5 +106,5 @@ export async function autoAssemble(clip: ClipRef, presetId: string, d: Deps, o: 
   const r = applyMontage(p, base, { events, duration: dur, champion: clip.champion, maxTotal: MAX_TOTAL, maxSegs: MAX_SEGS, labelOf: e => d.labelOf(clip, e), fxDef: k => d.fxDef(k), transOk: k => d.transOk(k), sound });
   const plan: Entry[1] = { v: PIPELINE_VERSION, key, state: r.state, stats: r.stats, notes: [...notes, ...r.notes] };
   try { d.store.set(CACHE, JSON.stringify([[key, plan], ...cache].slice(0, KEEP))); } catch { /* stockage plein : le plan sera recalcule */ }
-  return { ...structuredClone(plan), preset: chosen };
+  return { ...structuredClone(plan), preset: chosen, video: clip.video };
 }

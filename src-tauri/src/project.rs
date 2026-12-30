@@ -38,6 +38,26 @@ pub fn moved(root: &Path, from: &Path, to: &Path) {
     draft.video = to.to_string_lossy().into_owned();
     if serde_json::to_vec(&draft).ok().is_some_and(|x| write_atomic(&fb, &x).is_ok()) { let _ = std::fs::remove_file(fa); }
 }
+/// Une video a change de chemin (convertie en MP4) : brouillons et versions qui la citent suivent, y compris comme media d'un montage.
+pub fn repoint(root: &Path, from: &Path, to: &Path) {
+    let (a, b) = (from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned());
+    fn swap(v: &mut serde_json::Value, a: &str, b: &str) -> bool {
+        match v {
+            serde_json::Value::String(s) if s.eq_ignore_ascii_case(a) => { *s = b.to_string(); true }
+            serde_json::Value::Array(x) => x.iter_mut().fold(false, |h, y| swap(y, a, b) | h),
+            serde_json::Value::Object(x) => x.values_mut().fold(false, |h, y| swap(y, a, b) | h),
+            _ => false,
+        }
+    }
+    let p = root.join("Projets");
+    let mut dirs = vec![p.join("brouillons")];
+    dirs.extend(std::fs::read_dir(p.join("versions")).into_iter().flatten().flatten().map(|e| e.path()));
+    for f in dirs.iter().flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten()).map(|e| e.path()).filter(|f| f.extension().is_some_and(|x| x == "json")) {
+        let Some(mut v) = std::fs::read(&f).ok().and_then(|x| serde_json::from_slice::<serde_json::Value>(&x).ok()) else { continue };
+        if swap(&mut v, &a, &b) { if let Ok(x) = serde_json::to_vec(&v) { let _ = write_atomic(&f, &x); } }
+    }
+    moved(root, from, to);
+}
 #[derive(Serialize)] pub struct DraftInfo { video: String, saved_at: u64 }
 
 #[tauri::command]
@@ -136,6 +156,19 @@ pub async fn snap_delete(state: State<'_, AppState>, video: String, id: String) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conversion_en_mp4_suit_les_references() {
+        let d = std::env::temp_dir().join(format!("lolclip_repoint_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let (a, b) = (d.join("Clips/x.mkv"), d.join("Clips/x.mp4"));
+        let v = serde_json::json!({ "video": a, "saved_at": 1, "state": { "media": [{ "path": a }, { "path": "C:/autre.mkv" }] } });
+        for f in ["Projets/brouillons/x.json", "Projets/versions/x/1_s.json"] { write_atomic(&d.join(f), &serde_json::to_vec(&v).unwrap()).unwrap(); }
+        repoint(&d, &a, &b);
+        for f in ["Projets/brouillons/x.json", "Projets/versions/x/1_s.json"] {
+            let r: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join(f)).unwrap()).unwrap();
+            assert_eq!((r["video"].as_str(), r["state"]["media"][0]["path"].as_str(), r["state"]["media"][1]["path"].as_str()), (b.to_str(), b.to_str(), Some("C:/autre.mkv")));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn cle_sure() { assert_eq!(key("/a/b/Partie 12:3.mp4"), "Partie_12_3"); assert_eq!(key("..."), "projet"); assert_eq!(key(""), "projet"); }
     #[test]

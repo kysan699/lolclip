@@ -2,7 +2,7 @@
 import { fold } from "./cmd";
 
 export interface GameRow { champion: string; title?: string | null; started_at: number; duration: number; kills: number; deaths: number; assists: number;
-  result?: string | null; favorite?: boolean; recovered?: boolean; size?: number }
+  result?: string | null; favorite?: boolean; recovered?: boolean; imported?: boolean; size?: number }
 export interface ClipRow { name: string; created: number; size: number; short: boolean }
 
 export type GameFilter = "all" | "win" | "lose" | "fav";
@@ -24,7 +24,7 @@ export function matches(query: string, text: string): boolean {
 
 const dayText = (ts: number) => new Date(ts * 1000).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" });
 /** Texte cherchable d'une partie : champion, nom donne, date (« 29 decembre »), resultat. */
-export const gameText = (g: GameRow) => [g.champion, g.title ?? "", dayText(g.started_at), g.result === "Win" ? "victoire" : g.result === "Lose" ? "défaite" : "", g.recovered ? "récupérée" : ""].join(" ");
+export const gameText = (g: GameRow) => [g.champion, g.title ?? "", dayText(g.started_at), g.result === "Win" ? "victoire" : g.result === "Lose" ? "défaite" : "", g.recovered ? "récupérée" : "", g.imported ? "importée" : ""].join(" ");
 
 export function pickGames<T extends GameRow>(games: readonly T[], q: string, f: GameFilter, s: GameSort): T[] {
   const keep = games.filter(g => (f === "all" || (f === "fav" ? !!g.favorite : g.result === (f === "win" ? "Win" : "Lose"))) && matches(q, gameText(g)));

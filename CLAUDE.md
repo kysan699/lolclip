@@ -20,6 +20,7 @@ Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 - Types de la recette d'automatisation : `AutoRecipe`, `Look`, `Fallback` (`montage.ts`), `PresetsHost`, `Source` (`presetspage.ts`)
 - Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache), `src/renderqueue.ts` (file d'export)
 - Génération par texte ou voix : `src/promptpreset.ts` (phrase → brouillon, règles et mots-clés, sans IA ni clé ; `validateDraft` avant tout enregistrement), `src/voice.ts` (dictée) ; champs d'ancrage de `FxRule` (`offsetMs`, `cooldownMs`, `priority`, `fallbackPolicy`)
+- Replays en MP4 : `src-tauri/src/normalize.rs` (contrôle, conversion, archivage, registre), `src-tauri/src/import.rs`, `src/mp4.ts` (état affiché, `videoUrl`)
 - Données et commandes : `src-tauri/src/models.rs`, `src-tauri/src/media.rs`, `src-tauri/src/main.rs`
 - Raccourcis : `src/shortcuts.ts` (registre central, seule source des touches), `src/cmd.ts` (exécution), `src/keyhelp.ts` (aide)
 - Modules communs : `src/clipplan.ts`, `labels.ts`, `prefs.ts`, `jobs.ts`, `cmd.ts`
@@ -27,6 +28,8 @@ Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 
 ## Règles communes
 - Aucune touche codée en dur : ajouter une ligne dans `shortcuts.ts`, puis brancher l'action avec `bindKeys`.
+- Vidéos : une vidéo de la bibliothèque est toujours un `.mp4` (H.264 8 bits + AAC). Toute conversion passe par `normalize::make`, qui vérifie le résultat ; un MP4 conforme n'est jamais reconverti ; l'original va dans `originals/`, jamais supprimé sans l'accord de l'utilisateur.
+- Adresse de lecture d'une vidéo : `videoUrl()` (`src/mp4.ts`), jamais `convertFileSrc` directement. Avant un calcul sur une vidéo : `mp4_ensure`.
 - Tests : `npm test` (dossier `src/tests/`) et `cargo test` dans `src-tauri/`.
 - Si un même preset donne un montage différent sur un même clip, augmenter `PIPELINE_VERSION` (`autoassemble.ts`).
 - Tous les agents respectent les tokens et composants définis par `da`.

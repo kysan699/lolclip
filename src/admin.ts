@@ -17,7 +17,7 @@ const CAPS = [0, 20, 50, 100, 200, 500];
 const ENC: Record<string, string> = { Nvenc: "NVIDIA NVENC", Amf: "AMD AMF", Qsv: "Intel QuickSync", Software: "Processeur (x264)" };
 const WEEK = 7 * 86400;
 
-export interface Usage { games: number; clips: number; shorts: number; shares: number; other: number; free: number | null; total: number | null }
+export interface Usage { games: number; clips: number; shorts: number; shares: number; originals: number; other: number; free: number | null; total: number | null }
 export interface Diag { version: string; ffmpeg: string | null; encoder: string | null; window_capture: boolean | null; dir: string; free: number | null;
   last_error: { at: number; msg: string } | null; log_path: string; log: string }
 interface Autostart { supported: boolean; enabled: boolean; other_copy: boolean }
@@ -46,21 +46,23 @@ export async function loadDiag(): Promise<Diag | null> {
 }
 
 /* ---------- stockage ---------- */
-const PARTS: [keyof Usage, string, string][] = [["games", "Parties", "var(--ac)"], ["clips", "Clips", "var(--k)"], ["shorts", "Shorts", "var(--a)"], ["shares", "Partages", "var(--o)"], ["other", "Autres", "var(--mu)"]];
+const PARTS: [keyof Usage, string, string][] = [["games", "Parties", "var(--ac)"], ["clips", "Clips", "var(--k)"], ["shorts", "Shorts", "var(--a)"], ["shares", "Partages", "var(--o)"], ["originals", "Originaux", "var(--ac2)"], ["other", "Autres", "var(--mu)"]];
 
 export function storageHtml(s: Settings): string {
   const u = usage;
-  const sum = u ? PARTS.reduce((t, [k]) => t + (u[k] as number), 0) : 0;
+  const sum = u ? PARTS.reduce((t, [k]) => t + ((u[k] as number) || 0), 0) : 0;
   const free = u?.free ?? null;
   const left = free === null ? "" : ` · ${bytes(free)} libres sur le disque (≈ ${Math.max(0, Math.floor(free / gameBytes(s.quality)))} parties de 30 min)`;
   return `<div class="set col"><div><b>Espace occupé</b><small>${u ? `${bytes(sum)} utilisés par LoL Clip${left}` : "Calcul…"}</small></div>
-      <div class="usebar" aria-hidden="true">${u ? PARTS.map(([k, l, c]) => `<i style="flex:${u[k] as number} 0 0;background:${c}" title="${l} : ${bytes(u[k] as number)}"></i>`).join("") : ""}</div>
-      <div class="uselg">${u ? PARTS.map(([k, l, c]) => `<span><i style="background:${c}"></i>${l} <b>${bytes(u[k] as number)}</b></span>`).join("") : ""}</div></div>
-    <div class="set"><div><b>Limite des parties</b><small>Au-delà, les plus anciennes sont supprimées. Favoris (★), dernière partie et clips sont gardés.</small></div>
+      <div class="usebar" aria-hidden="true">${u ? PARTS.map(([k, l, c]) => `<i style="flex:${(u[k] as number) || 0} 0 0;background:${c}" title="${l} : ${bytes((u[k] as number) || 0)}"></i>`).join("") : ""}</div>
+      <div class="uselg">${u ? PARTS.map(([k, l, c]) => `<span><i style="background:${c}"></i>${l} <b>${bytes((u[k] as number) || 0)}</b></span>`).join("") : ""}</div></div>
+    <div class="set"><div><b>Limite des parties</b><small>Au-delà, les plus anciennes sont supprimées. Favoris (★), vidéos importées, dernière partie et clips sont gardés.</small></div>
       <select id="cap" aria-label="Limite d'espace des parties">${CAPS.map(g => `<option value="${g}"${g === s.cap_gb ? " selected" : ""}>${g ? g + " Go" : "Illimité"}</option>`).join("")}${CAPS.includes(s.cap_gb) ? "" : `<option value="${s.cap_gb}" selected>${s.cap_gb} Go</option>`}</select></div>
     <div class="set"><div><b>Dossier des vidéos</b><small>${diag ? esc(diag.dir) : "Dans Vidéos\\LoLClip"}</small></div><button class="btn" id="fold">Ouvrir</button></div>
     <div class="set"><div><b>Copies pour Discord</b><small>Versions compressées (dossier « Partages »), recréées à la demande.</small></div>
       <button class="btn" id="clsh"${u && u.shares ? "" : " disabled"}>Vider${u && u.shares ? ` (${bytes(u.shares)})` : ""}</button></div>
+    <div class="set"><div><b>Originaux convertis</b><small>Vidéos d'origine gardées après leur passage en MP4 (dossier « originals »). Vérifie le MP4 avant de les supprimer.</small></div>
+      <button class="btn" id="clor"${u && u.originals ? "" : " disabled"}>Supprimer${u && u.originals ? ` (${bytes(u.originals)})` : ""}</button></div>
     <div class="set"><div><b>Presets et réglages</b><small>Copie automatique chaque semaine dans « Sauvegardes » : utile pour changer de PC (copie le dossier LoLClip).</small></div>
       <span class="edrow"><button class="btn" id="bksave">Sauvegarder</button><button class="btn" id="bkload">Restaurer…</button></span></div>`;
 }
@@ -146,6 +148,12 @@ export function bindAdmin(root: ParentNode, ctx: AdminCtx) {
   const fold = q("#fold"); if (fold) fold.onclick = () => void invoke("reveal", { path: "" });
   const sh = q("#clsh"); if (sh) sh.onclick = async () => {
     try { ctx.toast(`${bytes(await invoke<number>("clear_shares"))} libérés`); } catch (e) { ctx.toast(String(e)); }
+    void refreshAdmin(ctx);
+  };
+  const or = q("#clor"); if (or) or.onclick = async () => {
+    const r = await confirmDialog({ title: "Supprimer les vidéos d'origine ?", body: `<b>${bytes(usage?.originals ?? 0)}</b> seront libérés. Les versions MP4 restent dans l'application.`, note: "Cette suppression est définitive.", confirm: "Supprimer" });
+    if (!r.ok) return;
+    try { ctx.toast(`${bytes(await invoke<number>("clear_originals"))} libérés`); } catch (e) { ctx.toast(String(e)); }
     void refreshAdmin(ctx);
   };
   const bs = q("#bksave"); if (bs) bs.onclick = async () => {

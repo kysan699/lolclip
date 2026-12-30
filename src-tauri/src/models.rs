@@ -58,6 +58,9 @@ pub struct GameMeta {
     /// Fiche reconstituee apres un arret brutal (ni score ni moments forts).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub recovered: bool,
+    /// Video deposee dans le dossier des replays (ni score ni moments forts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
     /// Images par seconde de la video (absent : 60, anciennes parties).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
@@ -87,6 +90,8 @@ pub struct GameLite {
     pub favorite: bool,
     #[serde(default)]
     pub recovered: bool,
+    #[serde(default)]
+    pub imported: bool,
     #[serde(default)]
     pub fps: Option<u32>,
     /// Taille de la video sur le disque (0 = fichier introuvable) : mesuree a chaque liste, jamais lue dans la fiche.

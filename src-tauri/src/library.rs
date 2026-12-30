@@ -74,7 +74,7 @@ pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipInfo>, Str
         let mut v: Vec<ClipInfo> = Vec::new();
         for (sub, short) in [("Clips", false), ("Shorts", true)] {
             v.extend(std::fs::read_dir(dir.join(sub)).into_iter().flatten().flatten()
-                .filter(|e| e.path().extension().is_some_and(|x| x == "mp4"))
+                .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
                 .filter_map(|e| {
                     let m = e.metadata().ok()?;
                     let created = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();

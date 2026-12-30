@@ -1,8 +1,9 @@
 import { confirmDialog, contextMenu, inlineRename } from "./dialog";
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, fxDefaults, transKnown, pickMusicFile, EdGame } from "./editor";
 import { targetOf, type Target } from "./montage";
+import { bumpVideo, movePaths, mp4Html, newlyFailed, newlyReady, VIDEO_EXT, videoUrl, type Mp4Item } from "./mp4";
 import { chosenPreset, choosePreset, listPresets, getPreset } from "./presetstore";
 import { autoAssemble, Cancelled, type Deps, type MediaInfo } from "./autoassemble";
 import { addItem, patchItem, queueItems } from "./renderqueue";
@@ -31,7 +32,7 @@ interface Ev { kind: Kind; game_time: number; video_time: number; mine: boolean;
 interface Game { title?: string | null; id: string; video: string; started_at: number; duration: number; champion: string;
   kills: number; deaths: number; assists: number; result?: string | null; events: Ev[];
   players?: { name: string; champion: string; team: string }[]; my_team?: string | null;
-  favorite?: boolean; recovered?: boolean; fps?: number | null; size?: number }
+  favorite?: boolean; recovered?: boolean; imported?: boolean; fps?: number | null; size?: number }
 interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean }
 type Page = "games" | "clips" | "editor" | "presets" | "settings";
 interface QItem { a: number; b: number; name?: string }
@@ -154,18 +155,39 @@ const noMatch = `<div class="empty"><b>Rien ne correspond</b><button class="btn"
 /* ---- Page Parties ---- */
 const ffmpegWarn = () => diagNow() && !diagNow()!.ffmpeg
   ? `<p class="warnbox" role="alert">⚠ <b>ffmpeg.exe est introuvable</b> : aucune partie ne peut être enregistrée. Remets ffmpeg.exe (il est dans le zip téléchargé) dans le même dossier que lolclip.exe, puis relance l'application.</p>` : "";
+/* Conversion des replays en MP4 (normalize.rs) : bandeau en haut de Parties et Clips, tache dans « Activite », listes relues quand un fichier est pret. */
+let mp4: Mp4Item[] = [];
+function paintMp4() {
+  const box = document.getElementById("m4"); if (!box) return;
+  const had = (document.activeElement as HTMLElement | null)?.dataset?.m4; box.innerHTML = mp4Html(mp4);
+  box.querySelectorAll<HTMLElement>("[data-m4]").forEach(b => (b.onclick = () => {
+    const src = b.dataset.src ?? "";
+    if (b.dataset.m4 === "cancel") void invoke("mp4_cancel"); else if (b.dataset.m4 === "retry") void invoke("mp4_retry", { src }); else void invoke("reveal", { path: src }).catch(e => toast(String(e), undefined, "err"));
+  }));
+  if (had) box.querySelector<HTMLElement>(`[data-m4="${had}"]`)?.focus();   // le bandeau est redessine pendant la conversion : le clavier ne perd pas sa place
+}
+const moveMedia = (l: Mp4Item[]) => { const a = lsGet("vlib"); if (a) { const b = movePaths(a, l); if (b !== a) lsSet("vlib", b); } };
+function onMp4(next: Mp4Item[]) {
+  moveMedia(next);
+  const ready = newlyReady(mp4, next), bad = newlyFailed(mp4, next), run = next.find(x => x.status === "conversion"); mp4 = next;
+  if (run) { if (!jobRunning("mp4")) jobStart("mp4", "", () => void invoke("mp4_cancel")); jobUpdate("mp4", { label: `Conversion en MP4 : ${run.name}`, pct: run.pct }); } else jobEnd("mp4");
+  for (const x of ready) if (x.path) bumpVideo(x.path);
+  if (ready.length) { toast(ready.length === 1 ? `${ready[0].name} : ${ready[0].text}` : `${ready.length} vidéos prêtes en MP4`, undefined, "ok"); void refresh(); }
+  for (const x of bad) if (x.text !== "Annulé") toast(`${x.name} : ${x.text}`, undefined, "err");
+  paintMp4();
+}
 function renderGames() {
   const pg = $("#page");
   if (!games.length) {
-    pg.innerHTML = `${ffmpegWarn()}<div class="empty"><b>Aucune partie pour l'instant</b>Lance League of Legends : l'enregistrement démarre tout seul au début de la partie et s'arrête à la fin.</div>`;
-    return;
+    pg.innerHTML = `${ffmpegWarn()}<div id="m4"></div><div class="empty"><b>Aucune partie pour l'instant</b>Lance League of Legends : l'enregistrement démarre tout seul au début de la partie et s'arrête à la fin.</div>`;
+    paintMp4(); return;
   }
   const wins = games.filter(g => g.result === "Win").length, decided = games.filter(g => g.result).length;
   const K = games.reduce((s, g) => s + g.kills, 0), D = games.reduce((s, g) => s + g.deaths, 0), A = games.reduce((s, g) => s + g.assists, 0);
   const total = games.reduce((s, g) => s + g.duration, 0), size = games.reduce((s, g) => s + (g.size ?? 0), 0);
   const typing = document.activeElement?.id === "gq";
   pg.innerHTML = `
-    <h1>Tes parties</h1><p class="sub">Clique sur une partie pour la revoir et créer un clip.</p>${ffmpegWarn()}
+    <h1>Tes parties</h1><p class="sub">Clique sur une partie pour la revoir et créer un clip.</p>${ffmpegWarn()}<div id="m4"></div>
     <div class="stats">
       <div class="stat"><b>${games.length}</b><span>Parties enregistrées</span></div>
       <div class="stat win"><b>${decided ? Math.round((wins / decided) * 100) : 0}%</b><span>Victoires</span></div>
@@ -179,10 +201,10 @@ function renderGames() {
     </div>
     <div class="rows" id="grows"></div>`;
   wireBar("gq", "gf", "gs", x => { gq = x; }, x => { gf = x as GameFilter; }, x => { gsort = x as GameSort; lsSet("gsort", x); }, drawGameRows);
-  drawGameRows();
+  drawGameRows(); paintMp4();
   if (typing) focusSearch("gq");
 }
-const gameSub = (g: Game) => [when(g.started_at), g.title && g.champion ? esc(g.champion) : "", g.size === 0 ? `<em class="bad">vidéo introuvable</em>` : g.size ? bytes(g.size) : "", g.recovered ? `<em class="tag">récupérée</em>` : ""].filter(Boolean).join(" · ");
+const gameSub = (g: Game) => [when(g.started_at), g.title && g.champion ? esc(g.champion) : "", g.size === 0 ? `<em class="bad">vidéo introuvable</em>` : g.size ? bytes(g.size) : "", g.recovered ? `<em class="tag">récupérée</em>` : g.imported ? `<em class="tag">importée</em>` : ""].filter(Boolean).join(" · ");
 function drawGameRows() {
   const box = $("#grows"), list = pickGames(games, gq, gf, gsort);
   box.innerHTML = list.length ? list.map(g => `
@@ -376,6 +398,19 @@ const HELP = () => [`${key("r.play")} lecture / pause`, `${key("r.j")} / ${key("
   `${key("r.fb")} et ${key("r.ff")} image par image`, `${key("r.in")} / ${key("r.out")} début / fin`, `${key("r.prev")} aperçu`, `${key("r.exp")} créer`, `${key("r.exped")} créer et éditer`,
   `${key("r.nx")} / ${key("r.pv")} moment suivant / précédent`, `${key("r.vu")} ${key("r.vd")} volume`, `${key("r.fs")} plein écran`, `${key("a.pal")} toutes les commandes`].join(" · ");
 
+/* Reparation demandee apres un echec de lecture (lecteur et fenetre des clips). Une seule a la fois par video : revenir sur la page rejoint celle en cours. */
+const fixing = new Map<string, Promise<string>>();
+const askRepair = async () => (await confirmDialog({ title: "Réparer la vidéo ?", body: "Le fichier est reconverti en MP4. Cela peut durer plusieurs minutes.", note: "L'original est gardé dans le dossier « originals ».", confirm: "Réparer" })).ok;
+function repairVideo(video: string): Promise<string> {
+  let p = fixing.get(video);
+  if (!p) { p = invoke<string>("mp4_ensure", { video, repair: true }).then(x => { bumpVideo(x); return x; }).finally(() => fixing.delete(video)); fixing.set(video, p); }
+  return p;
+}
+const FIXING = "Réparation en cours, cela peut durer plusieurs minutes. Tu peux quitter cette page, elle continue.";
+const fixFailed = (e: unknown) => "Réparation impossible : " + String(e).replace(/^Error: /, "");
+/** Nature du fichier refuse par le lecteur (et ligne dans le journal). null : fichier introuvable, rien a reparer. */
+const whyFailed = (video: string, el: HTMLVideoElement) => invoke<string>("play_error", { video, code: el.error?.code ?? 0, detail: el.error?.message ?? "aucune image décodée" }).catch(() => null);
+
 function openGame(g: Game) {
   FPS = g.fps && g.fps > 0 ? g.fps : 60;
   cur = g; tIn = tOut = null; previewing = false; queue = []; vw = { a: 0, b: g.duration || 1 }; uiTxt = uiW = uiL = uiP = ""; lv = centerView(0, loupeLen, g.duration || 1);
@@ -397,7 +432,7 @@ function openGame(g: Game) {
             <video id="v" preload="auto"></video>
             <button class="bigplay" id="bigplay" title="${withKeys("r.play", "Lecture")}" aria-label="Lecture"></button>
             <div class="vload" id="vload" hidden><i></i><span>Chargement…</span></div>
-            <div class="verr" id="verr" hidden><b>Lecture impossible</b><span id="verrt"></span><button class="btn pri" id="vretry">Réessayer</button></div>
+            <div class="verr" id="verr" hidden><b>Lecture impossible</b><span id="verrt"></span><small id="verrd"></small><button class="btn pri" id="vretry">Réessayer</button><button class="btn" id="vfix" hidden>Réparer la vidéo</button></div>
           </div>
           <div class="ctl">
             <div class="mlane" id="mlane" role="group" aria-label="Moments forts : clique pour t'y rendre"><div id="marks"></div></div>
@@ -485,7 +520,6 @@ function openGame(g: Game) {
   paintFav();
 
   v = $<HTMLVideoElement>("#v");
-  v.src = convertFileSrc(g.video);
   const pc = $("#pc"), tl = $("#tl"), vol = $<HTMLInputElement>("#vol"), spd = $<HTMLSelectElement>("#spd");
 
   /* lecture + apercu de la selection */
@@ -493,11 +527,32 @@ function openGame(g: Game) {
   const icon = () => { $("#play").innerHTML = spin() ? I.pause : I.play; $("#bigplay").innerHTML = I.play; $("#bigplay").classList.toggle("show", !spin() && $("#verr").hidden); };
   const setLoad = (on: boolean) => { $("#vload").hidden = !on; };
   const showErr = (msg: string) => { $("#verrt").textContent = msg; $("#verr").hidden = false; setLoad(false); icon(); };
-  v.onwaiting = v.onloadstart = () => { if (!v.paused || v.readyState < 2) setLoad(true); };
-  v.oncanplay = v.onplaying = () => { setLoad(false); $("#verr").hidden = true; icon(); };
-  v.onerror = () => showErr(v.error?.code === 4 ? "Fichier vidéo introuvable ou format non pris en charge." : v.error?.code === 3 ? "La vidéo est corrompue ou incomplète." : "Erreur de lecture de la vidéo.");
-  $("#vretry").onclick = () => { $("#verr").hidden = true; setLoad(true); v.load(); };
-  setLoad(true);
+  const el = v, here = () => v === el && cur === g, fix = $<HTMLButtonElement>("#vfix"), retry = $<HTMLButtonElement>("#vretry");
+  let resumeAt = 0, fails = 0;   // position a retrouver apres un echec ; numero de l'echec affiche
+  const load = () => { $("#verr").hidden = true; setLoad(true); v.src = videoUrl(g.video); if (resumeAt) v.currentTime = resumeAt; };
+  const repair = async () => {
+    if (!fixing.has(g.video)) {
+      if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});   // la confirmation serait cachee derriere la video
+      if (!(await askRepair()) || !here()) return;
+    }
+    fix.hidden = false; fix.disabled = retry.disabled = true; showErr(FIXING);
+    v.removeAttribute("src"); v.load();   // libere le fichier : sous Windows, ouvert, il ne peut pas etre remplace
+    try { g.video = await repairVideo(g.video); if (here()) load(); }
+    catch (e) { if (here()) showErr(fixFailed(e)); }
+    fix.disabled = retry.disabled = false;
+  };
+  v.onwaiting = v.onloadstart = () => { if ($("#verr").hidden && (!v.paused || v.readyState < 2)) setLoad(true); };
+  v.oncanplay = v.onplaying = () => {
+    if (!v.videoWidth) { v.pause(); if ($("#verr").hidden) fail(); return; }   // format d'image inconnu (HEVC...) mais son lisible : aucune erreur n'est signalee, l'ecran resterait noir
+    resumeAt = 0; setLoad(false); $("#verr").hidden = true; icon();
+  };
+  const fail = () => {
+    const n = ++fails; resumeAt = v.currentTime || resumeAt; fix.hidden = true; $("#verrd").textContent = "";
+    showErr(v.error?.code === 4 ? "Fichier vidéo introuvable ou format non pris en charge." : v.error?.code === 3 ? "La vidéo est corrompue ou incomplète." : v.error ? "Erreur de lecture de la vidéo." : "L'image de cette vidéo ne peut pas être affichée.");
+    void whyFailed(g.video, v).then(w => { if (here() && n === fails && w !== null) { $("#verrd").textContent = `Fichier : ${w}`; fix.hidden = false; } });
+  };
+  v.onerror = fail; retry.onclick = load; fix.onclick = () => void repair();
+  if (fixing.has(g.video)) void repair(); else load();
   let raf = 0;
   const loop = () => {
     ui(); follow();
@@ -928,9 +983,9 @@ async function editClip(c: { path: string; name: string }) {
 }
 
 /* ---- Montage auto : une video -> le preset choisi -> le short exporte ---- */
-const VIDEO_EXT = ["mp4", "mov", "webm", "mkv", "m4v"];
 /** Ce dont le pipeline (autoassemble.ts) a besoin : sonde ffmpeg, lecture du score a l'ecran, silences, catalogues de l'editeur. */
 const autoDeps: Deps = {
+  ready: video => invoke<string>("mp4_ensure", { video, repair: false }),
   probe: video => invoke<MediaInfo>("media_info", { video }),
   readEvents: async (c, d) => (await readScreen(c.id, c.video, [[0, d]], loadData(c.id) ?? emptyData())).events,
   sound: async (video, db, min, d) => {
@@ -952,6 +1007,7 @@ async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: s
     const data = await load();
     const plan = await autoAssemble(data, presetId, autoDeps, { say: text => { if (!gone()) patchItem(it.id, { text }); }, cancelled: gone });
     if (gone()) return;
+    data.video = plan.video ?? data.video;
     const openPlan = (exp: boolean) => {
       go("editor");
       openEditor(data, { toast, back: () => go("editor"), changed: () => { refresh(); } }, 0, null, { preset: plan.preset, export: exp, plan, itemId: it.id });
@@ -994,7 +1050,7 @@ let importing = false;
 /** Videos deposees ou choisies : deja dans la bibliotheque, elles sont montees directement ; sinon elles y sont copiees d'abord. */
 async function montageFromFiles(paths: string[], presetId = chosenPreset().id, exp = true) {
   const videos = paths.filter(p => VIDEO_EXT.includes((p.split(".").pop() ?? "").toLowerCase()));
-  if (!videos.length) return toast("Dépose une vidéo (MP4, MOV, WebM ou MKV).", undefined, "warn");
+  if (!videos.length) return toast("Dépose une vidéo (MP4, MKV, MOV, WebM, AVI…).", undefined, "warn");
   if (videos.length > 1) toast("Une vidéo à la fois : seule la première est montée.", undefined, "info");
   if (importing) return;
   const p = videos[0], same = (x: string) => x.toLowerCase() === p.toLowerCase();
@@ -1004,10 +1060,10 @@ async function montageFromFiles(paths: string[], presetId = chosenPreset().id, e
     const clip = clips.find(c => same(c.path)), game = games.find(g => same(g.video));
     if (clip) return void autoClip(clip, presetId, exp);
     if (game) return void autoGame(game, presetId, exp);
-    jobStart("import", "Import de la vidéo");
+    jobStart("import", "Import de la vidéo", () => void invoke("import_cancel"));
     const path = await invoke<string>("import_video", { path: p });
     void autoClip({ path, name: fileName(path) }, presetId, exp);
-  } catch (e) { toast("Import impossible : " + String(e), undefined, "err"); }
+  } catch (e) { const m = String(e); if (m === "Annulé") toast("Import annulé", undefined, "info"); else toast("Import impossible : " + m, undefined, "err"); }
   finally { importing = false; jobEnd("import"); }
 }
 /** Glisser-deposer d'un fichier sur la fenetre : montage auto, ou ajout a la mediatheque si l'editeur est ouvert. */
@@ -1032,13 +1088,14 @@ function bindDrop() {
 /* ---- Page Clips ---- */
 function renderClips() {
   const pg = $("#page"), typing = document.activeElement?.id === "cq";
-  pg.innerHTML = `<h1>Tes clips</h1><p class="sub">Les clips créés depuis tes parties.</p>` + (clips.length
+  pg.innerHTML = `<h1>Tes clips</h1><p class="sub">Les clips créés depuis tes parties.</p><div id="m4"></div>` + (clips.length
     ? `<div class="lbar" role="search">
         <input type="search" id="cq" placeholder="Nom, date…" aria-label="Rechercher un clip" value="${esc(cq)}">
         <div class="chips" id="cf">${CLIP_KINDS.map(([k, l]) => chip(k, l, ck)).join("")}</div>
         ${sortSelect("cs", "Trier les clips", CLIP_SORTS, csort)}
       </div><div class="rows" id="crows"></div>`
     : `<div class="empty"><b>Pas encore de clip</b>Ouvre une partie, puis clique sur « Clip » à côté d'un moment fort.</div>`);
+  paintMp4();
   if (!clips.length) return;
   wireBar("cq", "cf", "cs", x => { cq = x; }, x => { ck = x as ClipKind; }, x => { csort = x as ClipSort; lsSet("csort", x); }, drawClipRows);
   drawClipRows();
@@ -1064,14 +1121,15 @@ function drawClipRows() {
   });
 }
 /** Lecteur modal d'un clip ou d'un montage exporte. `edit` (facultatif) ajoute le bouton « Ouvrir dans Montage ». */
-function playClip(c: ClipInfo, share = false, edit?: () => void) {
+function playClip(c: ClipInfo, share = false, edit?: () => void, at = 0) {
   const from = document.activeElement as HTMLElement | null;
   const m = document.createElement("div");
   m.className = "modal";
   m.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-label="${esc(c.name)}"><div class="top"><b>${esc(c.name)}</b>
     <span>${edit ? `<button class="btn" id="me">Ouvrir dans Montage</button> ` : ""}<button class="btn" id="mr">Afficher le fichier</button> <button class="btn" id="mc" title="Fermer (Échap)">Fermer</button></span></div>
-    <video controls autoplay src="${convertFileSrc(c.path)}"></video><div id="shr"></div></div>`;
+    <video controls autoplay src="${esc(videoUrl(c.path))}"></video><div id="shr"></div></div>`;
   const stopShare = mountShare(m.querySelector<HTMLElement>("#shr")!, c, share), vid = m.querySelector<HTMLVideoElement>("video")!;
+  if (at) vid.currentTime = at;   // reprise apres une reparation
   let failed = false, fps = 60;   // valeur reelle lue dans le fichier (30 i/s en qualite « Legere »)
   void invoke<MediaInfo>("media_info", { video: c.path }).then(i => { if (i?.fps > 0) fps = i.fps; }).catch(() => { /* fichier illisible : signale par le lecteur */ });
   let base = 1;   // vitesse reglee par les controles natifs, rendue a l'arret de la navette
@@ -1096,14 +1154,23 @@ function playClip(c: ClipInfo, share = false, edit?: () => void) {
     vid.onerror = null; vid.pause(); vid.removeAttribute("src"); vid.load();   // libere le fichier : sous Windows, ouvert, il ne peut etre ni supprime ni renomme
     m.remove(); if (from?.isConnected) from.focus();
   };
-  vid.onerror = () => {
+  const fail = () => {
     if (failed) return;
-    failed = true; sh.dispose();
+    failed = true; sh.dispose(); vid.pause();
     const had = document.activeElement === vid, off = document.createElement("div");
-    vid.insertAdjacentHTML("afterend", `<div class="empty" role="alert"><b>Lecture impossible</b>${vid.error?.code === 3 ? "La vidéo est abîmée ou incomplète." : "Le fichier est introuvable ou illisible. Il a peut-être été déplacé ou supprimé."}</div>`);
+    vid.insertAdjacentHTML("afterend", `<div class="empty" role="alert"><b>Lecture impossible</b>${vid.error?.code === 3 ? "La vidéo est abîmée ou incomplète." : !vid.error ? "L'image de cette vidéo ne peut pas être affichée." : "Le fichier est introuvable ou illisible. Il a peut-être été déplacé ou supprimé."}<div><small id="pvd"></small></div><button class="btn" id="pvfix" hidden>Réparer la vidéo</button></div>`);
+    const why = m.querySelector<HTMLElement>("#pvd")!, fix = m.querySelector<HTMLButtonElement>("#pvfix")!, pos = vid.currentTime || at;
+    void whyFailed(c.path, vid).then(w => { if (w !== null) { why.textContent = `Fichier : ${w}`; fix.hidden = c.short; } });   // un montage exporte se refait depuis Montage : rien a reparer
+    fix.onclick = async () => {
+      if (!fixing.has(c.path) && (!(await askRepair()) || !m.isConnected)) return;
+      fix.disabled = true; why.textContent = FIXING; vid.removeAttribute("src"); vid.load();   // libere le fichier
+      try { const path = await repairVideo(c.path); if (m.isConnected) { close(); playClip({ ...c, path, name: fileName(path) }, share, edit, pos); } }
+      catch (e) { why.textContent = fixFailed(e); fix.disabled = false; }
+    };
     off.hidden = true; vid.replaceWith(off); off.append(vid);   // masquee par son conteneur : le style de la video impose son affichage
     if (had) m.querySelector<HTMLElement>("#mc")!.focus();
   };
+  vid.onerror = fail; vid.onloadeddata = () => { if (!vid.videoWidth) fail(); };   // son lisible mais image inconnue : le navigateur ne signale rien
   document.addEventListener("keydown", onKey, true);
   m.onclick = e => { if (e.target === m) close(); };
   document.body.appendChild(m);
@@ -1394,13 +1461,13 @@ window.addEventListener("pagehide", () => endDraft());
 async function recover() {
   try {
     for (const d of await invoke<{ video: string; saved_at: number }[]>("draft_list")) {
-      const g = games.find(x => x.video === d.video);
+      const c = clips.find(x => x.path === d.video), g: Game | undefined = games.find(x => x.video === d.video) ?? (c && (await clipData(c) as Game));
       if (!g) { await invoke("draft_clear", { video: d.video }); continue; }
       const r = await confirmDialog({ title: "Reprendre ton montage ?", body: `La session précédente ne s'est pas fermée correctement. Un brouillon de <b>${esc(gname(g))}</b> a été retrouvé (${esc(new Date(d.saved_at).toLocaleString())}).`,
         note: "« Ignorer » supprime ce brouillon.", confirm: "Restaurer le brouillon" });
       const json = r.ok ? await invoke<string | null>("draft_load", { video: d.video }) : null;
       if (!r.ok || !json) { await invoke("draft_clear", { video: d.video }); if (r.ok) toast("Brouillon introuvable"); continue; }
-      openEditor(await fullGame(g), { toast, back: () => openGame(g), changed: () => { refresh(); } }, 0, json); break;
+      openEditor(c ? g : await fullGame(g), { toast, back: () => (c ? go("clips") : openGame(g)), changed: () => { refresh(); } }, 0, json); break;
     }
   } catch (e) { console.error(e); }
 }
@@ -1430,6 +1497,8 @@ function onBatch(e: { payload: BatchEv }) {
 wirePalette();
 // les ecouteurs d'abord : la reprise d'une video interrompue peut finir tres tot apres le demarrage
 const subs = Promise.all([
+  listen<Mp4Item[]>("mp4-state", e => onMp4(e.payload)),
+  listen<number>("import-progress", e => jobUpdate("import", { pct: e.payload, text: `Conversion en MP4 : ${Math.round(e.payload * 100)} %` })),
   listen("game-saved", refresh),
   listen<BatchEv>("clip-batch", onBatch),
   listen("audio-fallback", () => toast("Audio du jeu isolé indisponible : l'audio global a été enregistré.")),
@@ -1448,6 +1517,7 @@ const [autoOn, cfg] = await Promise.all([invoke<boolean>("get_auto"), invoke<Set
 auto = autoOn; settings = { ...settings, ...cfg };
 [games, clips] = await lists;
 go(page);
+void invoke<Mp4Item[] | null>("mp4_state").then(l => { if (l?.length && !mp4.length) { mp4 = l; moveMedia(l); paintMp4(); } }).catch(() => { /* hors de l'application */ });
 bindDrop();
 void recover();
 void invoke<boolean>("kb_azerty").then(a => { azertyKb = !!a; if (azertyKb && page === "settings" && !cur) renderSettings(); }).catch(() => { /* hors de l'application */ });

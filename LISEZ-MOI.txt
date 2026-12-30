@@ -412,3 +412,15 @@ Exemple : « Cree un preset qui ajoute un zoom et un flash apres chaque kill ».
 - Pas possible par phrase : choisir la musique, bruitages, voix off, stickers, distinguer un penta d'un double kill.
 - MICRO : si la dictee integree ne marche pas sur ton PC, clique dans le champ et appuie sur Windows + H (dictee de Windows).
 - Reglages fins de chaque effet : « Modifier » > Effets > « Calage » (decalage, delai mini, priorite, si aucun moment).
+
+======================================================================
+ V11 : TOUS LES REPLAYS EN MP4
+======================================================================
+Dossier des replays : Videos\LoLClip (parties) et Videos\LoLClip\Clips (clips).
+- Depose une video MKV, MOV, WebM, AVI, TS, FLV, WMV... dans ce dossier : elle est convertie en MP4 (H.264 + AAC) toute seule,
+  puis apparait dans « Parties » (ou « Clips »). Compte 10 a 20 secondes avant le debut.
+- Un MP4 deja bon n'est jamais retouche. Un MP4 que le lecteur ne sait pas lire (HEVC, 10 bits, fragmente, coupe) est repare.
+- L'original est garde dans Videos\LoLClip\originals. Pour liberer la place : Reglages > « Originaux convertis » > Supprimer.
+- Si la conversion echoue, l'original reste a sa place et la raison est affichee en haut de « Parties », avec « Reessayer ».
+- Rien n'est converti pendant une partie de LoL : la conversion reprend apres.
+- Replay qui ne se lit pas : bouton « Reparer la video ». La raison exacte est notee dans lolclip.log (Reglages > Diagnostic).

@@ -1,8 +1,9 @@
 /* Editeur de Shorts 9:16 : timeline multipiste (sequences, texte/stickers, audio, sous-titres), transitions,
    vitesse, zoom, cadrage et export. Module isole : rien ne tourne tant que l'editeur n'est pas ouvert. */
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { label, LEv, LGame } from "./labels";
+import { videoUrl } from "./mp4";
 import { confirmDialog, contextMenu } from "./dialog";
 import { groupNear, grpTitle } from "./frise";
 import { queueDraft, stopDraft, indicator } from "./autosave";
@@ -556,7 +557,10 @@ function saveTrk() { try { localStorage.setItem(`vtrk:${g.id}`, JSON.stringify(t
 /** Forme d'onde de l'audio de la partie (pistes « Son du jeu »), calculee par FFmpeg cote Rust. */
 async function loadWave() {
   if (!g.video) return;
-  try { const r = await invoke<number[] | null>("waveform", { video: g.video, perSec: WAVE_RATE }); wave = Array.isArray(r) && r.length ? r : null; } catch { wave = null; }
+  const ses = session; let w: number[] | null = null;
+  try { const r = await invoke<number[] | null>("waveform", { video: g.video, perSec: WAVE_RATE }); if (Array.isArray(r) && r.length) w = r; } catch { /* sans son */ }
+  if (!alive || session !== ses) return;   // reponse tardive d'une video deja refermee
+  wave = w;
   drawMaster();
 }
 
@@ -1631,7 +1635,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
   const mkc = () => { const c2 = document.createElement("canvas"); c2.width = W; c2.height = H; return c2.getContext("2d")!; };
   tc = mkc(); fxc = mkc(); fxg = mkc(); bg = document.createElement("canvas").getContext("2d")!; bg.canvas.width = Math.round(W / 10); bg.canvas.height = Math.round(H / 10);
   v.volume = gameVol();
-  v.src = convertFileSrc(g.video);
+  v.src = videoUrl(g.video);
   v.onerror = () => ctx.toast("Impossible de lire la vidéo : fichier introuvable ou abîmé.");
   v.onloadedmetadata = () => {
     SW = v.videoWidth || 1920; SH = v.videoHeight || 1080;
@@ -2532,7 +2536,8 @@ function drawSuggestions() {
 let detecting = false;
 async function detect() {
   if (detecting) return; detecting = true; ctx.toast("Analyse de l'audio…");
-  try { peaks = await invoke<number[]>("detect_peaks", { video: g.video }); update(); ctx.toast(peaks.length ? `${peaks.length} moments forts détectés` : "Aucun pic audio marqué détecté"); }
+  const ses = session;
+  try { const p = await invoke<number[]>("detect_peaks", { video: g.video }); if (!alive || session !== ses) return void (detecting = false); peaks = p; update(); ctx.toast(peaks.length ? `${peaks.length} moments forts détectés` : "Aucun pic audio marqué détecté"); }
   catch (e) { ctx.toast("Analyse impossible : " + String(e)); }
   detecting = false;
 }
@@ -2540,25 +2545,29 @@ async function detect() {
 /* ================= mediatheque (import local : MP4 / MOV / WebM / MP3 / WAV) ================= */
 const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const kindOf = (p: string): "video" | "audio" | null => { const x = (p.split(".").pop() ?? "").toLowerCase(); return VEXT.includes(x) ? "video" : AEXT.includes(x) ? "audio" : null; };
-const mkAudio = (p: string) => { const el = new Audio(convertFileSrc(p)); el.preload = "auto"; return el; };
-const mkVideo = (p: string) => { const el = document.createElement("video"); el.src = convertFileSrc(p); el.preload = "auto"; el.playsInline = true; el.onseeked = () => { dirty = true; }; el.onloadeddata = () => { dirty = true; }; return el; };
-function probeDur(p: string, kind: string): Promise<number> {
+const mkAudio = (p: string) => { const el = new Audio(videoUrl(p)); el.preload = "auto"; return el; };
+const mkVideo = (p: string) => { const el = document.createElement("video"); el.src = videoUrl(p); el.preload = "auto"; el.playsInline = true; el.onseeked = () => { dirty = true; }; el.onloadeddata = () => { dirty = true; }; return el; };
+/** Duree (0 = inconnue) et lisibilite dans l'apercu. Une video HEVC peut s'ouvrir avec son seul son : sans image, elle n'est pas lisible. */
+function probeMedia(p: string, kind: string): Promise<{ dur: number; ok: boolean }> {
   return new Promise(res => {
     const el = kind === "video" ? document.createElement("video") : new Audio();
-    el.preload = "metadata"; el.onloadedmetadata = () => res(isFinite(el.duration) ? el.duration : 0); el.onerror = () => res(0); el.src = convertFileSrc(p);
+    el.preload = "metadata"; el.onloadedmetadata = () => res({ dur: isFinite(el.duration) ? el.duration : 0, ok: !(el instanceof HTMLVideoElement) || el.videoWidth > 0 }); el.onerror = () => res({ dur: 0, ok: false }); el.src = videoUrl(p);
   });
 }
 const saveLib = () => localStorage.setItem("vlib", JSON.stringify(lib));
-async function addToLib(path: string): Promise<Lib | null> {
+/** `bad` recoit les fichiers que l'apercu ne sait pas lire. Un media deja present est relu : son fichier a pu etre remplace depuis. */
+async function addToLib(path: string, bad: Lib[]): Promise<Lib | null> {
   const kind = kindOf(path); if (!kind) return null;
-  const ex = lib.find(l => l.path === path); if (ex) return ex;
-  const item: Lib = { path, name: base(path), kind, dur: (await probeDur(path, kind)) || 60 };
-  lib.push(item); saveLib(); return item;
+  const m = await probeMedia(path, kind); let item = lib.find(l => l.path === path);
+  if (!item) lib.push(item = { path, name: base(path), kind, dur: m.dur || 60 }); else if (m.dur) item.dur = m.dur;
+  if (!m.ok) bad.push(item);
+  saveLib(); return item;
 }
+const badMsg = (bad: Lib[]) => `${bad.length > 1 ? `${bad.length} fichiers illisibles` : `« ${bad[0].name} » est illisible`} dans l'aperçu. ${bad.some(l => l.kind === "video") ? "Dépose la vidéo dans Vidéos\\LoLClip\\Clips : elle sera convertie en MP4, puis importe ce MP4." : "Fichier abîmé ou format non géré : essaie un autre MP3 ou WAV."}`;
 async function importPaths(paths: string[]) {
-  let n = 0; for (const p of paths) { if (await addToLib(p)) n++; }
+  const bad: Lib[] = []; let n = 0; for (const p of paths) { if (await addToLib(p, bad)) n++; }
   if (!n) return ctx.toast("Format non pris en charge (MP4, MOV, WebM, MP3, WAV…).");
-  ctx.toast(`${n} fichier(s) importé(s) dans la médiathèque`); if (tab === "media") renderPanel();
+  ctx.toast(bad.length ? badMsg(bad) : `${n} fichier(s) importé(s) dans la médiathèque`); if (tab === "media") renderPanel();
 }
 async function importDialog() {
   const p = await open({ multiple: true, filters: [{ name: "Médias", extensions: [...VEXT, ...AEXT] }] });
@@ -2674,7 +2683,7 @@ export const transKnown = (k: string) => TRANS.some(t => t[0] === k);
 export async function pickMusicFile(toast: (m: string) => void): Promise<PMusic | null> {
   const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
   if (typeof p !== "string") return null;
-  const d = await probeDur(p, "audio");
+  const d = (await probeMedia(p, "audio")).dur;
   if (!d) { toast("Ce fichier audio est illisible."); return null; }
   return { path: p, name: p.split(/[\\/]/).pop() ?? p, dur: d, vol: 0.5 };
 }
@@ -3045,7 +3054,7 @@ function panelAudio(pn: HTMLElement) {
   $("#aadd").onclick = async () => {
     const p = await open({ multiple: false, filters: [{ name: "Audio", extensions: AEXT }] });
     const path = Array.isArray(p) ? p[0] : p; if (!path || typeof path !== "string") return;
-    const l = await addToLib(path); if (l && l.kind === "audio") { addAudioFrom(l); panelAudio(pn); }
+    const bad: Lib[] = [], l = await addToLib(path, bad); if (bad.length) ctx.toast(badMsg(bad)); if (l && l.kind === "audio") { addAudioFrom(l); panelAudio(pn); }
   };
   const l = pn.querySelector<HTMLElement>("#alist")!;
   l.innerHTML = auds.map((a, i) => `<div class="au${selItem && selItem.k === "aud" && selItem.i === i ? " on" : ""}" data-i="${i}"><b title="${esc(a.path)}">${esc(a.name)}</b>

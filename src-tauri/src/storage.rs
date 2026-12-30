@@ -31,7 +31,7 @@ pub fn human(bytes: u64) -> String {
 }
 
 #[derive(Serialize, Default, Debug, PartialEq)]
-pub struct Usage { pub games: u64, pub clips: u64, pub shorts: u64, pub shares: u64, pub other: u64, pub free: Option<u64>, pub total: Option<u64> }
+pub struct Usage { pub games: u64, pub clips: u64, pub shorts: u64, pub shares: u64, /** Videos d'origine gardees apres une conversion en MP4. */ pub originals: u64, pub other: u64, pub free: Option<u64>, pub total: Option<u64> }
 
 fn dir_size(p: &Path, depth: u8) -> u64 {
     std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| match e.metadata() {
@@ -48,7 +48,7 @@ pub fn usage(dir: &Path) -> Usage {
         let name = e.file_name().to_string_lossy().into_owned();
         if m.is_dir() {
             let s = dir_size(&e.path(), 4);
-            match name.as_str() { "Clips" => u.clips += s, "Shorts" => u.shorts += s, "Partages" => u.shares += s, _ => u.other += s }
+            match name.as_str() { "Clips" => u.clips += s, "Shorts" => u.shorts += s, "Partages" => u.shares += s, crate::normalize::ORIGINALS => u.originals += s, _ => u.other += s }
         } else if name.starts_with("game_") { u.games += m.len(); } else { u.other += m.len(); }
     }
     if let Some((f, t)) = disk(dir) { u.free = Some(f); u.total = Some(t); }
@@ -65,7 +65,7 @@ pub fn plan_cleanup(games: &[GameLite], cap: u64) -> Vec<Victim> {
     let mut out = Vec::new();
     for g in games.iter().skip(1).rev() {
         if total <= cap { break; }
-        if g.favorite || g.size == 0 { continue; }
+        if g.favorite || g.imported || g.size == 0 { continue; }   // une video deposee par l'utilisateur n'est jamais supprimee toute seule
         total -= g.size;
         out.push(Victim { id: g.id.clone(), bytes: g.size });
     }
@@ -198,17 +198,19 @@ mod tests {
         assert_eq!(plan_cleanup(&games, 9).iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["old", "c"]);
         // meme une limite minuscule garde la derniere partie et les favoris
         assert_eq!(plan_cleanup(&games, 0).len(), 2);
+        let mut mine = games.clone(); mine[4].imported = true;
+        assert!(plan_cleanup(&mine, 0).iter().all(|v| v.id != "old"));
         assert_eq!(plan_cleanup(&[], 0), vec![]);
     }
     #[test]
     fn occupation_par_categorie() {
         let d = std::env::temp_dir().join(format!("lolclip_use_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        for (f, n) in [("game_1.mp4", 10), ("game_1.json", 2), ("settings.cfg", 3), ("Clips/a.mp4", 5), ("Shorts/s.mp4", 7), ("Partages/p.mp4", 11), ("Projets/versions/x/1.json", 13)] {
+        for (f, n) in [("game_1.mp4", 10), ("game_1.json", 2), ("settings.cfg", 3), ("Clips/a.mp4", 5), ("Shorts/s.mp4", 7), ("Partages/p.mp4", 11), ("originals/o.mkv", 17), ("Projets/versions/x/1.json", 13)] {
             let p = d.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, vec![0u8; n]).unwrap();
         }
         let u = usage(&d);
-        assert_eq!((u.games, u.clips, u.shorts, u.shares, u.other), (12, 5, 7, 11, 16));
+        assert_eq!((u.games, u.clips, u.shorts, u.shares, u.originals, u.other), (12, 5, 7, 11, 17, 16));
         assert_eq!(clear_mp4(&d.join("Partages")), 11);
         assert_eq!(usage(&d).shares, 0);
         let _ = std::fs::remove_dir_all(&d);

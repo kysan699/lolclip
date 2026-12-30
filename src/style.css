@@ -1242,3 +1242,42 @@ pre.log { max-height: 240px; overflow: auto; margin-top: 8px; padding: 10px; bor
 :root[data-theme=light] :is(.pgn, .pgr) .btn.pri { --gold: var(--gold3); }
 :root[data-contrast=high] :is(.pgn, .pgr, .pgr-l, .pgn-t, .pgr-n, .pgi, .pgr-b) { border-width: 2px; }
 .pgn [hidden], .pgr [hidden] { display: none; }
+
+/* ================= replays en MP4 : bandeau de conversion (#m4) et echec de lecture (#verr) =================
+   Discret : une ligne par fichier, aucune place prise quand #m4 est vide. Rien n'est anime : le bandeau est redessine a chaque etape. */
+.m4 { container: m4 / inline-size; margin: 0 0 var(--sp4); border: 1px solid var(--line); border-radius: var(--r-m); background: var(--panel); overflow: hidden; }
+.sub + #m4 > .m4 { margin-top: calc(-1 * var(--sp2)); }
+.m4-i { --c: var(--mu); --i: ""; position: relative; display: flex; align-items: center; gap: var(--sp2); min-height: 40px; padding: 5px 8px 5px 10px; }
+.m4-i + .m4-i { border-top: 1px solid var(--line); }
+.m4-i[data-s=conversion] { --c: var(--hex); } .m4-i[data-s=pret] { --c: var(--ok); --i: "✓"; } .m4-i[data-s=erreur] { --c: var(--bad); --i: "!"; }
+/* badge : texte + forme propre a chaque etat (rond vide pointille, demi-disque, coche, carre « ! ») */
+.m4-b { flex: none; display: inline-flex; align-items: center; gap: 6px; min-width: 96px; color: color-mix(in srgb, var(--c) 70%, var(--tx)); font-size: var(--fs-xs); font-style: normal; font-weight: 600; line-height: 1.4; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.m4-b::before { content: var(--i) / ""; flex: none; width: 14px; height: 14px; display: grid; place-items: center; border: 1.5px solid var(--c); border-radius: 50%; font: 700 10px/1 "Segoe UI", system-ui, sans-serif; }
+.m4-i[data-s=attente] .m4-b::before { border-style: dashed; }
+.m4-i[data-s=conversion] .m4-b::before { background: linear-gradient(90deg, var(--c) 50%, transparent 50%); }
+.m4-i[data-s=erreur] .m4-b::before { border-radius: 3px; }
+.m4-n { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 2px var(--sp3); }
+.m4-n b { flex: 0 1 auto; min-width: 0; max-width: 45%; font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m4-n small { flex: 1 1 0; min-width: 0; color: var(--mu); font-size: var(--fs-s); line-height: 1.4; overflow-wrap: anywhere; } .m4-n small:empty { display: none; }
+.m4-i[data-s=erreur] .m4-n small { color: var(--tx2); }
+.m4 .btn { flex: none; white-space: nowrap; }
+.m4 .btn:focus-visible, .verr .btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; box-shadow: none; }
+.m4-p { position: absolute; inset: auto 0 0; height: 2px; background: color-mix(in srgb, var(--tx) 12%, transparent); pointer-events: none; }
+.m4-p > i { display: block; height: 100%; background: var(--c); }
+.m4-more { display: block; padding: 5px 12px; border-top: 1px solid var(--line); color: var(--mu); font-size: var(--fs-s); }
+/* etroit : le texte d'erreur passe sous le nom, sur toute la largeur */
+@container m4 (max-width: 760px) { .m4-i[data-s=erreur] .m4-n { flex-direction: column; align-items: stretch; } .m4-i[data-s=erreur] .m4-n b { max-width: 100%; } .m4-i[data-s=erreur] .m4-n small { flex: none; } }
+:root[data-theme=light] .m4-b { color: color-mix(in srgb, var(--c) 45%, var(--tx)); } :root[data-theme=light] .m4-b::before { border-color: currentColor; }
+:root[data-contrast=high] .m4 { border-width: 2px; } :root[data-contrast=high] .m4-p { height: 4px; }
+@media (forced-colors: active) { .m4-p > i { background: Highlight; } }
+
+/* echec de lecture : toujours sur fond sombre (la video), donc couleurs sombres quel que soit le theme ; deux colonnes egales, les boutons se touchent au centre */
+.verr { --tx:#e8edf7; --tx2:#c3cce0; --mu:#a3aec3; --bad:#fb7185; --hover:#12203a; --bg:#050a14; --line:#3a4d70; --edge: rgba(200,170,110,.5); --sheen: rgba(255,255,255,.035); --gold:#c8aa6e;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 260px)); align-content: safe center; justify-content: center; gap: var(--sp2) 10px; overflow: auto; color: var(--tx2); }
+.verr > * { grid-column: 1 / -1; justify-self: center; min-width: 0; } .verr span, .verr small { max-width: 460px; overflow-wrap: anywhere; line-height: 1.5; }
+.verr small { color: var(--mu); font-size: var(--fs-s); } .verr small:empty, .verr span:empty { display: none; }
+.verr > .btn { min-width: min(148px, 100%); min-height: 36px; margin-top: var(--sp2); }
+#vretry { grid-column: 1; justify-self: end; } #vfix { grid-column: 2; justify-self: start; color: var(--tx); }
+/* un seul bouton visible : centre */
+#vretry:last-child, #vretry:has(+ #vfix[hidden]), #vretry[hidden] + #vfix { grid-column: 1 / -1; justify-self: center; } .verr > [hidden] { display: none; }
+:root[data-contrast=high] .verr { --tx2:#fff; --mu:#d3d9e6; --line:#8b93a5; background: #000; }

@@ -33,6 +33,8 @@ static STOP: AtomicBool = AtomicBool::new(false);
 fn current() -> MutexGuard<'static, RecState> { STATE.lock().unwrap_or_else(|e| e.into_inner()) }
 #[tauri::command]
 pub fn rec_state() -> RecState { current().clone() }
+/// Enregistrement ou finalisation en cours : pas de travail lourd pendant ce temps.
+pub fn busy() -> bool { BUSY.load(Ordering::SeqCst) }
 pub fn request_stop() { STOP.store(true, Ordering::SeqCst); }
 fn stopping() -> bool { STOP.load(Ordering::SeqCst) }
 /// Attend la fin d'un enregistrement (bornee : on ne bloque jamais la fermeture indefiniment).
