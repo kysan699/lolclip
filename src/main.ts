@@ -1,7 +1,7 @@
 import { confirmDialog, contextMenu, inlineRename } from "./dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, fxDefaults, transKnown, pickMusicFile, EdGame } from "./editor";
+import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, prepareExport, fxDefaults, transKnown, pickMusicFile, EdGame } from "./editor";
 import { targetOf, type Target } from "./montage";
 import { CAP_KEY, CAP_LABEL, clock, elapsedMs, IDLE, loadCap, validExe, type AppSrc, type CapState, type Sources } from "./capture";
 import { leaveRecordPage, renderRecordPage, type RecordHost } from "./recordpage";
@@ -13,8 +13,10 @@ import { onSettled, tagsHtml, takeMontages } from "./highlightflow";
 import { pageChanged } from "./motion";
 import { bumpVideo, movePaths, mp4Html, newlyFailed, newlyReady, VIDEO_EXT, videoUrl, type Mp4Item } from "./mp4";
 import { chosenPreset, choosePreset, listPresets, getPreset } from "./presetstore";
-import { autoAssemble, Cancelled, type Deps, type MediaInfo } from "./autoassemble";
-import { addItem, patchItem, queueItems } from "./renderqueue";
+import { autoAssemble, Cancelled, type Deps, type MediaInfo, type MontagePlan } from "./autoassemble";
+import { addItem, patchItem, queueItems, setInGame, type MontageSource } from "./renderqueue";
+import { applyPar } from "./batch";
+import { exportReady, openBatch, type BatchHost, type Pick } from "./batchui";
 import { emptyData, loadData, readScreen } from "./screen";
 import { renderPresetsPage, leavePresetsPage, type PresetsHost, type Source } from "./presetspage";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -136,7 +138,7 @@ function paintRec() {
   $("#rect").textContent = recState.recording && hl.phase !== "idle" ? stateText(hl) : recState.recording ? `Enregistrement en cours · ${fmt(Date.now() / 1000 - (recState.since || Date.now() / 1000))}` : auto ? (settings.highlight?.on ? "Moments auto activés" : "Enregistrement auto activé") : "Enregistrement auto coupé";
 }
 function setRec(st: { recording: boolean; since: number }) {
-  recState = st; clearInterval(recTimer);
+  recState = st; clearInterval(recTimer); setInGame(st.recording);
   if (st.recording) recTimer = window.setInterval(paintRec, 1000);
   paintRec();
 }
@@ -1034,7 +1036,7 @@ async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: s
       go("editor");
       openEditor(data, { toast, back: () => go("editor"), changed: () => { refresh(); } }, 0, null, { preset: plan.preset, export: exp, plan, itemId: it.id });
     };
-    patchItem(it.id, { status: "pret", pct: null, text: plan.notes.join(" · "), open: () => openPlan(false) });
+    patchItem(it.id, { status: "pret", pct: null, text: plan.notes.join(" · "), open: () => openPlan(false), source: { game: data, plan } });
     if (quiet) return;   // lot prepare en arriere-plan : chacun attend dans la file
     if (here === visit && !isEditorOpen() && !document.querySelector("#page :is(.pedit, .pgn)")) openPlan(exportAfter);   // jamais par-dessus un preset en cours d'edition
     else notify(`Montage prêt : ${name}`, { level: "ok", acts: [{ label: "Ouvrir", run: () => openPlan(exportAfter) }] });
@@ -1045,6 +1047,37 @@ async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: s
 }
 const autoClip = (c: { path: string; name: string }, presetId = chosenPreset().id, exp = true) => launchAuto(stem(c.name), () => clipData(c), presetId, exp);
 const autoGame = (g: Game, presetId = chosenPreset().id, exp = true) => launchAuto(gname(g), () => fullGame(g), presetId, exp);
+/* ---- Export groupe (batch.ts, batchui.ts) ---- */
+let batchPage: Page = "editor";
+const batchHost: BatchHost = {
+  enter: () => { if (isEditorOpen() || preparing) return false; preparing = true; batchPage = page; if (cur) leaveReplay(); visit++; return true; },   // visit : un montage pret ne s'ouvre pas pendant ce temps
+  leave: () => { preparing = false; go(batchPage); },
+  play: path => presetsHost.play(path), reveal: path => presetsHost.reveal(path), changed: () => void refresh(),
+  picks: async () => {
+    const [srcs, saved] = await Promise.all([presetsHost.sources(), invoke<{ video: string; id: string; name: string; kind: string; at: number }[]>("snap_all").catch(() => null)]), out: Pick[] = [];
+    for (const i of queueItems()) if (i.source && ["pret", "annule", "erreur"].includes(i.status)) {
+      const { game, plan } = i.source as MontageSource & { game: EdGame; plan: MontagePlan };
+      out.push({ key: "q:" + i.id, group: "pret", label: i.label, sub: `${i.preset} · ${plan.state.segs.length} séquence${plural(plan.state.segs.length)}`,
+        entry: () => ({ key: "q:" + i.id, label: i.label, preset: i.preset, name: `${i.label} - ${i.preset}`, itemId: i.id, prepare: o => prepareExport({ game, plan, ...o }) }) });
+    }
+    for (const x of saved ?? []) {
+      const same = (p: string) => p.toLowerCase() === x.video.toLowerCase(), g = games.find(y => same(y.video)), c = clips.find(y => same(y.path)), name = g ? gname(g) : c ? stem(c.name) : ""; if (!name) continue;
+      const auto = x.kind === "auto" ? "Dernière sauvegarde auto" : x.name;
+      out.push({ key: `s:${x.video}|${x.id}`, group: "version", label: name, sub: `${auto} · ${new Date(x.at).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}`,
+        entry: () => ({ key: `s:${x.video}|${x.id}`, label: name, preset: auto, name: `${name} - ${x.kind === "auto" ? "montage" : x.name}`,
+          prepare: async o => prepareExport({ game: g ? await fullGame(g) : await clipData(c!), json: await invoke<string>("snap_load", { video: x.video, id: x.id }), ...o }) }) });
+    }
+    for (const x of srcs) out.push({ key: x.key, group: "video", label: x.label, sub: x.sub, needsPreset: true, entry: id => {
+      const p = getPreset(id) ?? chosenPreset(), k = x.key.slice(2);
+      return { key: `${x.key}|${p.id}`, label: x.label, preset: p.name, name: `${x.label} - ${p.name}`, prepare: async o => {
+        const c = clips.find(y => y.path === k), g = games.find(y => y.id === k); if (!c && !g) throw new Error("Cette vidéo n'existe plus");
+        const game = c ? await clipData(c) : await fullGame(g!), plan = await autoAssemble(game, p.id, autoDeps, o);
+        return prepareExport({ game: { ...game, video: plan.video ?? game.video }, plan, ...o });
+      } };
+    } });
+    return out;
+  },
+};
 /** Ce que l'onglet Presets demande a l'application. */
 const presetsHost: PresetsHost = {
   toast: (m, l) => toast(m, undefined, l), pickMusic: () => pickMusicFile(m => toast(m)),
@@ -1060,6 +1093,7 @@ const presetsHost: PresetsHost = {
     if (s.kind === "clip" && c) void autoClip(c, id, exp); else if (s.kind === "game" && g) void autoGame(g, id, exp);
     else if (s.kind === "file") void montageFromFiles([k], id, exp); else toast("Cette vidéo n'existe plus.", undefined, "warn");
   },
+  batch: ready => { if (ready) void exportReady(batchHost); else openBatch(batchHost); },
   play: path => playClip({ path, name: fileName(path), created: 0, size: 0, short: true }, false, queueItems().find(x => x.path === path)?.open),
   reveal: path => void invoke("reveal", { path }),
   moments: async s => {
@@ -1095,13 +1129,13 @@ function onCap(s: CapState) {
   holdSounds(on && loadCap(lsGet(CAP_KEY)).audio.some(a => a.kind === "system"));
 }
 function paintMute() { const b = $("#mutebtn"), off = soundPrefs().mute; b.setAttribute("aria-pressed", String(off)); b.innerHTML = `${off ? ICON.mute : ICON.sound}${off ? "Sons coupés" : "Sons"}`; b.title = off ? "Réactiver les sons de l'application" : "Couper tous les sons de l'application"; }
-let importing = false;
+let importing = false, preparing = false;   // preparing : l'export groupe utilise l'editeur
 /** Videos deposees ou choisies : deja dans la bibliotheque, elles sont montees directement ; sinon elles y sont copiees d'abord. */
 async function montageFromFiles(paths: string[], presetId = chosenPreset().id, exp = true) {
   const videos = paths.filter(p => VIDEO_EXT.includes((p.split(".").pop() ?? "").toLowerCase()));
   if (!videos.length) return toast("Dépose une vidéo (MP4, MKV, MOV, WebM, AVI…).", undefined, "warn");
   if (videos.length > 1) toast("Une vidéo à la fois : seule la première est montée.", undefined, "info");
-  if (importing) return;
+  if (importing || preparing) return;
   const p = videos[0], same = (x: string) => x.toLowerCase() === p.toLowerCase();
   importing = true;
   try {
@@ -1129,7 +1163,7 @@ function bindDrop() {
         ov.querySelector("small")!.textContent = ed ? "Sons et vidéos pour ce montage" : `Preset « ${chosenPreset().name} »`;
         ov.hidden = false;
       } else if (d.type === "leave") ov.hidden = true;
-      else if (d.type === "drop") { ov.hidden = true; if (isEditorOpen()) void editorImport(d.paths); else void montageFromFiles(d.paths); }
+      else if (d.type === "drop") { ov.hidden = true; if (preparing) return; if (isEditorOpen()) void editorImport(d.paths); else void montageFromFiles(d.paths); }
     }).catch(() => { /* glisser-deposer indisponible */ });
   } catch { /* hors de l'application */ }
 }
@@ -1241,6 +1275,7 @@ async function renderEditorHome() {
     <section class="oneshot" aria-label="Montage auto">
       <div class="os-t"><b>⚡ Montage auto</b><small>Dépose une vidéo n'importe où dans la fenêtre : ton preset est appliqué et le short est exporté.</small></div>
       <label class="os-p">Preset <select id="osp">${listPresets().map(p => `<option value="${esc(p.id)}"${p.id === one ? " selected" : ""}>${p.isFavorite ? "★ " : ""}${esc(p.ico)} ${esc(p.name)}</option>`).join("")}</select></label>
+      <button class="btn" id="osb" title="Choisir plusieurs montages et les exporter en une fois">Exporter plusieurs vidéos…</button>
       <button class="btn pri" id="osf">Choisir une vidéo…</button>
     </section>
     ${src.length + games.length > 6 ? `<div class="lbar" role="search"><input type="search" id="eq" placeholder="Filtrer les vidéos…" aria-label="Filtrer les vidéos"></div>` : ""}
@@ -1262,6 +1297,7 @@ async function renderEditorHome() {
       </div>`).join("")}</div>` : `<p class="hint">Aucune partie enregistrée pour l'instant.</p>`}`;
   fixImgs(pg);
   pg.querySelector<HTMLSelectElement>("#osp")!.onchange = e => choosePreset((e.target as HTMLSelectElement).value);
+  pg.querySelector<HTMLElement>("#osb")!.onclick = () => openBatch(batchHost);
   pg.querySelector<HTMLElement>("#osf")!.onclick = async () => { const p = await open({ multiple: false, filters: [{ name: "Vidéos", extensions: VIDEO_EXT }] }); if (typeof p === "string") void montageFromFiles([p]); };
   const eq = pg.querySelector<HTMLInputElement>("#eq");
   if (eq) eq.oninput = () => pg.querySelectorAll<HTMLElement>(".row").forEach(r => (r.hidden = !matches(eq.value, r.textContent ?? "")));
@@ -1603,7 +1639,7 @@ auto = autoOn; settings = { ...settings, ...cfg };
 [games, clips] = await lists;
 go(page);
 void invoke<Mp4Item[] | null>("mp4_state").then(l => { if (l?.length && !mp4.length) { mp4 = l; moveMedia(l); paintMp4(); } }).catch(() => { /* hors de l'application */ });
-bindDrop();
+bindDrop(); void applyPar();
 void recover(); void takeMontages(hlHost);
 void invoke<boolean>("kb_azerty").then(a => { azertyKb = !!a; if (azertyKb && page === "settings" && !cur) renderSettings(); }).catch(() => { /* hors de l'application */ });
 void invoke<{ recording: boolean; since: number } | null>("rec_state").then(st => { if (st) setRec(st); }).catch(() => {});

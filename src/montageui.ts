@@ -1,8 +1,11 @@
 /* Panneau « Presets » de l'editeur : liste (un clic = montage automatique), edition d'une recette, capture du style actuel, import / export.
    Le formulaire sert aussi a l'onglet « Presets » (openPresetForm). Aucune logique de montage ici (voir montage.ts) et aucune ecriture directe
    (voir presetstore.ts) : ce module ne manipule que le DOM de son panneau. */
-import { autoName, blankPreset, defaultAuto, FALLBACKS, fromType, getAuto, loadPresets, LOOKS, sanitizePreset, RULE_BOUNDS, shareable, TARGETS, TYPES, uniqueName, FX_TARGETS, type AutoRecipe, type FxRule, type MontagePreset, type PFrame, type PMusic, type POverlay, type Target } from "./montage";
+import { autoName, blankPreset, defaultAuto, FALLBACKS, fromType, getAuto, loadPresets, LOOKS, sanitizePreset, RULE_BOUNDS, TARGETS, TYPES, uniqueName, FX_TARGETS, type AutoRecipe, type FxRule, type MontagePreset, type PFrame, type PMusic, type POverlay, type Target } from "./montage";
 import { choosePreset, chosenPreset, createPreset, deletePreset, duplicatePreset, isBuiltin, listPresets, savePreset, setFavorite, setOpenPreset } from "./presetstore";
+import { decodePreset, encodePreset, findClash, MAX_CODE, type Clash } from "./presetcode";
+import { describeRules, validateDraft, type Catalog } from "./promptpreset";
+import { openSheet } from "./dialog";
 
 export interface MHost {
   /** Applique le preset au montage en cours (annulable d'un Ctrl+Z). Absent hors de l'editeur (onglet Presets). */ apply?(p: MontagePreset): void;
@@ -12,6 +15,7 @@ export interface MHost {
   /** Cadrage et style d'overlay actuels (absents hors de l'editeur), et choix d'une musique sur le PC (null = annule). */
   frame?(): PFrame; overlay?(): POverlay; pickMusic(): Promise<PMusic | null>;
   /** La liste des presets a change (menu du haut, palette de commandes). */ changed(): void;
+  /** Effets et transitions connus de cette version (import d'un code). */ cat: Catalog;
   /** Reaffiche le panneau (apres une action asynchrone). */ redraw(): void;
 }
 
@@ -31,7 +35,7 @@ const anchored = (r: FxRule) => TARGETS.some(t => t[0] === r.on);
 const calSet = (r: FxRule) => CAL.some(([k]) => r[k] !== undefined) || r.fallbackPolicy === "start";
 const calOpen = new WeakSet<FxRule>();   // volets « Calage » ouverts, gardes quand le formulaire est reaffiche
 
-let view: "list" | "pick" | "edit" = "list", draft: MontagePreset | null = null, isNew = false, importOpen = false;
+let view: "list" | "pick" | "edit" = "list", draft: MontagePreset | null = null, isNew = false;
 /** Previent la page quand le formulaire se ferme (preset enregistre, ou null si annule). Null dans l'editeur : retour a la liste du panneau. */
 let onClose: ((saved: MontagePreset | null) => void) | null = null;
 
@@ -65,17 +69,65 @@ export const fxNamer = (list: [string, string][]) => (k: string) => list.find(f 
 /* ---------- actions partagees avec l'onglet « Presets » ---------- */
 /** Pourquoi une ecriture a ete refusee (`adding` : elle ajoutait un preset). 40 = limite de presetstore.ts. */
 export const refused = (adding: boolean) => adding && loadPresets().length >= 40 ? "Limite de 40 presets atteinte : supprimes-en un, puis réessaie." : "Enregistrement impossible : l'espace de stockage est plein.";
-/** Copie la recette (texte) dans le presse-papiers. */
-export function copyPreset(p: MontagePreset, toast: (m: string) => void) {
-  const { isFavorite: _f, ...c } = shareable(p), ko = () => toast("Copie impossible");
-  if (!navigator.clipboard) return ko();
-  void navigator.clipboard.writeText(JSON.stringify(c)).then(() => toast("Preset copié : colle-le dans un message pour le partager"), ko);
+/** Fenetre « Partager » : le code est copie des l'ouverture ; l'etoile n'en fait partie que si on le demande. */
+export function shareDialog(p: MontagePreset, toast: (m: string) => void) {
+  const s = openSheet({ title: "Partager ce preset", cls: "pcode", body: `<p><b>${esc(p.ico)} ${esc(p.name)}</b></p>
+    <textarea class="pc-t" id="pccode" rows="4" readonly spellcheck="false" aria-label="Code du preset"></textarea>
+    <p class="pc-s" role="status" aria-live="polite"></p>
+    ${p.isFavorite ? `<label class="dchk"><input type="checkbox" id="pcfav"><span>Inclure mon étoile ★ (favori)</span></label>` : ""}
+    <p class="hint">Le code contient la recette, le nom et la description.${p.music ? " Ta musique n'est pas incluse." : ""} Ton ami le colle dans Presets → « Importer un code ».</p>
+    <div class="dact"><button class="btn" data-x>Fermer</button><button class="btn pri" id="pccopy">Copier le code</button></div>` });
+  const out = s.$<HTMLTextAreaElement>("#pccode")!, st = s.$(".pc-s")!, fav = s.$<HTMLInputElement>("#pcfav"); let turn = 0;
+  const run = async () => {
+    const t = ++turn; let code = "";
+    try { code = await encodePreset(p, { favorite: !!fav?.checked }); } catch (e) { console.error(e); }
+    if (t !== turn) return;
+    out.value = code; st.dataset.l = "err";
+    if (!code) { st.textContent = "Code impossible à créer."; return; }
+    if (code.length > MAX_CODE) { st.textContent = "Ce preset est trop long pour être partagé : raccourcis sa description."; return; }
+    try { await navigator.clipboard.writeText(code); if (t === turn) { st.dataset.l = "ok"; st.textContent = `Code copié (${code.length} caractères)`; toast("Code du preset copié"); } }
+    catch { if (t === turn) { st.textContent = "Copie refusée : le code est sélectionné, fais Ctrl+C."; out.focus(); out.select(); } }
+  };
+  s.$("#pccopy")!.onclick = () => void run(); s.$("[data-x]")!.onclick = s.close; if (fav) fav.onchange = () => void run();
+  s.$("#pccopy")!.focus(); void run();
 }
-/** Ajoute un preset colle. Null si refuse : le message est deja affiche et la saisie doit rester. */
-export function importPreset(text: string, toast: (m: string) => void): MontagePreset | null {
-  let raw: MontagePreset | null = null; try { raw = sanitizePreset(JSON.parse(text)); } catch { raw = null; }
-  if (!raw) { toast("Texte non reconnu : copie un preset depuis LoL Clip (bouton « Copier »)"); return null; }
-  const p = createPreset(raw); toast(p ? `Preset « ${p.name} » importé` : refused(true)); return p;
+/** Fenetre « Importer un code » : lecture a chaque frappe, apercu, puis choix si le preset existe deja. Rien n'est enregistre avant le bouton. `done` recoit le preset a montrer. */
+export function importDialog(h: { toast(m: string): void; fxList(): [string, string][]; cat: Catalog }, done: (p: MontagePreset) => void) {
+  const s = openSheet({ title: "Importer un code", cls: "pcode", body: `<textarea class="pc-t" id="ptxt" rows="3" placeholder="LCP1!…" aria-label="Code du preset" aria-describedby="pcmsg" spellcheck="false"></textarea>
+    <p class="pc-s" id="pcmsg" role="status" aria-live="polite">Colle ici un code reçu d'un ami.</p><div id="pcview"></div>
+    <div class="dact"><button class="btn" id="pino">Annuler</button><button class="btn pri" id="piok" disabled>Importer</button></div>` });
+  const txt = s.$<HTMLTextAreaElement>("#ptxt")!, msg = s.$("#pcmsg")!, view = s.$("#pcview")!, ok = s.$<HTMLButtonElement>("#piok")!;
+  let turn = 0, got: { p: MontagePreset; clash: Clash } | null = null;
+  const how = () => view.querySelector<HTMLInputElement>("input[name=pchow]:checked")?.value ?? "both";
+  const paint = () => { const k = how(); ok.textContent = k === "replace" ? "Remplacer" : k === "keep" ? "Garder le mien" : "Importer"; };
+  const read = async () => {
+    const t = ++turn, d = await decodePreset(txt.value); if (t !== turn) return;
+    got = null; ok.disabled = true; ok.textContent = "Importer"; view.innerHTML = ""; txt.toggleAttribute("aria-invalid", !d.ok && d.code !== "vide");
+    if (!d.ok) { msg.dataset.l = d.code === "vide" ? "" : "err"; msg.textContent = d.text; return; }
+    const v = validateDraft(d.preset, h.cat), p = v.preset; if (!p) { msg.dataset.l = "err"; msg.textContent = "Recette non valable."; return; }
+    const clash = findClash(p, listPresets()), w = clash.with, free = uniqueName(p.name, listPresets().map(x => x.name)), notes = [...d.notes, ...v.issues.map(i => i.text)];
+    got = { p, clash }; ok.disabled = false; msg.dataset.l = "ok"; msg.textContent = "Code valide. Vérifie, puis importe.";
+    const pick: [string, string][] = clash.kind === "same" ? [["keep", `Garder le mien : « ${w!.name} »`], ["both", `Ajouter une copie : « ${free} »`]]
+      : clash.kind === "name" ? [["both", `Garder les deux : le nouveau s'appellera « ${free} »`], ...(clash.canReplace ? [["replace", `Remplacer le mien (sa recette sera perdue)`] as [string, string]] : [])] : [];
+    view.innerHTML = `<div class="pc-h"><span class="mpi" aria-hidden="true">${esc(p.ico)}</span><div><b>${esc(p.name)}</b>${p.desc ? `<small>${esc(p.desc)}</small>` : ""}</div></div>
+      <div class="mpt">${summary(p, fxNamer(h.fxList())).map(x => `<span>${esc(x)}</span>`).join("")}</div>
+      ${notes.length ? `<div class="pgr-w">${notes.map(n => `<p class="pgi" data-l="warn">${esc(n)}</p>`).join("")}</div>` : ""}
+      <ul class="pgr-l">${describeRules(p, [], h.cat).map(r => `<li class="pgr-i${r.anchor ? " anchor" : ""}"><span class="pgr-ico" aria-hidden="true">${esc(r.ico)}</span><div><b>${esc(r.title)}</b>${r.detail ? `<small>${esc(r.detail)}</small>` : ""}</div></li>`).join("")}</ul>
+      ${pick.length ? `<fieldset class="pc-c"><legend>${clash.kind === "same" ? "Tu as déjà cette recette" : `Tu as déjà un preset « ${esc(w!.name)} »`}</legend>${pick.map(([k, l], i) => `<label><input type="radio" name="pchow" value="${k}"${i ? "" : " checked"}><span>${esc(l)}</span></label>`).join("")}</fieldset>` : ""}
+      <label class="dchk"><input type="checkbox" id="pcstar"${d.favorite ? " checked" : ""}><span>Ajouter à mes favoris ★</span></label>`;
+    view.querySelectorAll<HTMLInputElement>("input[name=pchow]").forEach(r => (r.onchange = paint)); paint();
+  };
+  txt.oninput = () => void read(); s.$("#pino")!.onclick = s.close;
+  ok.onclick = () => {
+    if (!got) return; const { p, clash } = got, k = how(), star = !!s.$<HTMLInputElement>("#pcstar")?.checked; let r: MontagePreset | null;
+    if (k === "keep") r = clash.with!;
+    else if (k === "replace") r = savePreset({ ...p, id: clash.with!.id, ...(clash.with!.music ? { music: clash.with!.music } : {}) });
+    else r = createPreset({ ...p, name: uniqueName(p.name, listPresets().map(x => x.name)) });
+    if (!r) { msg.dataset.l = "err"; msg.textContent = refused(k === "both"); return; }
+    if (star) setFavorite(r.id, true);
+    s.close(); h.toast(k === "keep" ? `« ${r.name} » était déjà chez toi` : k === "replace" ? `Preset « ${r.name} » remplacé` : `Preset « ${r.name} » importé`); done(r);
+  };
+  txt.focus();
 }
 /** Prepare le formulaire pour `p` : un preset integre est personnalise dans une copie. */
 function startEdit(p: MontagePreset) {
@@ -110,11 +162,10 @@ function renderList(pn: HTMLElement, h: MHost) {
       <div class="mpt">${summary(p, fxName).map(s => `<span>${esc(s)}</span>`).join("")}</div>
       <div class="edrow">${h.apply ? `<button class="btn pri s" data-a="apply" title="Applique cette recette à ton montage">⚡ Appliquer</button>` : ""}
         <button class="btn s" data-a="edit">${isBuiltin(p.id) ? "Personnaliser" : "Modifier"}</button>
-        ${isBuiltin(p.id) ? "" : `<button class="btn s" data-a="dup">Dupliquer</button><button class="btn s" data-a="share" title="Copie la recette (texte) pour l'envoyer à un ami">Copier</button><button class="btn s danger-t" data-a="del">Supprimer</button>`}</div>
+        ${isBuiltin(p.id) ? "" : `<button class="btn s" data-a="dup">Dupliquer</button><button class="btn s" data-a="share" title="Copie un code à envoyer à un ami">Copier le code</button><button class="btn s danger-t" data-a="del">Supprimer</button>`}</div>
       <label class="mpa"><input type="radio" name="mpone" data-a="one"${one === p.id ? " checked" : ""}> Preset du « Montage auto » (vidéo déposée → short)</label>
       <label class="mpa"><input type="checkbox" data-a="auto"${auto === p.id ? " checked" : ""}> Appliquer automatiquement à l'ouverture de l'éditeur</label></article>`).join("")}</div>
-    <div class="grp"><div class="edrow"><button class="btn s" id="mnew">+ Nouveau preset</button>${h.capture ? `<button class="btn s" id="mcap" title="Retient le format, les marges, les effets, les transitions, le zoom… de ton montage actuel">📸 Enregistrer mon montage actuel</button>` : ""}<button class="btn s" id="mimp">Importer…</button></div>
-      ${importOpen ? `<textarea id="mtxt" rows="5" placeholder="Colle ici le texte d'un preset copié depuis LoL Clip" spellcheck="false"></textarea><div class="edrow"><button class="btn s pri" id="mok">Importer</button><button class="btn s" id="mno">Annuler</button></div>` : ""}</div>`;
+    <div class="grp"><div class="edrow"><button class="btn s" id="mnew">+ Nouveau preset</button>${h.capture ? `<button class="btn s" id="mcap" title="Retient le format, les marges, les effets, les transitions, le zoom… de ton montage actuel">📸 Enregistrer mon montage actuel</button>` : ""}<button class="btn s" id="mimp">Importer un code…</button></div></div>`;
 
   const find = (el: Element) => list.find(p => p.id === (el.closest(".mpc") as HTMLElement).dataset.id)!;
   pn.querySelectorAll<HTMLElement>(".mpc [data-a]").forEach(b => {
@@ -130,20 +181,13 @@ function renderList(pn: HTMLElement, h: MHost) {
       } else if (a === "edit") { startEdit(p); h.redraw(); }
       else if (a === "dup") { if (!duplicatePreset(p.id)) return h.toast(refused(true)); h.changed(); h.toast("Preset dupliqué"); renderList(pn, h); }
       else if (a === "del") { if (!deletePreset(p.id)) return h.toast("Suppression impossible"); h.changed(); h.toast(`Preset « ${p.name} » supprimé`); renderList(pn, h); }
-      else if (a === "share") copyPreset(p, h.toast);
+      else if (a === "share") shareDialog(p, h.toast);
     };
   });
   pn.querySelector<HTMLElement>("#mnew")!.onclick = () => { view = "pick"; h.redraw(); };
   const cap = h.capture, capBtn = pn.querySelector<HTMLElement>("#mcap");
   if (cap && capBtn) capBtn.onclick = () => { draft = cap("Mon style"); draft.desc = "Capturé depuis mon montage."; draft.autoName = true; draft.name = autoName(draft); isNew = true; view = "edit"; h.toast("Style capturé : vérifie les réglages puis enregistre"); h.redraw(); };
-  pn.querySelector<HTMLElement>("#mimp")!.onclick = () => { importOpen = !importOpen; renderList(pn, h); };
-  if (importOpen) {
-    pn.querySelector<HTMLElement>("#mno")!.onclick = () => { importOpen = false; renderList(pn, h); };
-    pn.querySelector<HTMLElement>("#mok")!.onclick = () => {
-      if (!importPreset(pn.querySelector<HTMLTextAreaElement>("#mtxt")!.value, h.toast)) return;
-      importOpen = false; h.changed(); renderList(pn, h);
-    };
-  }
+  pn.querySelector<HTMLElement>("#mimp")!.onclick = () => importDialog(h, () => { h.changed(); if (pn.isConnected && view === "list") renderList(pn, h); });
 }
 
 /** Etape 1 de la creation : choisir un type de montage (point de depart + base du nom). */
@@ -295,4 +339,4 @@ export function panelMontage(pn: HTMLElement, h: MHost) {
   if (view === "edit" && draft) renderEdit(pn, h); else if (view === "pick") renderPick(pn, h); else { view = "list"; renderList(pn, h); }
 }
 /** Retour a la liste (ouverture de l'editeur, changement de partie). */
-export function resetMontageUi() { view = "list"; draft = null; importOpen = false; onClose = null; }
+export function resetMontageUi() { view = "list"; draft = null; onClose = null; }

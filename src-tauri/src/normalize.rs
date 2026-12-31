@@ -10,7 +10,7 @@ use crate::{applog, ffmpeg, fsutil::{checked_in, clean_stem, io_msg, unique_path
 
 pub const VIDEO_EXT: [&str; 14] = ["mp4", "mov", "webm", "mkv", "m4v", "avi", "flv", "ts", "m2ts", "mts", "wmv", "mpg", "mpeg", "3gp"];
 pub const ORIGINALS: &str = "originals";
-const PART: &str = "mp4part";   // fichier de travail : invisible dans la bibliotheque
+pub const PART: &str = "mp4part";   // fichier de travail : invisible dans la bibliotheque
 const REGISTRY: &str = "conversion.json";
 
 pub fn ext(p: &Path) -> String { p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase() }
@@ -130,6 +130,17 @@ async fn verify(out: &Path, src: &Probe) -> Result<Probe, Fail> {
     if decide(&o, "mp4") == Plan::Ready && same && o.audio.is_some() == src.audio.is_some() && decodes(out, o.duration).await { Ok(o) } else { Err(bad()) }
 }
 
+/// Controle rapide d'une video exportee : MP4 H.264 + AAC complet, bonne duree, images du debut et de la fin decodables.
+/// ffmpeg introuvable ou occupe : pas de verdict, l'export est garde.
+pub async fn check_export(out: &Path, total: f64) -> Result<(), String> {
+    let p = match probe(out).await { Ok(Some(p)) => p, Ok(None) => return Err("La vidéo exportée est illisible : réessaie".into()), Err(_) => return Ok(()) };
+    if decide(&p, "mp4") != Plan::Ready || (p.duration - total).abs() > (total * 0.02).max(1.0) || !decodes(out, p.duration).await {
+        applog::line(&format!("export refusé au contrôle : {p:?}, attendu {total:.1} s"));
+        return Err("La vidéo exportée n'a pas passé la vérification : réessaie".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum Made { /** Deja conforme : rien n'a ete ecrit. */ Ready(Probe), /** `out` contient le MP4 verifie. */ Written { info: Probe, partial: bool } }
 
@@ -224,7 +235,7 @@ fn resume(dir: &Path) {
             let _ = if s.tmp.exists() { std::fs::rename(&s.tmp, &s.dest) } else { std::fs::rename(&s.keep, &s.src) };
         }
     }
-    for d in [dir.to_path_buf(), dir.join("Clips")] {
+    for d in [dir.to_path_buf(), dir.join("Clips"), dir.join("Shorts")] {   // Shorts : export interrompu
         for e in std::fs::read_dir(d).into_iter().flatten().flatten() { if ext(&e.path()) == PART { let _ = std::fs::remove_file(e.path()); } }
     }
 }

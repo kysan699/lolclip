@@ -195,7 +195,7 @@ PRESETS DE MONTAGE (onglet « ⚡ Presets » de l'editeur, bouton « ⚡ Presets
   les kills / multikills / debut / fin, transitions, overlay d'actions, titre automatique ({champion} {moment} {kills}), et export ensuite si tu veux.
 - 4 presets fournis : Short kills, Multikill cinema, TikTok dynamique, Resume de partie 16:9. « Personnaliser » en cree une copie modifiable.
 - Cree le tien : « + Nouveau preset » (chaque etape s'active ou se desactive), ou monte une video a ta main puis « Enregistrer mon montage actuel » :
-  l'appli deduit la recette (marges, ralentis, effets, transitions). « Dupliquer », « Copier » / « Importer » pour partager un preset en texte.
+  l'appli deduit la recette (marges, ralentis, effets, transitions). « Dupliquer », « Copier le code » / « Importer un code » pour partager un preset.
 - Ctrl+Z annule tout le preset d'un coup ; une version « Avant preset » est gardee dans « Versions ». Re-appliquer un preset ne cree pas de doublons
   (tes propres effets et textes ne sont jamais touches). Si la piste Vidéo est verrouillée, le preset est refusé (déverrouille-la d'abord).
 - Case « Appliquer automatiquement à l'ouverture de l'éditeur » (sur la carte du preset) : il se lance tout seul sur chaque nouveau montage (jamais d'export automatique).
@@ -457,7 +457,24 @@ Reglages > Enregistrement > « Que garder de tes parties ? » > « Moments seule
 - « Montage auto » : un montage est prepare avec ton preset ; il t'attend dans la file de l'onglet Presets.
 - « Tester sans jouer » : filme ton ecran 72 s avec de faux moments, puis une victoire ou une defaite.
 
+======================================================================
+ V14 : EXPORT GROUPE + CODES DE PRESET
+======================================================================
+EXPORTER PLUSIEURS VIDEOS (Presets ou Montage > « Exporter plusieurs videos... »)
+- Coche des montages prets, des versions enregistrees (bouton « Versions » de l'editeur) ou des clips et parties a monter avec un preset.
+  Maj + clic coche toute une plage. 30 videos au maximum par lot.
+- L'application prepare les montages un par un (l'ecran est occupe pendant ce temps), puis exporte en arriere-plan.
+  Tes reglages et tes retouches ne changent pas.
+- « En meme temps » : Auto fait 2 exports a la fois si ton PC a au moins 12 coeurs logiques et 16 Go de memoire, sinon 1.
+- Pause, annulation et nouvel essai pour chaque video ou pour tout le lot. ffmpeg ne sait pas s'arreter au milieu : l'export commence
+  se termine, les suivants attendent. Le lot attend aussi pendant l'enregistrement d'une partie.
+- Chaque video est verifiee avant d'arriver dans « Shorts ». Nom : « clip - preset.mp4 », avec (2) si le nom existe deja. Rien n'est ecrase.
+- Fermer la fenetre pendant des exports la cache : ils continuent. Clique sur l'icone pres de l'horloge pour la revoir.
+CODES DE PRESET (Presets > « Copier le code » / « Importer un code... »)
+- Un code (LCP1!...) contient la recette, le nom et la description. Jamais ta musique, ni un chemin de ton PC. L'etoile : si tu le demandes.
+- A l'import : apercu, puis choix si tu as deja ce nom (garder les deux ou remplacer). Un code coupe ou abime est refuse.
+
 ENVOI SUR GITHUB
-- GitHub accepte 100 fichiers par envoi. 11 fichiers, deja dans ton depot grace aux envois precedents, ne sont plus dans le zip :
-  les 6 images (src-tauri/icons, src-tauri/assets, src/assets), index.html, vite.config.ts, src/labels.ts, src-tauri/build.rs et
-  src-tauri/capabilities. Ne les supprime pas de GitHub.
+- GitHub accepte 100 fichiers par envoi. 14 fichiers, deja dans ton depot grace aux envois precedents, ne sont plus dans le zip :
+  les 6 images (src-tauri/icons, src-tauri/assets, src/assets), index.html, vite.config.ts, src/labels.ts, src-tauri/build.rs,
+  src-tauri/capabilities et trois fichiers de src-tauri/src/lol (process.rs, events.rs, mod.rs). Ne les supprime pas de GitHub.

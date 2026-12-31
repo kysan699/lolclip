@@ -18,7 +18,7 @@ La liste exacte est dans `.claude/agents/`.
 Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 - Types : `EdGame`, `Ctx`, `AutoMontage` (`editor.ts`) ; `MState`, `MEnv`, `MEvent`, `MResult`, `FxDefLite` (`montage.ts`) ; `MHost` (`montageui.ts`)
 - Types de la recette d'automatisation : `AutoRecipe`, `Look`, `Fallback` (`montage.ts`), `PresetsHost`, `Source` (`presetspage.ts`)
-- Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache), `src/renderqueue.ts` (file d'export)
+- Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache), `src/renderqueue.ts` (file d'export, 1 ou 2 rendus), `src/batch.ts` (export groupé), `src/presetcode.ts` (code de preset `LCP1!…`)
 - Génération par texte ou voix : `src/promptpreset.ts` (phrase → brouillon, règles et mots-clés, sans IA ni clé ; `validateDraft` avant tout enregistrement), `src/voice.ts` (dictée) ; champs d'ancrage de `FxRule` (`offsetMs`, `cooldownMs`, `priority`, `fallbackPolicy`)
 - Replays en MP4 : `src-tauri/src/normalize.rs` (contrôle, conversion, archivage, registre), `src-tauri/src/import.rs`, `src/mp4.ts` (état affiché, `videoUrl`)
 - Enregistreur manuel : `src-tauri/src/capture.rs`, `src-tauri/src/recorder/` (`audio.rs` mélangeur, `sources.rs` applications/fenêtres/écrans), `src/capture.ts` (types, état)
@@ -34,6 +34,8 @@ Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 - Vidéos : une vidéo de la bibliothèque est toujours un `.mp4` (H.264 8 bits + AAC). Toute conversion passe par `normalize::make`, qui vérifie le résultat ; un MP4 conforme n'est jamais reconverti ; l'original va dans `originals/`, jamais supprimé sans l'accord de l'utilisateur.
 - Adresse de lecture d'une vidéo : `videoUrl()` (`src/mp4.ts`), jamais `convertFileSrc` directement. Avant un calcul sur une vidéo : `mp4_ensure`.
 - Moments : un clip n'est jamais effacé sans résultat connu (`fate`). Un nouveau déclencheur = une ligne dans `TRIGGERS` (Rust et TypeScript) et sa détection dans `signals`.
+- Code de preset : `BASE` (`presetcode.ts`) est figée, un code déjà partagé doit toujours se lire. Changer le format = augmenter `CODE_VERSION`. Jamais de chemin de fichier ni d'identifiant dans un code.
+- Export : une vidéo est écrite à part, vérifiée (`check_export`), puis nommée sans écraser. Préparer un lot (`prepareExport`) ne modifie ni les réglages ni les retouches de l'utilisateur.
 - Son et image : ffmpeg ne doit jamais analyser le son brut (`RAW_NOW` dans `recorder/mod.rs`), sinon le son prend du retard sur l'image.
 - Sons de clavier : seulement les touches tapées dans l'application. Jamais de lecture du clavier dans tout Windows, jamais de frappe enregistrée ni journalisée.
 - Animations : toujours désactivées si `reducedMotion()` (`src/motion.ts`).

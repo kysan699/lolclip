@@ -1,15 +1,45 @@
 //! Editeur de Shorts 9:16 : montage multi-sequences (coupes, transitions, vitesse, zoom), audio additionnel,
 //! stickers, sous-titres ASS, export FFmpeg et detection des pics audio.
 //! Aucun code ne tourne tant que l'utilisateur n'utilise pas l'editeur.
-use std::{path::{Path, PathBuf}, process::Stdio, sync::atomic::{AtomicBool, Ordering}, time::{SystemTime, UNIX_EPOCH}};
-use serde::Deserialize;
+use std::{path::{Path, PathBuf}, process::Stdio, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, MutexGuard}, time::{SystemTime, UNIX_EPOCH}};
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
-use crate::{fsutil::{checked_in, Gate}, recorder::{export_encoder, ffmpeg_cmd}, AppState};
+use crate::{fsutil::{checked_in, clean_stem, io_msg, unique_path}, normalize, recorder::{export_encoder, ffmpeg_cmd}, storage, AppState};
 
-static BUSY: AtomicBool = AtomicBool::new(false);
-static CANCEL: AtomicBool = AtomicBool::new(false);
+/// Rendus simultanes au maximum. L'interface en lance 1 ou 2 selon le PC (voir `export_slots`) ; ceci est la limite dure.
+const SLOTS: usize = 2;
+struct Running { job: String, stop: Arc<AtomicBool> }
+static RUNNING: Mutex<[Option<Running>; SLOTS]> = Mutex::new([const { None }; SLOTS]);
+fn running() -> MutexGuard<'static, [Option<Running>; SLOTS]> { RUNNING.lock().unwrap_or_else(|e| e.into_inner()) }
+/// Place occupee par un rendu, liberee automatiquement (meme si l'export est interrompu ou echoue) : jamais de rendu fantome.
+struct Slot { index: usize, stop: Arc<AtomicBool> }
+impl Slot {
+    fn take(job: &str) -> Result<Slot, String> {
+        let mut r = running();
+        if r.iter().flatten().any(|x| x.job == job) { return Err("Cet export est déjà en cours".into()); }
+        let index = r.iter().position(Option::is_none).ok_or("Un export est deja en cours")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        r[index] = Some(Running { job: job.into(), stop: stop.clone() });
+        Ok(Slot { index, stop })
+    }
+}
+impl Drop for Slot { fn drop(&mut self) { running()[self.index] = None; } }
+
+/// Exports conseilles en meme temps : 2 sur un PC confortable (12 coeurs logiques et 16 Go de RAM), sinon 1.
+fn slots_for(cores: usize, ram: u64) -> usize { if cores >= 12 && ram >= 15 * 1024 * 1024 * 1024 { SLOTS } else { 1 } }   // 16 Go installes s'affichent souvent 15,x
+#[tauri::command]
+pub fn export_slots() -> usize {
+    let mut s = sysinfo::System::new(); s.refresh_memory();
+    slots_for(std::thread::available_parallelism().map_or(1, usize::from), s.total_memory())
+}
+
+/// Vrai tant que la file d'export travaille : fermer la fenetre la cache au lieu de la detruire, sinon la file s'arreterait.
+static KEEP: AtomicBool = AtomicBool::new(false);
+#[tauri::command]
+pub fn export_busy(on: bool) { KEEP.store(on, Ordering::SeqCst); }
+pub fn keep_window() -> bool { KEEP.load(Ordering::SeqCst) }
 
 /// Au-dela, le graphe de filtres passe par un fichier : Windows limite la ligne de commande a 32 767 caracteres,
 /// et un montage qui affiche beaucoup d'actions (environ 25) la depasse : l'export echoue alors sans produire de video.
@@ -452,21 +482,38 @@ async fn fetch_icon(root: &Path, url: &str) -> Option<PathBuf> {
 
 async fn has_audio(src: &Path) -> bool { crate::ffmpeg::info(src).await.is_some_and(|t| t.contains("Audio:")) }
 
+#[derive(Serialize, Clone)]
+struct Progress { job: String, pct: f64 }
+
+/// `job` : identifiant choisi par l'interface (progression, annulation). `name` : nom du fichier ; absent : `short_<date>`.
 #[tauri::command]
-pub async fn render_vertical(app: AppHandle, state: State<'_, AppState>, spec: ShortSpec) -> Result<String, String> {
-    // verrou libere automatiquement (meme si l'export est interrompu ou echoue) : plus jamais de « export deja en cours » fantome
-    let Some(_gate) = Gate::enter(&BUSY) else { return Err("Un export est deja en cours".into()) };
-    CANCEL.store(false, Ordering::SeqCst);
-    let res = render(&app, state.dir.clone(), spec).await;
+pub async fn render_vertical(app: AppHandle, state: State<'_, AppState>, spec: ShortSpec, job: Option<String>, name: Option<String>) -> Result<String, String> {
+    let job = job.unwrap_or_default();
+    let slot = Slot::take(&job)?;
+    let say = |pct: f64| { let _ = app.emit("export-progress", Progress { job: job.clone(), pct }); };
+    let res = render(&say, state.dir.clone(), spec, &slot, name.as_deref()).await;
     // trace dans lolclip.log : la raison d'un export rate reste consultable apres la fermeture du message
     if let Err(e) = &res { crate::applog::line(&format!("export non terminé : {}", e.chars().take(600).collect::<String>())); }
     res
 }
 
+/// Annule un rendu precis, ou tous si `job` est absent.
 #[tauri::command]
-pub fn cancel_export() { CANCEL.store(true, Ordering::SeqCst); }
+pub fn cancel_export(job: Option<String>) {
+    for r in running().iter().flatten() { if job.as_ref().map_or(true, |j| *j == r.job) { r.stop.store(true, Ordering::SeqCst); } }
+}
 
-async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String, String> {
+/// Donne au fichier fini son nom definitif, sans jamais remplacer une video existante. Un seul a la fois : deux rendus ne peuvent pas choisir le meme nom.
+fn publish(part: &Path, dir: &Path, name: Option<&str>) -> Result<PathBuf, String> {
+    static NAMING: Mutex<()> = Mutex::new(());
+    let _one = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let out = unique_path(dir, &name.and_then(|n| clean_stem(n, 90)).unwrap_or_else(|| format!("short_{ts}")), "mp4");
+    std::fs::rename(part, &out).map_err(|e| io_msg(&e))?;
+    Ok(out)
+}
+
+async fn render(say: &(dyn Fn(f64) + Send + Sync), dir: PathBuf, spec: ShortSpec, slot: &Slot, name: Option<&str>) -> Result<String, String> {
     let (root, src) = checked_in(&dir, &spec.video)?;
     if !matches!((spec.out_w, spec.out_h), (1080, 1920) | (1920, 1080) | (1080, 1080) | (1080, 1350)) { return Err("Format de sortie non pris en charge".into()); }
     let (ow, oh) = (spec.out_w as f64, spec.out_h as f64);
@@ -523,7 +570,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
 
     let m = spec.audios.len();
     let oc = spec.overlays.len();
-    let tmp = std::env::temp_dir().join("lolclip_export");
+    let tmp = std::env::temp_dir().join("lolclip_export").join(slot.index.to_string());   // un dossier de travail par rendu
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let mut vl = cv.clone();
     // --- rendu couleur : une seule fois, sur la video du jeu composee ---
@@ -632,8 +679,11 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     // --- commande ---
     let out_dir = root.join("Shorts");
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let out = out_dir.join(format!("short_{ts}.mp4"));
+    // environ 14,2 Mbit/s : mieux vaut refuser tout de suite que s'arreter disque plein
+    let need = (total * 1_800_000.0) as u64 + 50_000_000;
+    if storage::free_space(&out_dir).is_some_and(|f| f < need) { return Err(format!("Pas assez de place sur le disque : il faut environ {} libres", storage::human(need))); }
+    // ecrit a part (invisible dans la bibliotheque), controle, puis nomme : une video de `Shorts` est toujours complete
+    let out = out_dir.join(format!("export_{}_{}.{}", std::process::id(), slot.index, normalize::PART));
 
     let mut cmd = ffmpeg_cmd();
     cmd.current_dir(&tmp).args(["-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats"]);
@@ -662,7 +712,7 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
     cmd.args(["-map", "[v]", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
         .args(export_encoder())
         .args(["-b:v", "14000k", "-colorspace", "bt709", "-color_primaries", "bt709",
-               "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart", "-t", &format!("{total:.3}")])
+               "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart", "-t", &format!("{total:.3}"), "-f", "mp4"])
         .arg(&out)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
@@ -678,14 +728,14 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
 
     let mut lines = BufReader::new(child.stdout.take().ok_or("sortie ffmpeg indisponible")?).lines();
     while let Ok(Some(l)) = lines.next_line().await {
-        if CANCEL.load(Ordering::SeqCst) {
+        if slot.stop.load(Ordering::SeqCst) {
             let _ = child.kill().await;
             let _ = std::fs::remove_file(&out);
             return Err("Export annule".into());
         }
         if let Some(v) = l.strip_prefix("out_time_us=").or_else(|| l.strip_prefix("out_time_ms=")) {
             if let Ok(us) = v.trim().parse::<f64>() {
-                let _ = app.emit("export-progress", (us / 1e6 / total).clamp(0.0, 1.0));
+                say((us / 1e6 / total).clamp(0.0, 0.99));   // 1 = verifie et nomme
             }
         }
     }
@@ -695,8 +745,10 @@ async fn render(app: &AppHandle, dir: PathBuf, spec: ShortSpec) -> Result<String
         let _ = std::fs::remove_file(&out);
         return Err(format!("ffmpeg a echoue : {}", msg.trim()));
     }
-    let _ = app.emit("export-progress", 1.0_f64);
-    Ok(out.to_string_lossy().into_owned())
+    if let Err(e) = normalize::check_export(&out, total).await { let _ = std::fs::remove_file(&out); return Err(e); }
+    let done = publish(&out, &out_dir, name).inspect_err(|_| { let _ = std::fs::remove_file(&out); })?;
+    say(1.0);
+    Ok(done.to_string_lossy().into_owned())
 }
 
 /// Moments forts audio : on decode la piste en mono 8 kHz et on cherche les pics d'energie (fenetres de 0,5 s).
@@ -821,6 +873,49 @@ mod tests_icons {
         assert_eq!(bundled_icon(&dir, SWORD_ID), Some(p.clone()));   // 2e appel : fichier deja present
         assert!(bundled_icon(&dir, "https://ddragon.leagueoflegends.com/x.png").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_lot {
+    use super::*;
+    fn slot(i: usize) -> Slot { Slot { index: i, stop: Arc::new(AtomicBool::new(false)) } }   // sans passer par RUNNING : partage par tous les tests
+    fn spec(secs: f64) -> ShortSpec {
+        serde_json::from_str(&format!(r#"{{"video":"VIDEO","out_w":1080,"out_h":1920,"layout":"center","a":{{"x":0,"y":0,"w":1,"h":1}},"b":null,"pip_top":true,"pip_ratio":0.35,
+            "ass":null,"segs":[{{"start":0,"end":{secs},"speed":1,"zoom":1,"anim":false,"tr":"cut","trd":0,"off":false}}],"main_vol":1,"audios":[],"overlays":[],"stickers":[]}}"#)).unwrap()
+    }
+    #[test]
+    fn places_et_ressources() {
+        assert_eq!((slots_for(8, 64 << 30), slots_for(16, 8 << 30), slots_for(12, 16 << 30), slots_for(1, 0)), (1, 1, 2, 1));
+        let (a, b) = (Slot::take("t1").unwrap(), Slot::take("t2").unwrap());
+        assert!(Slot::take("t1").is_err() && Slot::take("t3").is_err());
+        cancel_export(Some("t2".into())); assert!(!a.stop.load(Ordering::SeqCst) && b.stop.load(Ordering::SeqCst));   // seul le rendu vise s'arrete
+        cancel_export(None); assert!(a.stop.load(Ordering::SeqCst));
+        drop(b); assert!(Slot::take("t3").is_ok());
+    }
+    #[tokio::test]
+    async fn deux_rendus_ensemble_annulation_et_noms_sans_ecrasement() {
+        let d = std::env::temp_dir().join(format!("lolclip_lot_{}", std::process::id())); std::fs::create_dir_all(d.join("Clips")).unwrap();
+        let v = d.join("Clips").join("a.mp4");
+        let made = ffmpeg_cmd().args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6", "-f", "lavfi", "-i", "sine=d=6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"]).arg(&v).output().await;
+        if !made.is_ok_and(|o| o.status.success()) { return; }   // pas de ffmpeg sur cette machine
+        let sp = |n: f64| { let mut s = spec(n); s.video = v.to_string_lossy().into_owned(); s };
+        let (s0, s1, quiet) = (slot(0), slot(1), |_: f64| {});
+        let name = Some("Ahri: Triple kill – Short kills");
+        let (a, b) = tokio::join!(render(&quiet, d.clone(), sp(2.0), &s0, name), render(&quiet, d.clone(), sp(3.0), &s1, name));
+        let mut names: Vec<String> = [a.unwrap(), b.unwrap()].iter().map(|p| Path::new(p).file_name().unwrap().to_string_lossy().into_owned()).collect(); names.sort();
+        assert_eq!(names, ["Ahri- Triple kill – Short kills (2).mp4", "Ahri- Triple kill – Short kills.mp4"]);
+        // l'un est annule pendant que l'autre continue
+        s1.stop.store(true, Ordering::SeqCst);
+        let (a, b) = tokio::join!(render(&quiet, d.clone(), sp(2.0), &s0, None), render(&quiet, d.clone(), sp(5.0), &s1, None));
+        assert!(Path::new(&a.unwrap()).file_name().unwrap().to_string_lossy().starts_with("short_"));
+        assert_eq!(b.unwrap_err(), "Export annule");
+        let left: Vec<_> = std::fs::read_dir(d.join("Shorts")).unwrap().flatten().map(|e| normalize::ext(&e.path())).collect();
+        assert_eq!(left, ["mp4"; 3]);   // aucun fichier de travail oublie
+        // un export coupe ou illisible n'est jamais livre
+        let bad = d.join("x.mp4part"); std::fs::write(&bad, b"rien").unwrap(); assert!(normalize::check_export(&bad, 2.0).await.is_err());
+        std::fs::copy(&v, &bad).unwrap(); assert!(normalize::check_export(&bad, 6.0).await.is_ok() && normalize::check_export(&bad, 30.0).await.is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 }
 

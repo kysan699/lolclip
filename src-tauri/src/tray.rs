@@ -57,6 +57,7 @@ pub fn set_tooltip(app: &AppHandle, text: &str) {
 
 pub fn open_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();   // cachee pendant des exports
         let _ = w.unminimize();
         let _ = w.set_focus();
         return;

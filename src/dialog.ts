@@ -35,6 +35,31 @@ export function confirmDialog(o: DlgOpts): Promise<{ ok: boolean; checked: boole
   });
 }
 
+/** Fenetre a contenu libre (`body` : HTML deja echappe). Echap, ✕ et clic a cote la ferment, sauf si `locked()` ; Tab reste dedans et le focus revient a sa place. */
+export interface Sheet { el: HTMLElement; $<T extends HTMLElement = HTMLElement>(sel: string): T | null; close(): void }
+export function openSheet(o: { title: string; cls?: string; body: string; closed?: () => void; locked?: () => boolean }): Sheet {
+  const from = document.activeElement as HTMLElement | null, m = document.createElement("div");
+  m.className = "modal sheet"; m.innerHTML = `<div class="box dlg ${o.cls ?? ""}" role="dialog" aria-modal="true" aria-label="${escH(o.title)}" tabindex="-1"><div class="sh-h"><h2>${escH(o.title)}</h2><button class="ib" data-close aria-label="Fermer" title="Fermer (Échap)">✕</button></div><div class="sh-b">${o.body}</div></div>`;
+  const box = m.firstElementChild as HTMLElement; let open = true;
+  const close = () => { if (!open) return; open = false; m.remove(); removeEventListener("keydown", key, true); o.closed?.(); if (from?.isConnected) from.focus({ preventScroll: true }); };
+  const ask = () => { if (!o.locked?.()) close(); };
+  // ecoute sur `window` : les raccourcis de l'ecran situe derriere (poses sur `document`) ne recoivent rien
+  function key(e: KeyboardEvent) {
+    if (document.querySelector(".modal.confirm")) return;
+    e.stopPropagation();
+    if (e.key === "Escape") { e.preventDefault(); return ask(); }
+    if (!box.contains(e.target as Node)) { e.preventDefault(); box.focus(); return; }
+    if (e.key !== "Tab") return;
+    const f = [...box.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href]")].filter(x => !(x as HTMLButtonElement).disabled && x.offsetParent), i = f.indexOf(document.activeElement as HTMLElement);
+    if (e.shiftKey ? i <= 0 : i === f.length - 1) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0])?.focus(); }
+  }
+  addEventListener("keydown", key, true);
+  m.addEventListener("pointerdown", e => { if (e.target === m) ask(); });
+  m.querySelector<HTMLElement>("[data-close]")!.onclick = ask;
+  document.body.appendChild(m); box.focus({ preventScroll: true });
+  return { el: box, $: s => box.querySelector(s), close };
+}
+
 export interface MenuItem { label: string; danger?: boolean; disabled?: boolean; hint?: string; sep?: boolean; run?: () => void }
 
 /** Menu contextuel a l'emplacement du clic droit. Se ferme par clic exterieur, Echap, defilement, redimensionnement ou perte du focus ;

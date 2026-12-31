@@ -1,8 +1,9 @@
 /* Onglet « Presets » : gestion des presets (source unique : presetstore.ts) et lancement du montage automatique. */
 import { uniqueName, type MontagePreset, type Target } from "./montage";
 import { chosenPreset, choosePreset, createPreset, deletePreset, duplicatePreset, getPreset, isBuiltin, listPresets, onPresets, setFavorite } from "./presetstore";
-import { copyPreset, fxNamer, importPreset, openPresetForm, panelMontage, refused, resetMontageUi, summary, type MHost } from "./montageui";
-import { activeItem, cancelItem, clearFinished, onQueue, queueItems, removeItem, STATUS_LABEL, type RenderItem } from "./renderqueue";
+import { fxNamer, importDialog, openPresetForm, panelMontage, refused, resetMontageUi, shareDialog, summary, type MHost } from "./montageui";
+import { activeItem, clearFinished, onQueue, queueItems, removeItem, type RenderItem } from "./renderqueue";
+import { liveActs, paintRows, put, type QAct } from "./batchui";
 import { fxCatalog, fxDefaults, transCatalog, transKnown } from "./editor";
 import { anchorIssues, compilePrompt, describeRules, EXAMPLES, removeRule, suggestName, validateDraft, type Catalog, type Draft, type Issue } from "./promptpreset";
 import { Dictation, type VoiceFail, type VoiceState } from "./voice";
@@ -17,6 +18,7 @@ export interface PresetsHost {
   /** Videos de la bibliotheque, les plus recentes d'abord. */ sources(): Promise<Source[]>;
   /** Boite de dialogue Windows ; null si annule. */ pickFile(): Promise<Source | null>;
   /** Lance l'analyse puis ouvre le montage ; `exportAfter` : exporte des que le montage est pret. */ launch(src: Source, presetId: string, exportAfter: boolean): void;
+  /** Ouvre l'export groupe ; `ready` : exporte tout de suite les montages prets de la file. */ batch(ready: boolean): void;
   /** Lit une video terminee dans le lecteur. */ play(path: string): void;
   /** Affiche le fichier dans le dossier. */ reveal(path: string): void;
   pickMusic(): Promise<MontagePreset["music"] | null>;
@@ -32,7 +34,7 @@ const setExp = (on: boolean) => { try { localStorage.setItem(EXP, on ? "1" : "0"
 
 /* `pg` est null hors de l'onglet ; `visit` change a chaque entree / sortie : un await fini trop tard ne touche plus au DOM. */
 let pg: HTMLElement | null = null, h!: PresetsHost, visit = 0, offs: (() => void)[] = [];
-let library: Source[] | null = null, libError = false, srcKey = "", q = "", filter: Filter = "all", importOpen = false, launchedAt = 0;
+let library: Source[] | null = null, libError = false, srcKey = "", q = "", filter: Filter = "all", launchedAt = 0;
 const picked: Source[] = [];   // fichiers choisis sur le PC, gardes d'une visite a l'autre
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => pg?.querySelector<T>(s) ?? null;
 const sources = () => { const l = library ?? []; return [...picked.filter(p => !l.some(s => s.key === p.key)), ...l]; };
@@ -49,7 +51,7 @@ export function renderPresetsPage(el: HTMLElement, host: PresetsHost) {
   h.sources().then(l => { if (here === visit) library = l; }, e => { console.error(e); if (here === visit) { library = []; libError = true; } }).then(() => { if (here === visit) drawSources(); });
 }
 /** Appele quand on quitte la page (desabonnements, micro libere). */
-export function leavePresetsPage() { endVoice(); gen = null; visit++; offs.forEach(f => f()); offs = []; pg = null; importOpen = false; resetMontageUi(); }
+export function leavePresetsPage() { endVoice(); gen = null; visit++; offs.forEach(f => f()); offs = []; pg = null; resetMontageUi(); }
 
 /* ---------- page ---------- */
 function drawMain() {
@@ -58,14 +60,14 @@ function drawMain() {
     <section class="pa" aria-label="Auto-montage"><div class="pa-steps">
       <div class="pa-step"><b class="pa-n" aria-hidden="true">1</b><div class="pa-b"><label class="lbl" for="pasrc">Vidéo</label><select id="pasrc"></select><button class="btn" id="pafile">Choisir un fichier…</button></div></div>
       <div class="pa-step"><b class="pa-n" aria-hidden="true">2</b><div class="pa-b"><label class="lbl" for="papre">Preset</label><select id="papre"></select><div class="mpt" id="pasum"></div></div></div>
-      <div class="pa-step"><b class="pa-n" aria-hidden="true">3</b><div class="pa-b"><b>Montage</b><div class="pa-go"><label class="chk"><input type="checkbox" id="paexp"${getExp() ? " checked" : ""}><span>Exporter dès que c'est prêt</span></label><button class="btn pri" id="pago">⚡ Lancer l'auto-montage</button></div></div></div>
+      <div class="pa-step"><b class="pa-n" aria-hidden="true">3</b><div class="pa-b"><b>Montage</b><div class="pa-go"><label class="chk"><input type="checkbox" id="paexp"${getExp() ? " checked" : ""}><span>Exporter dès que c'est prêt</span></label><button class="btn" id="pabatch" title="Choisir plusieurs montages et les exporter en une fois">Exporter plusieurs vidéos…</button><button class="btn pri" id="pago">⚡ Lancer l'auto-montage</button></div></div></div>
     </div></section>
-    <section class="pq" id="pqs" aria-label="File des montages" style="display:none"><h3 class="sec">File des montages</h3><div class="pq-l"></div><div class="edrow"><button class="btn s" id="pqclr">Tout effacer</button></div></section>
+    <section class="pq" id="pqs" aria-label="File des montages" style="display:none"><h3 class="sec">File des montages</h3><div class="pq-l"></div><div class="edrow"><button class="btn s pri" id="pqall"></button><button class="btn s" id="pqclr">Tout effacer</button></div></section>
     <h3 class="sec">Tes presets</h3>
     <div class="lbar" role="search"><input type="search" id="pq" placeholder="Nom, format, effet…" aria-label="Rechercher un preset" value="${esc(q)}">
       <div class="chips" id="pf">${FILTERS.map(([k, l]) => `<button class="chip" data-f="${k}">${l}</button>`).join("")}</div>
-      <button class="btn pri" id="pnew">+ Nouveau preset</button><button class="btn" id="pgen">✨ Générer un preset (IA / Vocal)</button><button class="btn" id="pimp" aria-expanded="false">Importer…</button></div>
-    <div id="pibox"></div><div class="pgrid"></div>`;
+      <button class="btn pri" id="pnew">+ Nouveau preset</button><button class="btn" id="pgen">✨ Générer un preset (IA / Vocal)</button><button class="btn" id="pimp">Importer un code…</button></div>
+    <div class="pgrid"></div>`;
   $<HTMLSelectElement>("#pasrc")!.onchange = e => { srcKey = (e.target as HTMLSelectElement).value; };
   $("#pafile")!.onclick = () => void pickFile();
   $<HTMLSelectElement>("#papre")!.onchange = e => choosePreset((e.target as HTMLSelectElement).value);
@@ -74,6 +76,7 @@ function drawMain() {
     const s = sources().find(x => x.key === srcKey); if (!s || Date.now() - launchedAt < 800) return;   // double clic : un seul montage
     launchedAt = Date.now(); h.launch(s, chosenPreset().id, $<HTMLInputElement>("#paexp")!.checked);
   };
+  $("#pabatch")!.onclick = () => h.batch(false); $("#pqall")!.onclick = () => h.batch(true);
   $("#pqclr")!.onclick = () => { clearFinished(); $("#pago")?.focus({ preventScroll: true }); };
   const search = $<HTMLInputElement>("#pq")!;
   search.oninput = () => { q = search.value; drawCards(); };
@@ -81,9 +84,9 @@ function drawMain() {
   pg.querySelectorAll<HTMLElement>("#pf .chip").forEach(b => (b.onclick = () => { filter = b.dataset.f as Filter; drawCards(); }));
   $("#pnew")!.onclick = () => openForm(null);
   $("#pgen")!.onclick = openGen;
-  $("#pimp")!.onclick = () => { importOpen = !importOpen; drawImport(); };
+  $("#pimp")!.onclick = () => importDialog({ toast: m => h.toast(m, "ok"), fxList: fxCatalog, cat }, p => { if (pg) reveal(p.id); });
   $(".pgrid")!.onclick = e => { const b = (e.target as HTMLElement).closest<HTMLElement>("[data-a]"); if (b) act(b.dataset.a!, b.closest<HTMLElement>(".pcard2")?.dataset.id ?? ""); };
-  drawSources(); drawChoice(); drawQueue(); drawImport(); drawCards();
+  drawSources(); drawChoice(); drawQueue(); drawCards();
 }
 
 /* ---------- auto-montage ---------- */
@@ -111,62 +114,27 @@ function drawChoice() {
 }
 
 /* ---------- file ---------- */
-type QAct = [id: string, label: string, run: (i: RenderItem) => void, pri?: boolean];
 /** Actions possibles, selon l'etat. Pendant un export, le plan ne se rouvre pas : un second export toucherait au meme element. */
 function queueActs(i: RenderItem): QAct[] {
-  if (activeItem(i)) return [["cancel", "Annuler", x => cancelItem(x.id)]];
+  if (activeItem(i)) return liveActs(i.id, i.status);
   const out: QAct[] = [];
-  if (i.open) out.push(["open", "Ouvrir dans Montage", x => x.open?.(), i.status === "pret"]);
-  if (i.path) out.push(["play", "Lire", x => h.play(x.path!), true], ["show", "Afficher le fichier", x => h.reveal(x.path!)]);
-  if (i.retry && (i.status === "erreur" || i.status === "annule")) out.push(["retry", "Réessayer", x => x.retry?.()]);
-  out.push(["rm", "Retirer", x => removeItem(x.id)]);
+  if (i.open) out.push(["open", "Ouvrir dans Montage", () => i.open?.(), i.status === "pret"]);
+  if (i.path) out.push(["play", "Lire", () => h.play(i.path!), true], ["show", "Afficher le fichier", () => h.reveal(i.path!)]);
+  if (i.retry && (i.status === "erreur" || i.status === "annule")) out.push(["retry", "Réessayer", () => i.retry?.()]);
+  out.push(["rm", "Retirer", () => removeItem(i.id)]);
   return out;
 }
-const put = (el: HTMLElement, t: string) => { if (el.textContent !== t) el.textContent = t; };
-/** Met la file a jour sur place : seuls les textes, la barre et les boutons qui ont change sont touches (plusieurs appels par seconde). */
 function drawQueue() {
   const sec = $("#pqs"), box = $(".pq-l"); if (!sec || !box) return;
-  const items = queueItems(), rows = new Map([...box.querySelectorAll<HTMLElement>(".pq-i")].map(r => [Number(r.dataset.i), r]));
-  let lost = false;   // le bouton qui avait le focus a disparu
-  for (const [id, r] of rows) if (!items.some(x => x.id === id)) { lost ||= r.contains(document.activeElement); r.remove(); rows.delete(id); }
-  items.forEach((it, n) => {
-    let r = rows.get(it.id);
-    if (!r) {
-      r = document.createElement("article"); r.className = "pq-i"; r.dataset.i = String(it.id);
-      r.innerHTML = `<div class="pq-m"><b></b><small></small></div><div class="pq-p" role="progressbar" aria-valuemin="0" aria-valuemax="100"><i></i></div><span class="pq-s"></span><div class="pq-a"></div>`;
-    }
-    if (box.children[n] !== r) box.insertBefore(r, box.children[n] ?? null);
-    const on = activeItem(it), pct = it.pct === null ? null : Math.round(Math.min(1, Math.max(0, it.pct)) * 100), $r = (s: string) => r.querySelector<HTMLElement>(s)!;
-    if (r.dataset.s !== it.status) r.dataset.s = it.status;
-    if (r.getAttribute("aria-label") !== it.label) r.setAttribute("aria-label", it.label);
-    put($r(".pq-m b"), it.label); if ($r(".pq-m b").title !== it.label) $r(".pq-m b").title = it.label;
-    put($r(".pq-m small"), [it.preset || "Export manuel", it.text].filter(Boolean).join(" · "));
-    put($r(".pq-s"), STATUS_LABEL[it.status] + (on && pct !== null ? ` ${pct} %` : ""));
-    const bar = $r(".pq-p"), fill = $r(".pq-p > i"), ind = on && pct === null && it.status !== "attente", w = `${pct ?? 0}%`;
-    bar.style.visibility = on || it.status === "termine" ? "" : "hidden"; fill.classList.toggle("ind", ind); if (fill.style.width !== w) fill.style.width = w;
-    bar.setAttribute("aria-label", `Progression : ${it.label}`); if (pct === null) bar.removeAttribute("aria-valuenow"); else bar.setAttribute("aria-valuenow", String(pct));
-    const acts = queueActs(it), sig = acts.map(a => a[0]).join(), ab = $r(".pq-a");
-    if (ab.dataset.k === sig) return;
-    const had = ab.contains(document.activeElement); ab.dataset.k = sig;
-    ab.innerHTML = acts.map(([id, l, , pri]) => `<button class="btn s${pri ? " pri" : ""}" data-q="${id}" aria-label="${esc(`${l} : ${it.label}`)}">${l}</button>`).join("");
-    ab.querySelectorAll<HTMLElement>("[data-q]").forEach(b => (b.onclick = () => { const cur = queueItems().find(x => x.id === it.id); if (cur) queueActs(cur).find(a => a[0] === b.dataset.q)?.[2](cur); }));
-    if (had) ab.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
-  });
+  const items = queueItems(), lost = paintRows(box, items.map(i => ({ id: i.id, label: i.label, sub: [i.preset || "Export manuel", i.text].filter(Boolean).join(" · "), status: i.status, pct: i.pct })),
+    id => { const i = items.find(x => x.id === id); return i ? queueActs(i) : []; });
   sec.style.display = items.length ? "" : "none";
   $("#pqclr")!.style.display = items.some(i => ["termine", "erreur", "annule"].includes(i.status)) ? "" : "none";
+  const all = $("#pqall")!, n = items.filter(i => i.status === "pret" && i.source).length; all.style.display = n ? "" : "none"; all.textContent = n > 1 ? `Exporter les ${n} montages prêts` : "Exporter le montage prêt";
   if (lost) (box.querySelector<HTMLElement>("button") ?? $("#pago"))?.focus({ preventScroll: true });
 }
 
 /* ---------- liste des presets ---------- */
-function drawImport() {
-  const box = $("#pibox"); if (!box) return;
-  $("#pimp")!.setAttribute("aria-expanded", String(importOpen));
-  box.innerHTML = importOpen ? `<div class="pedit"><textarea id="ptxt" rows="5" placeholder="Colle ici le texte d'un preset copié depuis LoL Clip" aria-label="Texte du preset à importer" spellcheck="false"></textarea><div class="edrow"><button class="btn s pri" id="piok">Importer</button><button class="btn s" id="pino">Annuler</button></div></div>` : "";
-  if (!importOpen) return;
-  const txt = $<HTMLTextAreaElement>("#ptxt")!, close = () => { importOpen = false; drawImport(); $("#pimp")?.focus(); }; txt.focus();
-  $("#pino")!.onclick = close;
-  $("#piok")!.onclick = () => { const p = importPreset(txt.value, h.toast); if (!p) return txt.focus(); close(); reveal(p.id); };
-}
 const shown = () => listPresets().filter(p => (filter === "all" || (filter === "fav" ? !!p.isFavorite : isBuiltin(p.id) === (filter === "builtin")))
   && matches(q, [p.name, p.desc, ...summary(p, names())].join(" ")));
 function drawCards() {
@@ -181,7 +149,7 @@ function drawCards() {
       <div class="edrow"><button class="btn pri s" data-a="use" aria-label="Utiliser : ${n}" title="Choisir ce preset pour l'auto-montage">⚡ Utiliser</button>
         <button class="btn s" data-a="edit" aria-label="${own ? "Modifier" : "Personnaliser"} : ${n}">${own ? "Modifier" : "Personnaliser"}</button>
         <button class="btn s" data-a="dup" aria-label="Dupliquer : ${n}">Dupliquer</button>
-        <button class="btn s" data-a="share" aria-label="Copier : ${n}" title="Copie la recette (texte) pour l'envoyer à un ami">Copier</button>
+        <button class="btn s" data-a="share" aria-label="Copier le code : ${n}" title="Copie un code à envoyer à un ami">Copier le code</button>
         ${own ? `<button class="btn s danger-t" data-a="del" aria-label="Supprimer : ${n}">Supprimer</button>` : ""}</div></article>`; }).join("") || emptyList();
   if (f) (fid ? card(fid)?.querySelector<HTMLElement>(`[data-a="${fa}"]`) ?? $("#pq") : $("#pq"))?.focus({ preventScroll: true });
 }
@@ -205,7 +173,7 @@ function act(a: string, id: string) {
   else if (a === "use") { choosePreset(id); pg.scrollTop = 0; const go = $<HTMLButtonElement>("#pago")!; (go.disabled ? $("#pafile")! : go).focus({ preventScroll: true }); h.toast(`« ${p.name} » choisi pour l'auto-montage`, "ok"); }
   else if (a === "edit") openForm(p);
   else if (a === "dup") { const c = duplicatePreset(id); if (!c) return h.toast(refused(true), "err"); h.toast("Preset dupliqué", "ok"); reveal(c.id); }
-  else if (a === "share") copyPreset(p, h.toast);
+  else if (a === "share") shareDialog(p, m => h.toast(m, "ok"));
   else if (a === "del") void askDelete(p);
 }
 async function askDelete(p: MontagePreset) {
@@ -223,7 +191,7 @@ function drawForm() {
   const f = box.contains(document.activeElement) ? document.activeElement! : null, k = f && KEEP.find(a => f.hasAttribute(a)), sel = k ? `[${k}="${CSS.escape(f.getAttribute(k)!)}"]` : "";
   const name = () => box.querySelector<HTMLElement>('[data-b="name"]'), had = !!name(), empty = !box.firstChild;
   panelMontage(box, {
-    toast: m => h.toast(m), fxList: fxCatalog, transList: transCatalog, pickMusic: async () => (await h.pickMusic()) ?? null, changed: () => { /* onPresets previent deja la page */ }, redraw: drawForm,
+    toast: m => h.toast(m), fxList: fxCatalog, transList: transCatalog, pickMusic: async () => (await h.pickMusic()) ?? null, cat, changed: () => { /* onPresets previent deja la page */ }, redraw: drawForm,
   } satisfies MHost);
   if (empty || had !== !!name()) { pg!.scrollTop = 0; (name() ?? box.querySelector<HTMLElement>(".mtype"))?.focus({ preventScroll: true }); }
   else if (f) ((sel && box.querySelector<HTMLElement>(sel)) || box).focus({ preventScroll: true });
@@ -231,7 +199,7 @@ function drawForm() {
 /** `top` : defilement de la liste a retrouver ; `added` : `p` vient d'etre cree, sa carte est montree meme si on annule. */
 function openForm(p: MontagePreset | null, top = pg?.scrollTop ?? 0, added = false) {
   if (!pg) return;
-  importOpen = false;
+ 
   openPresetForm(p, saved => {
     drawMain(); if (!pg) return;
     pg.scrollTop = top;
@@ -252,7 +220,7 @@ const field = () => $<HTMLTextAreaElement>("#pgtxt");
 
 function openGen() {
   if (!pg) return;
-  genTop = pg.scrollTop; importOpen = false; gen = null; myName = myFav = false;
+  genTop = pg.scrollTop; gen = null; myName = myFav = false;
   pg.innerHTML = `<h1>Générer un preset</h1><p class="sub">Marche sur ton PC, par mots-clés : aucun service d'IA, rien n'est envoyé. Seule la dictée peut passer par un service vocal en ligne.</p>
     <section class="pgn" data-v="off" aria-label="Ta demande">
       <div class="pgn-in"><label class="lbl" for="pgtxt">Décris le montage voulu</label><div class="pgn-box"><textarea class="pgn-t" id="pgtxt" rows="4" maxlength="${MAX_TEXT}" placeholder="Ex. : un zoom et un flash après chaque kill, format TikTok, 30 secondes max">${esc(genText)}</textarea><button class="btn pgn-mic" id="pgmic" aria-pressed="false"><i class="pgn-dot" aria-hidden="true"></i><span>Dicter</span></button></div></div>

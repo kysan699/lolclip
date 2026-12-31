@@ -41,7 +41,7 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::open_window(app)))
         .invoke_handler(tauri::generate_handler![
             library::list_games, library::get_game, library::list_clips, library::get_auto, library::set_auto,
-            library::delete_game, library::delete_clip, library::rename_game, library::rename_clip, library::delete_media, shorts::render_vertical, shorts::cancel_export, shorts::detect_peaks, project::draft_save, project::draft_clear, project::draft_list, project::draft_load, project::snap_save, project::snap_list, project::snap_load, project::snap_delete, prefs::get_prefs, prefs::set_prefs, prefs::reset_prefs, share::share_prepare, share::share_cancel, library::get_settings, library::set_settings, library::get_status,
+            library::delete_game, library::delete_clip, library::rename_game, library::rename_clip, library::delete_media, shorts::render_vertical, shorts::cancel_export, shorts::export_slots, shorts::export_busy, shorts::detect_peaks, project::draft_save, project::draft_clear, project::draft_list, project::draft_load, project::snap_save, project::snap_list, project::snap_load, project::snap_delete, project::snap_all, prefs::get_prefs, prefs::set_prefs, prefs::reset_prefs, share::share_prepare, share::share_cancel, library::get_settings, library::set_settings, library::get_status,
             clip::export_clip, clip::export_clips, clip::clip_cancel, clip::reveal, clip::waveform, library::clip_meta, hud::hud_read, hud::hud_cancel, highlight::hl_state, highlight::hl_pending, highlight::hl_decide, highlight::hl_take_montages, highlight::hl_simulate, highlight::hl_sim_stop,
             capture::cap_sources, capture::cap_state, capture::cap_monitor, capture::cap_start, capture::cap_pause, capture::cap_resume, capture::cap_stop, capture::cap_list, capture::cap_delete, capture::cap_send,
             sounds::sound_import, sounds::sound_read, sounds::sound_delete, import::import_video, import::import_cancel, normalize::mp4_state, normalize::mp4_cancel, normalize::mp4_retry, normalize::mp4_ensure, normalize::play_error, normalize::clear_originals, media::media_info, media::silences, media::render_exists, lol::input::kb_azerty,
@@ -71,7 +71,11 @@ fn main() {
         .expect("erreur au demarrage");
 
     // Fermer la fenetre ne quitte pas l'app : l'interface est detruite, la RAM liberee.
-    app.run(|_, ev| {
+    // Exception : des exports attendent leur tour. Elle est alors seulement cachee, et « Ouvrir » la remontre telle quelle.
+    app.run(|app, ev| {
+        if let RunEvent::WindowEvent { label, event: tauri::WindowEvent::CloseRequested { api, .. }, .. } = &ev {
+            if shorts::keep_window() { if let Some(w) = app.get_webview_window(label) { if w.hide().is_ok() { api.prevent_close(); } } }
+        }
         if let RunEvent::ExitRequested { api, code, .. } = ev {
             if code.is_none() { api.prevent_exit(); }
         }

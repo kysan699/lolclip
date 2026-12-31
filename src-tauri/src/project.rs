@@ -137,6 +137,26 @@ pub async fn snap_save(state: State<'_, AppState>, video: String, name: String, 
 pub async fn snap_list(state: State<'_, AppState>, video: String) -> Result<Vec<SnapMeta>, String> {
     let dir = versions(&state, &video); blocking(move || Ok(read_metas(&dir))).await
 }
+#[derive(Serialize)] pub struct SavedMontage { video: String, #[serde(flatten)] meta: SnapMeta }
+/// Montages enregistres de toutes les videos, pour l'export groupe : les versions nommees, plus la derniere automatique. Les videos disparues sont ignorees.
+fn saved(root: &Path) -> Vec<SavedMontage> {
+    #[derive(Deserialize)] struct Of { video: String }
+    let mut out = Vec::new();
+    for d in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let mut auto = false;
+        for meta in read_metas(&d.path()) {   // les plus recentes d'abord
+            if meta.kind == "safety" || (meta.kind == "auto" && std::mem::replace(&mut auto, true)) || !snap_ids_ok(&meta.id) { continue; }
+            // l'etat contient { v, video, state } : la video exacte vient de la, pas du nom du dossier
+            let Some(of) = std::fs::read(d.path().join(format!("{}.json", meta.id))).ok().and_then(|b| serde_json::from_slice::<Snap>(&b).ok()).and_then(|s| serde_json::from_value::<Of>(s.state).ok()) else { continue };
+            if Path::new(&of.video).is_file() { out.push(SavedMontage { video: of.video, meta }); }
+        }
+    }
+    out.sort_by(|a, b| b.meta.at.cmp(&a.meta.at)); out.truncate(100); out
+}
+#[tauri::command]
+pub async fn snap_all(state: State<'_, AppState>) -> Result<Vec<SavedMontage>, String> {
+    let d = state.dir.join("Projets").join("versions"); blocking(move || Ok(saved(&d))).await
+}
 #[tauri::command]
 pub async fn snap_load(state: State<'_, AppState>, video: String, id: String) -> Result<String, String> {
     if !snap_ids_ok(&id) { return Err("Identifiant invalide".into()); }
@@ -156,6 +176,16 @@ pub async fn snap_delete(state: State<'_, AppState>, video: String, id: String) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn montages_enregistres_de_toutes_les_videos() {
+        let d = std::env::temp_dir().join(format!("lolclip_saved_{}", ms())); std::fs::create_dir_all(d.join("v/a")).unwrap();
+        let v = d.join("a.mp4"); std::fs::write(&v, b"x").unwrap();
+        let put = |id: &str, kind: &str, at: u64, video: &Path| std::fs::write(d.join("v/a").join(format!("{id}.json")), serde_json::to_vec(&Snap { meta: SnapMeta { id: id.into(), name: id.into(), kind: kind.into(), at }, state: serde_json::json!({ "v": 1, "video": video, "state": {} }) }).unwrap()).unwrap();
+        put("1_a", "auto", 1, &v); put("2_a", "auto", 2, &v); put("3_m", "manual", 3, &v); put("4_s", "safety", 4, &v); put("5_m", "manual", 5, &d.join("parti.mp4"));
+        std::fs::write(d.join("v/a/6_m.json"), b"casse").unwrap();
+        assert_eq!(saved(&d.join("v")).iter().map(|s| s.meta.id.as_str()).collect::<Vec<_>>(), ["3_m", "2_a"]);
+        assert!(saved(&d.join("absent")).is_empty()); std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]
     fn conversion_en_mp4_suit_les_references() {
         let d = std::env::temp_dir().join(format!("lolclip_repoint_{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
