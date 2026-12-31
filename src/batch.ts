@@ -1,14 +1,14 @@
 /* Export groupe : prepare plusieurs montages l'un apres l'autre, puis les confie a la file d'export (renderqueue.ts). Aucun DOM ici.
    La preparation a besoin de l'editeur (cadrage, overlay, sorts lus a l'ecran) : elle est donc toujours une par une ; seuls les rendus peuvent aller par deux. */
 import { invoke } from "@tauri-apps/api/core";
-import { activeItem, addItem, cancelItem, enqueueRender, onQueue, patchItem, queueItems, setSlots, type RenderStatus } from "./renderqueue";
+import { activeItem, addItem, cancelItem, enqueueRender, onQueue, patchItem, queueItems, setSlots, type MontageSource, type RenderStatus } from "./renderqueue";
 
 export const MAX_BATCH = 30;
 export interface Prepared { video: string; spec: unknown }
 export interface BatchEntry {
   key: string; label: string; preset: string; /** Nom du fichier, sans extension (le moteur ajoute « (2) » s'il existe deja). */ name: string;
   /** Element deja dans la file (montage pret) : il est repris au lieu d'en creer un second. */ itemId?: number;
-  prepare(o: { say(m: string): void; cancelled(): boolean }): Promise<Prepared>;
+  prepare(o: { say(m: string): void; cancelled(): boolean; /** Garde le plan sur l'element de la file : rapport, et reprise apres un echec. */ keep(source: MontageSource): void }): Promise<Prepared>;
 }
 export interface BatchRow { key: string; label: string; /** Preset ou nom de version. */ preset: string; id: number; status: RenderStatus; pct: number | null; text: string; path?: string }
 export interface BatchView {
@@ -66,7 +66,7 @@ async function loop() {
       if (!inside && !(inside = !!gate?.enter())) { patchItem(row.id, { status: "erreur", text: "Ferme l'éditeur, puis réessaie." }); continue; }
       busy = row; patchItem(row.id, { text: "Préparation…" });
       try {
-        const p = await row.entry.prepare({ say: text => { if (waitingPrep(row)) patchItem(row.id, { text }); }, cancelled: () => !waitingPrep(row) });
+        const p = await row.entry.prepare({ say: text => { if (waitingPrep(row)) patchItem(row.id, { text }); }, cancelled: () => !waitingPrep(row), keep: source => patchItem(row.id, { source }) });
         if (waitingPrep(row)) void enqueueRender({ label: row.label, preset: row.entry.preset, video: p.video, spec: p.spec, name: row.entry.name, itemId: row.id, batch: true }).catch(() => { /* affiche dans la file */ });
       } catch (e) { if (waitingPrep(row)) patchItem(row.id, { status: "erreur", pct: null, text: String(e).replace(/^\w*(Error|Cancelled): /, "") }); }
       busy = null;

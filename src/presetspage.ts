@@ -1,13 +1,14 @@
 /* Onglet « Presets » : gestion des presets (source unique : presetstore.ts) et lancement du montage automatique. */
 import { uniqueName, type MontagePreset, type Target } from "./montage";
 import { chosenPreset, choosePreset, createPreset, deletePreset, duplicatePreset, getPreset, isBuiltin, listPresets, onPresets, setFavorite } from "./presetstore";
-import { fxNamer, importDialog, openPresetForm, panelMontage, refused, resetMontageUi, shareDialog, summary, type MHost } from "./montageui";
+import { fxNamer, importDialog, openPresetForm, panelMontage, refused, reportSheet, resetMontageUi, shareDialog, summary, type MHost } from "./montageui";
 import { activeItem, clearFinished, onQueue, queueItems, removeItem, type RenderItem } from "./renderqueue";
 import { liveActs, paintRows, put, type QAct } from "./batchui";
 import { fxCatalog, fxDefaults, transCatalog, transKnown } from "./editor";
 import { anchorIssues, compilePrompt, describeRules, EXAMPLES, removeRule, suggestName, validateDraft, type Catalog, type Draft, type Issue } from "./promptpreset";
 import { Dictation, type VoiceFail, type VoiceState } from "./voice";
 import { confirmDialog } from "./dialog";
+import type { MontagePlan } from "./autoassemble";
 import { matches } from "./listing";
 
 /** Une video qui peut etre montee : clip, partie enregistree ou fichier choisi sur le PC. */
@@ -121,6 +122,7 @@ function queueActs(i: RenderItem): QAct[] {
   if (i.open) out.push(["open", "Ouvrir dans Montage", () => i.open?.(), i.status === "pret"]);
   if (i.path) out.push(["play", "Lire", () => h.play(i.path!), true], ["show", "Afficher le fichier", () => h.reveal(i.path!)]);
   if (i.retry && (i.status === "erreur" || i.status === "annule")) out.push(["retry", "Réessayer", () => i.retry?.()]);
+  if (i.source) out.push(["why", "Rapport", () => reportSheet((i.source as { plan: MontagePlan }).plan)]);
   out.push(["rm", "Retirer", () => removeItem(i.id)]);
   return out;
 }

@@ -17,8 +17,9 @@ La liste exacte est dans `.claude/agents/`.
 ## Réservé à l'agent principal (chef d'orchestre)
 Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 - Types : `EdGame`, `Ctx`, `AutoMontage` (`editor.ts`) ; `MState`, `MEnv`, `MEvent`, `MResult`, `FxDefLite` (`montage.ts`) ; `MHost` (`montageui.ts`)
+- Effets : `src/effects.ts` (catalogue `FXD`, bornes, courbes). Une formule change des deux côtés : `effects.ts` (aperçu) et `fx_chain` (`shorts.rs`, export). `FX_MAX` (Rust) ≥ `FX_CAP` (`montage.ts`)
 - Types de la recette d'automatisation : `AutoRecipe`, `Look`, `Fallback` (`montage.ts`), `PresetsHost`, `Source` (`presetspage.ts`)
-- Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache), `src/renderqueue.ts` (file d'export, 1 ou 2 rendus), `src/batch.ts` (export groupé), `src/presetcode.ts` (code de preset `LCP1!…`)
+- Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache, choix du preset, pilote, contrôles, rapport), `src/renderqueue.ts` (file d'export, 1 ou 2 rendus), `src/batch.ts` (export groupé), `src/presetcode.ts` (code de preset `LCP1!…`)
 - Génération par texte ou voix : `src/promptpreset.ts` (phrase → brouillon, règles et mots-clés, sans IA ni clé ; `validateDraft` avant tout enregistrement), `src/voice.ts` (dictée) ; champs d'ancrage de `FxRule` (`offsetMs`, `cooldownMs`, `priority`, `fallbackPolicy`)
 - Replays en MP4 : `src-tauri/src/normalize.rs` (contrôle, conversion, archivage, registre), `src-tauri/src/import.rs`, `src/mp4.ts` (état affiché, `videoUrl`)
 - Enregistreur manuel : `src-tauri/src/capture.rs`, `src-tauri/src/recorder/` (`audio.rs` mélangeur, `sources.rs` applications/fenêtres/écrans), `src/capture.ts` (types, état)
@@ -38,8 +39,10 @@ Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 - Export : une vidéo est écrite à part, vérifiée (`check_export`), puis nommée sans écraser. Préparer un lot (`prepareExport`) ne modifie ni les réglages ni les retouches de l'utilisateur.
 - Son et image : ffmpeg ne doit jamais analyser le son brut (`RAW_NOW` dans `recorder/mod.rs`), sinon le son prend du retard sur l'image.
 - Sons de clavier : seulement les touches tapées dans l'application. Jamais de lecture du clavier dans tout Windows, jamais de frappe enregistrée ni journalisée.
+- Échelle de l'interface : passer par `commitScale` (`prefs.ts`), une fois le geste terminé, jamais pendant un glisser. Bornes dans `SCALE`, identiques côté Rust.
 - Animations : toujours désactivées si `reducedMotion()` (`src/motion.ts`).
 - Tests : `npm test` (dossier `src/tests/`) et `cargo test` dans `src-tauri/`.
+- Montage auto : une mesure absente (son, rythme, plans) ne bloque jamais ; elle est remplacée et notée dans `report`. Sans pilote (`auto.pilot`), une recette est suivie à la lettre. Le pilote complète ou dose, il ne retire jamais un choix de l'utilisateur.
 - Si un même preset donne un montage différent sur un même clip, augmenter `PIPELINE_VERSION` (`autoassemble.ts`).
 - Tous les agents respectent les tokens et composants définis par `da`.
 - Deux agents en parallèle ne touchent jamais aux mêmes fichiers.

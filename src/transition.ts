@@ -23,7 +23,7 @@ export const canTransition = (prevOff?: boolean, curOff?: boolean) => !prevOff &
 
 export interface TrState {
   /** opacite de l'image sortante / entrante (0..1) */ a: number; b: number;
-  /** voile noir (0..1) */ black: number;
+  /** voile noir, voile blanc, part de gris (0..1) */ black: number; white?: number; gray?: number;
   /** decalage de l'image sortante / entrante, en fraction de l'ecran (x, y) */ ax: number; ay: number; bx: number; by: number;
 }
 const sm = (u: number) => u * u * (3 - 2 * u);
@@ -33,6 +33,8 @@ export function trState(kind: string, u: number): TrState {
   const t = Number.isFinite(u) ? Math.min(1, Math.max(0, u)) : 1, z = { black: 0, ax: 0, ay: 0, bx: 0, by: 0 };
   switch (kind) {
     case "fadeblack": return { ...z, a: t < 0.5 ? 1 : 0, b: t < 0.5 ? 0 : 1, black: t < 0.5 ? 2 * t : 2 * (1 - t) };
+    case "fadewhite": return { ...z, a: t < 0.5 ? 1 : 0, b: t < 0.5 ? 0 : 1, white: t < 0.5 ? 2 * t : 2 * (1 - t) };
+    case "fadegrays": return { ...z, a: 1 - t, b: t, gray: Math.min(1, t / 0.2, (1 - t) / 0.2) };
     case "slideleft": { const s = sm(t); return { ...z, a: 1, b: 1, ax: -s, bx: 1 - s }; }
     case "slideright": { const s = sm(t); return { ...z, a: 1, b: 1, ax: s, bx: -(1 - s) }; }
     case "slideup": { const s = sm(t); return { ...z, a: 1, b: 1, ay: -s, by: 1 - s }; }

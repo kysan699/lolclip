@@ -474,6 +474,26 @@ CODES DE PRESET (Presets > « Copier le code » / « Importer un code... »)
 - Un code (LCP1!...) contient la recette, le nom et la description. Jamais ta musique, ni un chemin de ton PC. L'etoile : si tu le demandes.
 - A l'import : apercu, puis choix si tu as deja ce nom (garder les deux ou remplacer). Un code coupe ou abime est refuse.
 
+REGLAGES (corrections)
+- Echelle de l'interface : la fenetre ne saute plus pendant le glisser. La taille s'applique quand tu relaches. Bouton « 100 % ».
+- Clics et onglets : sons deux fois plus discrets, plus graves et sans attaque seche. Les sons de clavier ne changent pas.
+
+======================================================================
+ V15 : NOUVEAUX EFFETS + MONTAGE AUTOMATIQUE PLUS AUTONOME
+======================================================================
+EFFETS (onglet « Effets » de l'editeur, et etape 6 d'un preset)
+- Noir et blanc (intensite et contraste), grain de pellicule, aberration legere, coup d'impact, ouverture et fermeture en fondu
+  (image ET son), transition « Fondu gris ». L'ordre des effets se change : le dernier passe par-dessus.
+- Dans un preset, « Reglages » sous chaque effet : intensite, duree, decalage, delai mini, priorite, ordre.
+- Nouveaux reperes : chaque impact, chaque pic du son, le rythme de la musique, chaque changement de plan, chaque Flash (sort).
+  Si un repere manque, le plus proche est utilise et c'est ecrit dans le rapport.
+PRESET « AUTOMATIQUE »
+- Il choisit le preset adapte a la video (tes favoris d'abord s'ils conviennent), ou cree une recette si rien ne convient.
+PILOTE AUTOMATIQUE (etape 12 d'un preset)
+- Resserre les marges s'il y a trop de moments, coupe dans un creux du son, retire les bords noirs ou figes, cale les coupes sur ta
+  musique, evite l'empilement d'effets, normalise le volume, ajoute ouverture et fermeture. Decoche : ta recette est suivie a la lettre.
+- « Rapport » (file de l'onglet Presets, ou menu Presets de l'editeur) explique chaque choix.
+
 ENVOI SUR GITHUB
 - GitHub accepte 100 fichiers par envoi. 14 fichiers, deja dans ton depot grace aux envois precedents, ne sont plus dans le zip :
   les 6 images (src-tauri/icons, src-tauri/assets, src/assets), index.html, vite.config.ts, src/labels.ts, src-tauri/build.rs,

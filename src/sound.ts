@@ -39,13 +39,27 @@ export function renderSwitch(s: SwitchDef): Bank {
   const mk = (h: Hit, big: number, k: number) => Array.from({ length: VARIANTS }, (_, i) => { const d = renderHit(h, big, 1 + i * 97 + k); let m = 0; for (const x of d) m = Math.max(m, Math.abs(x)); const q = Math.min(g, 0.85 / Math.max(1e-4, m)); return d.map(x => x * q); });
   return { down: mk(s.down, 1, 0), up: mk(s.up, 1, 11), bigDown: mk(s.down, s.big, 23), bigUp: mk(s.up, s.big, 31) };
 }
-/** Glissement discret d'un onglet : souffle dont la hauteur monte. */
+/** Passe-bas a deux poles (12 dB par octave), sur place. */
+function lowpass(d: Float32Array, hz: number) { const a = 1 - Math.exp(-2 * Math.PI * hz / SR); let u = 0, v = 0; for (let i = 0; i < d.length; i++) { u += a * (d[i] - u); v += a * (u - v); d[i] = v; } }
+/** Clic d'un bouton : petit « toc » feutre. Montee progressive (4 ms) et descente en cosinus, donc ni claquement ni coupure ; presque rien au-dessus de 2,5 kHz. */
+export function renderClick(i = 0): Float32Array {
+  const len = Math.round(SR * 0.07), out = new Float32Array(len), r = rng(40 + i * 97), f0 = 430 * (1 + (i - 1) * 0.035); let a = 0, b = 0;
+  for (let k = 0; k < len; k++) {
+    const t = k / SR, f = f0 * (1 + 0.12 * Math.exp(-t / 0.01)), up = t < 0.004 ? 0.5 - 0.5 * Math.cos(Math.PI * t / 0.004) : 1, end = Math.min(1, (len - 1 - k) / (SR * 0.02)); a += 2 * Math.PI * f / SR; b += 2 * Math.PI * f * 2 / SR;
+    out[k] = up * (0.5 - 0.5 * Math.cos(Math.PI * end)) * (Math.sin(a) * Math.exp(-t / 0.014) + 0.15 * Math.sin(b) * Math.exp(-t / 0.007) + 0.12 * (r() * 2 - 1) * Math.exp(-t / 0.005));
+  }
+  lowpass(out, 2000); const g = UI_LOUD / Math.max(1e-4, loudness(out)); return out.map(x => x * g);
+}
+/** Force des sons d'interface : moitie de l'ancien clic (0,07). Fixe ici, et non dans le volume : les reglages deja enregistres en profitent aussi. */
+const UI_LOUD = 0.035;
+/** Glissement discret d'un onglet : souffle grave dont la hauteur monte un peu. */
 export function renderTab(): Float32Array {
   const r = rng(7), len = Math.round(SR * 0.12), out = new Float32Array(len); let lo = 0, bp = 0;
-  for (let i = 0; i < len; i++) { const u = i / len, f = 2 * Math.sin(Math.PI * (700 + 2100 * u) / SR), hi = (r() * 2 - 1) - lo - 0.9 * bp; bp += f * hi; lo += f * bp; out[i] = bp * Math.sin(Math.PI * Math.sqrt(u)) ** 2 * 0.9; }
-  return out;
+  for (let i = 0; i < len; i++) { const u = i / len, f = 2 * Math.sin(Math.PI * (380 + 620 * u) / SR), hi = (r() * 2 - 1) - lo - 0.9 * bp; bp += f * hi; lo += f * bp; out[i] = bp * Math.sin(Math.PI * Math.sqrt(u)) ** 2; }
+  lowpass(out, 1800); const g = UI_LOUD / Math.max(1e-4, loudness(out)); return out.map(x => x * g);
 }
-const CLICK: Hit = { body: 820, bodyMs: 14, bodyVol: 0.4, noise: 3400, noiseMs: 7, noiseVol: 0.3 };
+/** Entre deux sons d'interface : des clics tres rapproches ne s'empilent pas. */
+export const UI_GAP_MS = 45;
 
 /* ---------- etat ---------- */
 type Ctx = AudioContext & { setSinkId?: (id: string) => Promise<void>; sinkId?: string };
@@ -161,9 +175,14 @@ function onPointer(e: PointerEvent) {
   if (e.button !== 0 || held || p.mute || !p.ui.on || !(e.target instanceof Element)) return;
   const el = e.target.closest<HTMLElement>(CLICKABLE); if (!el || e.target.closest(SILENT) || e.target.closest(":disabled,[aria-disabled=true]")) return;
   if (el.matches("label")) { const c = (el as HTMLLabelElement).control; if (!c || c.matches(":disabled") || !c.matches("input[type=checkbox],input[type=radio]")) return; }
-  if (el.matches(".nav[data-p]")) playTab(); else quiet(() => fire(cached("click", () => { const d = renderHit(CLICK, 1, 5); return d.map(x => x * 0.9); }), "ui", 0.97 + Math.random() * 0.06));
+  if (el.matches(".nav[data-p]")) playTab(); else playClick();
 }
-export function playTab() { if (p.ui.on && !p.mute && !held) quiet(() => fire(cached("tab", renderTab), "ui")); }
+let uiAt = -Infinity;
+/** Son d'interface, sauf s'il suit de trop pres le precedent. */
+function ui(b: () => AudioBuffer, rate = 1, delay = 0) { const t = performance.now(); if (!p.ui.on || p.mute || held || t - uiAt < UI_GAP_MS) return; uiAt = t; quiet(() => fire(b(), "ui", rate, delay)); }
+/** Une des 3 variantes, a peine plus grave ou plus aigue (±3 %) et decalee de 0 a 4 ms : deux clics ne sonnent jamais tout a fait pareil. */
+export function playClick() { const i = Math.floor(Math.random() * 3); ui(() => cached("click" + i, () => renderClick(i)), 0.97 + Math.random() * 0.06, Math.random() * 0.004); }
+export function playTab() { ui(() => cached("tab", renderTab), 0.98 + Math.random() * 0.04); }
 
 /* ---------- preecoutes (reglages) ---------- */
 /** « mute » / « held » : rien n'a ete joue, et pourquoi. */

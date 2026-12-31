@@ -1,7 +1,7 @@
 /* Compilateur « demande ecrite ou dictee » -> brouillon de preset. Entierement local et DETERMINISTE : des regles et des mots-cles, aucun service d'IA,
    aucune cle, aucun reseau. Meme phrase = meme preset. Ce qui n'est pas compris est signale dans `issues`, jamais devine en silence.
    Module PUR (teste sous Node). Rien n'entre dans presetstore.ts sans passer par `validateDraft`. */
-import { blankPreset, defaultAuto, FX_SHORT, FX_TARGETS, RULE_BOUNDS, sanitizePreset, TARGETS, TR_MIXED, type FxDefLite, type FxRule, type FxTarget, type Look, type MontagePreset, type Target } from "./montage";
+import { blankPreset, defaultAuto, FX_SHORT, FX_TARGETS, RULE_BOUNDS, sanitizePreset, isAnchor, TARGETS, TR_MIXED, type FxDefLite, type FxRule, type FxTarget, type Look, type MontagePreset, type Target } from "./montage";
 
 export interface Catalog { /** Null = effet inconnu. */ fx(kind: string): FxDefLite | null; trans(kind: string): boolean }
 export interface Issue { level: "info" | "warn"; code: "vide" | "inconnu" | "ambigu" | "borne" | "non-gere" | "moments"; text: string }
@@ -26,24 +26,27 @@ const LINK = /,(?!\d)|\bet\b|\bpuis\b|\bensuite\b|\bavec\b/g;
 type FxKey = string;   // effet du catalogue, ou "slow" | "ramp" | "dyn" (zoom dynamique du plan) | "spot"
 const FX: [FxKey, RegExp][] = [
   ["ramp", /speed ?ramp\w*|rampes? de vitesse|acceler\w+ puis (?:un |au )?ralenti\w*/g], ["slow", /ralenti\w*|slow[- ]?mo(?:tion)?\b|slow\b/g],
+  ["bw", /noirs? et blancs?|desatur\w+|sans couleurs?/g], ["grain", /grains?(?: de pellicule)?|pellicule|vieux films?/g], ["chroma", /aberrations?(?: chromatiques?)?(?: legere)?|decalages? (?:des|de) couleurs?/g], ["impact", /(?:effets?|coups?) d'impacts?/g],
+  ["fadein", /ouvertures? en fondu|fondus? d'ouverture|fade[- ]?in/g], ["fadeout", /fermetures? en fondu|fondus? de (?:fermeture|sortie)/g],
   ["zout", /zooms? arriere\w*|dezoom\w*/g], ["dyn", /zooms? dynamiques?/g], ["zin", /zooms? (?:tres )?(?:lents?|progressifs?|doux|avant|en avant)(?: progressifs?)?/g],
   ["punch", /zoom punch|punch(?:es)?(?: zoom)?|zooms?\b|zoomer?\b|zoome\b/g], ["mblur", /flous? de mouvements?|motion blur|flous?\b/g],
   ["bars", /bandes? (?:noires?|cinema)|letterbox/g], ["vig", /vignett\w*(?: cinema)?|vignetage/g], ["dip", /fondus? (?:au |en )?noir|fade[- ]?out|ecran noir/g],
-  ["flash", /flash\w*(?: blancs?)?|flaches?\b|eclairs?\b/g], ["shake", /(?:camera )?shake|trembl\w+|secou\w+|vibration\w*/g], ["glitch", /gli?t?ch\w*/g], ["spot", /spot ?lights?|projecteurs?/g],
+  ["flash", /(?<!\bsorts? )flash\w*(?: blancs?)?(?! d'invocateur)|flaches?\b|eclairs?\b/g], ["shake", /(?:camera )?shake|trembl\w+|secou\w+|vibration\w*/g], ["glitch", /gli?t?ch\w*/g], ["spot", /spot ?lights?|projecteurs?/g],
 ];
 const AT: [FxTarget | "strong", RegExp][] = [
   ["multikill", /(?:multi|doubles?|triples?|quadra|penta)[- ]?(?:kills?|quilles?|kils?|frags?)|\bpentas?\b|\bquadras?\b/g],
   ["kill", /\bkills?\b|\bkilles?\b|\bquilles?\b|\bkils?\b|\bfrags?\b|\beliminations?\b|\bje tue\b|(?<=\bchaque )qu'ils?\b/g],
   ["death", /\bmorts?\b|\bje meurs\b|\bdeaths?\b/g], ["assist", /\bassists?\b|\bassistances?\b/g],
   ["objective", /\bobjectifs?\b|\bdragons?\b|\bdrakes?\b|\bbarons?\b|\bnash\w*|\bherauts?\b|\bheralds?\b|\btours?\b|\btourelles?\b|\binhib\w*/g],
+  ["beat", /\b(?:sur le |au |en |le )?(?:rythme|tempo|beats?)(?: de (?:la|ma) musique)?\b/g], ["peak_audio", /\bpics? (?:du|de) sons?\b|\bpics? (?:audio|sonores?)\b|\bsons? forts?\b/g], ["scene_cut", /\bchangements? de plans?\b|\bcoupes?\b(?= de plan|$)/g], ["flash", /\bsorts? flash\b|\bflash d'invocateur\b/g], ["impact", /\bimpacts?\b/g],
   ["strong", /\bmoments? forts?\b|\btemps forts?\b|\bhighlights?\b/g],
   ["whole", /\b(?:sur |pendant |tout au long de )?(?:toute la video|tout le (?:montage|clip)|toute la duree)\b|\ben permanence\b|\bdu debut a la fin\b/g],
   ["start", /\bau (?:tout )?debut\b|\ben intro\w*/g], ["end", /\ba la (?:toute )?fin\b|\ben outro\b|\bpour finir\b/g],
 ];
 /** Ancrage naturel d'un effet quand la demande n'en donne pas. */
-const HOME: Record<string, FxTarget> = { vig: "whole", bars: "whole", dip: "end" };
-const PCT = new Set(["punch", "zin", "zout", "flash", "dip", "vig"]);   // effets dont l'intensite se dit en pourcentage
-const SKIP = new Set(("cree creer creez moi fais faire fait genere generer generez un une le la les l des de du d a au aux en et ou puis ensuite avec sans pour par sur sous dans qui que quoi se sa son ses mon ma mes ton ta tes je tu il on nous vous veux voudrais aimerais peux peut stp plait svp merci alors aussi encore tout tous toute toutes chaque quand lorsque des moment moments fois effet effets preset presets montage montages video videos clip clips partie parties jeu lol league legends ajoute ajouter ajoutes ajoutez rajoute mets met mettre mettez pose poser applique appliquer place placer apres avant pendant durant juste chaque leger legere legers petit petite petits gros grosse gros grand grande fort forte forts puissant puissante intense intenses doux douce subtil subtile rapide rapides court courte long longue lent lente bien tres peu plus moins trop max maximum minimum environ garde garder gardes conserve conserver uniquement seulement ne pas ni y ait soit est sont ce cet cette ca c'est s'il si lui elle style type genre duree dure totale secondes seconde minute minutes nouveau nouvelle video format image ecran impact action actions moment blanc blanche plan plans entre deux un personnage champion resume mais quelqu'un quelqu jusqu fasse nouvelle donne toujours seule seul maximal minimal environ after each every before with and the add create make on in").split(" "));
+const HOME: Record<string, FxTarget> = { vig: "whole", bars: "whole", grain: "whole", chroma: "whole", dip: "end", fadein: "start", fadeout: "end" };
+const PCT = new Set(["punch", "impact", "zin", "zout", "flash", "dip", "vig", "bw", "grain"]);   // effets dont l'intensite se dit en pourcentage
+const SKIP = new Set(("passe passent utilise utiliser bascule lance cale calee cales cree creer creez moi fais faire fait genere generer generez un une le la les l des de du d a au aux en et ou puis ensuite avec sans pour par sur sous dans qui que quoi se sa son ses mon ma mes ton ta tes je tu il on nous vous veux voudrais aimerais peux peut stp plait svp merci alors aussi encore tout tous toute toutes chaque quand lorsque des moment moments fois effet effets preset presets montage montages video videos clip clips partie parties jeu lol league legends ajoute ajouter ajoutes ajoutez rajoute mets met mettre mettez pose poser applique appliquer place placer apres avant pendant durant juste chaque leger legere legers petit petite petits gros grosse gros grand grande fort forte forts puissant puissante intense intenses doux douce subtil subtile rapide rapides court courte long longue lent lente bien tres peu plus moins trop max maximum minimum environ garde garder gardes conserve conserver uniquement seulement ne pas ni y ait soit est sont ce cet cette ca c'est s'il si lui elle style type genre duree dure totale secondes seconde minute minutes nouveau nouvelle video format image ecran impact action actions moment blanc blanche plan plans entre deux un personnage champion resume mais quelqu'un quelqu jusqu fasse nouvelle donne toujours seule seul maximal minimal environ after each every before with and the add create make on in").split(" "));
 
 interface Tok { s: number; e: number; fx?: FxKey; at?: FxTarget | "strong" }
 interface Clause { es: Tok[]; ts: Tok[]; pre: boolean; closed?: boolean }
@@ -62,6 +65,7 @@ export function compilePrompt(text: string, cat: Catalog): Draft {
   // « 1 minute 30 », « une minute et demie » -> « 90 s », sur la meme longueur
   t = t.replace(new RegExp(`(${NUM}) ?(?:minutes?|mins?|mn) ?(?:et )?(demie?|\\d{1,2}|dix|quinze|vingt|trente|quarante|quarante[- ]cinq|cinquante)(?: ?s(?:ec\\w*)?)?(?![\\w%])(?! (?:avant|apres))`, "g"), (m, a, b) => `${Math.round(value(a) * 60 + (/^demi/.test(b) ? 30 : value(b)))} s`.padEnd(m.length).slice(0, m.length));
 
+  t = t.replace(/\b(rythme|tempo|beats?) de (?:la |ma |notre )?musique\b/g, (m, w) => w.padEnd(m.length));
   // nom, favori, titre : lus avant tout, leur texte libre ne doit pas etre pris pour une consigne
   const nm = /(?:\bqui s'(?:appelle|intitule)|\b(?:nomme|appelle|appele|intitule)e?(?:[- ]l[ea])?)\s*:?\s+(?:["«“]\s*([^"»”]+?)\s*["»”]|([^"«“.,;\n]+?)(?=\s*(?:$|[.,;\n]|\bet\b|\bpuis\b|\bavec\b|\bqui\b)))/.exec(t);
   if (nm) { const at = nm.index + nm[0].lastIndexOf(nm[1] ?? nm[2]), n = src.slice(at, at + (nm[1] ?? nm[2]).length).trim().slice(0, 60); if (n) { p.name = n; named = true; } blank(nm.index, nm.index + nm[0].length); }
@@ -95,7 +99,8 @@ export function compilePrompt(text: string, cat: Catalog): Draft {
     }
   }
   const look = (re: RegExp, l: Look) => { const m = eat(re); if (m) { auto().look = l; asked.add("look"); } };
-  look(/\b(?:en )?noir et blanc\b/, "nb");
+  // « noir et blanc sur chaque mort » est un effet ; « en noir et blanc » seul est un rendu de toute la video
+  if (!/\bnoirs? et blancs?\s+(?:a|au|aux|sur|pendant|apres|avant|quand|lors|des)\b(?!\s+(?:la )?(?:toute|tout)\b)/.test(t) && !/\b(?:a|sur|apres|avant|quand|pendant)\s+(?:chaque|chacun\w*|les?|mes|la|un|je)\s[^.;!?,]{0,40}?,?\s*(?:passe\w*|mets?|met|bascule\w*|un|du|en)?\s*(?:en |au |un )?noirs? et blancs?\b/.test(t)) look(/\b(?:en )?noir et blanc\b/, "nb");
   for (const [w, l] of [["vi(?:f|fs|ve|ves)|satur\\w+", "vif"], ["cinema\\w*", "cinema"], ["chaud\\w*", "chaud"], ["froid\\w*", "froid"]] as [string, Look][]) look(new RegExp(`\\b(?:couleurs?|rendu|look|style|ambiance|filtre|teintes?)\\s+(?:plus |tres |bien )?(?:${w})\\b`), l);
   if (eat(/\b(?:normalis\w+|egalis\w+|augmente\w*|monte\w*)\s+(?:le |du |mon )?(?:volume|son|audio)\b|\b(?:volume|son) (?:normalise|plus fort|fort)\b/)) { auto().loud = -14; asked.add("loud"); }
   const act = eat(/\b(sans |masque\w* |cache\w* |pas de )?(?:affich\w+ |montr\w+ |avec )?(?:la |les |mes |l')?(?:frise(?: d'actions?)?|overlay(?: d'actions?)?|(?<=(?:affich\w+|montr\w+|avec|masque\w*|cache\w*|sans) (?:la |les |mes |l')?)(?:sorts|touches|actions))\b/);
@@ -105,6 +110,7 @@ export function compilePrompt(text: string, cat: Catalog): Draft {
   }
   if (eat(/\b(?:fond|arriere[- ]plan) floue?\b/)) { p.format.layout = "blur"; asked.add("format"); }
   if (eat(/\bdeux zones\b|\bsplit(?: screen)?\b|\bface ?cam\b/)) { p.format.layout = "split"; asked.add("format"); }
+  if (eat(/\b(?:pilote|mode) auto\w*\b|\bpilote\b|\badapte\w*(?:[- ]toi)?(?: tout)?(?: a (?:la|chaque) video)?\b/)) { auto().pilot = true; asked.add("pilot"); }
   if (eat(/\bexport\w*(?: (?:auto\w*|direct\w*|ensuite|a la fin|tout seul|la video))*/)) { p.export = true; asked.add("export"); }
   if (eat(/\b(?:de la |une? |avec |mets? )*(?:musique|bande[- ]son)\b/)) warn("non-gere", "La musique se choisit à la main : bouton « Modifier », étape 10.");
   const un = eat(/\b(?:emojis?|stickers?|bruitages?|effets? sonores?|voix off|voix|textes?)\b/); if (un) warn("non-gere", `« ${un[0].trim()} » : un preset ne sait pas encore le faire.`);
@@ -202,14 +208,14 @@ export function compilePrompt(text: string, cat: Catalog): Draft {
         chain = { end: (off ?? 0) + Math.round(len * 1000) };
         if (off !== undefined) { const b = Math.min(RULE_BOUNDS.offsetMs[1], Math.max(RULE_BOUNDS.offsetMs[0], off)); if (b !== off) warn("borne", `${name} : décalage ramené à ${fr(b / 1000)} s (10 s maximum).`); off = b; }
         for (const on of at) {
-          const anchored = TARGETS.some(z => z[0] === on), r: FxRule = { kind: k.fx!, on, ...base, ...(anchored && off !== undefined ? { offsetMs: off } : {}), ...(anchored ? { fallbackPolicy: policy ?? "skip" } : {}) };
+          const anchored = isAnchor(on), r: FxRule = { kind: k.fx!, on, ...base, ...(anchored && off !== undefined ? { offsetMs: off } : {}), ...(anchored ? { fallbackPolicy: policy ?? "skip" } : {}) };
           if (rules.some(q => q.kind === r.kind && q.on === r.on && q.offsetMs === r.offsetMs)) continue;
           rules.push(r); mine.push(r);
         }
       });
     });
   }
-  const anchored = rules.filter(r => TARGETS.some(z => z[0] === r.on));
+  const anchored = rules.filter(r => isAnchor(r.on));
   if (cool !== undefined) {
     const v = Math.min(RULE_BOUNDS.cooldownMs[1], Math.max(500, cool)); anchored.forEach(r => (r.cooldownMs = v));
     if (!anchored.length) warn("ambigu", "Délai entre deux effets ignoré : aucun effet posé sur un moment.");
@@ -314,6 +320,7 @@ export function describeRules(p: MontagePreset, asked: readonly string[], cat: C
   if (p.actions.on) add("actions", "⌨️", p.actions.visible ? "Affiche la frise d'actions" : "Masque la frise d'actions", "");
   if (p.title.on) add("title", "🅰️", "Titre au début", `« ${p.title.text} » · ${fr(p.title.dur)} s`);
   if (p.auto?.look && p.auto.look !== "none") add("look", "🎨", "Rendu couleur", { vif: "vif", cinema: "cinéma", chaud: "chaud", froid: "froid", nb: "noir et blanc" }[p.auto.look] + " · toute la vidéo");
+  if (p.auto?.pilot) add("pilot", "🤖", "Pilote automatique", "adapte marges, rythme, effets et son à chaque vidéo");
   if (p.auto?.loud) add("loud", "🔊", "Volume normalisé", `${p.auto.loud} LUFS`);
   if (p.auto?.captions) add("captions", "💬", "Sous-titres des moments", "« Double kill », « Dragon »…");
   if (p.auto && p.auto.fallback !== "auto") add("fallback", "🛟", "Si aucun moment", { whole: "garde la vidéo", silence: "coupe les silences", stop: "ne monte rien" }[p.auto.fallback]);
@@ -327,7 +334,7 @@ export function removeRule(p0: MontagePreset, id: string): MontagePreset {
   if (id.startsWith("fx:")) p.fx = p.fx.filter(r => ruleId(r) !== id);
   else if (id === "speed" || id === "zoom" || id === "spot" || id === "cut" || id === "format" || id === "trans" || id === "actions" || id === "title") p[id].on = false;
   else if (id === "export") p.export = false;
-  else if (p.auto) { if (id === "look") p.auto.look = "none"; else if (id === "loud") p.auto.loud = 0; else if (id === "captions") p.auto.captions = false; else if (id === "fallback") p.auto.fallback = "auto"; }
+  else if (p.auto) { if (id === "look") p.auto.look = "none"; else if (id === "loud") p.auto.loud = 0; else if (id === "pilot") delete p.auto.pilot; else if (id === "captions") p.auto.captions = false; else if (id === "fallback") p.auto.fallback = "auto"; }
   return p;
 }
 /** Exemples cliquables. */

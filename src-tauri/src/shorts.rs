@@ -140,7 +140,7 @@ pub struct OverlaySpec { pub path: String, pub src_in: f64, pub len: f64, pub at
 /// Effet de la piste « Effets » (temps = timeline de sortie) : punch, zin, zout, shake, flash, dip, vig, bars, mblur, glitch.
 /// `a` = intensite propre a l'effet (voir `fx_chain`).
 #[derive(Deserialize, Clone)]
-pub struct FxSpec { pub kind: String, pub s: f64, pub e: f64, pub a: f64 }
+pub struct FxSpec { pub kind: String, pub s: f64, pub e: f64, pub a: f64, /** Second reglage (contraste du noir et blanc). */ #[serde(default)] pub b: Option<f64> }
 
 #[derive(Deserialize)]
 pub struct StickerSpec { pub png: Vec<u8>, pub x: f64, pub y: f64, pub w: f64, pub start: f64, pub end: f64, #[serde(default = "full_op")] pub op: f64 }
@@ -308,7 +308,7 @@ fn trans_name(t: &str) -> Option<&'static str> {
         "fade" => "fade", "fadeblack" => "fadeblack", "slideleft" => "slideleft", "slideright" => "slideright",
         "slideup" => "slideup", "slidedown" => "slidedown", "wipeleft" => "wipeleft",
         "circleopen" => "circleopen", "zoomin" => "zoomin", "pixelize" => "pixelize",
-        "fadewhite" => "fadewhite", "hblur" => "hblur",
+        "fadewhite" => "fadewhite", "fadegrays" => "fadegrays", "hblur" => "hblur",
         _ => return None,
     })
 }
@@ -340,6 +340,9 @@ fn loud_chain(loud: f64) -> Option<String> {
     Some(format!("loudnorm=I={:.1}:TP=-1.5:LRA=11,aresample=48000", loud.clamp(-30.0, -8.0)))
 }
 
+/// Force du filtre `noise` a pleine quantite : donne un ecart-type de 20 sur 255, comme les tuiles de l'apercu (mesure).
+const GRAIN: f64 = 31.0;
+
 fn fx_push(parts: &mut Vec<String>, vl: &mut String, n: &mut usize, f: String) {
     *n += 1;
     let out = format!("fx{n}");
@@ -347,20 +350,36 @@ fn fx_push(parts: &mut Vec<String>, vl: &mut String, n: &mut usize, f: String) {
     *vl = out;
 }
 
+/// Effets rendus au maximum (la meme limite est dans montage.ts) : au-dela, le graphe ralentirait trop l'export.
+const FX_MAX: usize = 60;
+
+/// Fondus du son qui suivent l'ouverture (au tout debut) et la fermeture (a la toute fin). Vide : rien a ajouter. Memes regles que `edgeGain` (effects.ts).
+fn edge_audio(fx: &[FxSpec], total: f64) -> String {
+    fx.iter().take(FX_MAX).filter_map(|f| {
+        let (s, e) = (f.s.max(0.0), f.e.min(total));
+        if e - s < 0.05 { return None; }
+        match f.kind.as_str() {
+            "fadein" if s <= 0.05 => Some(format!(",afade=t=in:st={s:.3}:d={:.3}:curve=tri", e - s)),
+            "fadeout" if e >= total - 0.05 => Some(format!(",afade=t=out:st={s:.3}:d={:.3}:curve=tri", e - s)),
+            _ => None,
+        }
+    }).collect()
+}
+
 /// Chaine d'effets appliquee a la video composee (avant incrustations, textes et overlay d'actions).
 /// Les courbes et amplitudes sont celles de l'apercu de l'editeur. La camera (punch, zooms, shake) est regroupee en
 /// UN SEUL passage `scale` + `crop` par image, quel que soit le nombre d'effets.
 fn fx_chain(fx: &[FxSpec], ow: f64, oh: f64, total: f64, input: String, parts: &mut Vec<String>) -> String {
-    let list: Vec<(String, f64, f64, f64)> = fx.iter().take(60)
-        .map(|f| (f.kind.clone(), f.s.max(0.0), f.e.min(total), f.a))
-        .filter(|(_, s, e, _)| e - s >= 0.05 && *s < total).collect();
+    let list: Vec<(String, f64, f64, f64, Option<f64>)> = fx.iter().take(FX_MAX)
+        .map(|f| (f.kind.clone(), f.s.max(0.0), f.e.min(total), f.a, f.b))
+        .filter(|(_, s, e, a, _)| e - s >= 0.05 && *s < total && a.is_finite()).collect();
     if list.is_empty() { return input; }
     let (iw, ih) = (ow as i64, oh as i64);
     let (mut vl, mut n) = (input, 0usize);
 
     // 1) camera : zoom Z(t) et decalage (DX, DY) en pixels, somme de tous les effets actifs
     let (mut z, mut dx, mut dy, mut cam) = (String::from("1"), String::from("0"), String::from("0"), false);
-    for (k, s, e, a) in &list {
+    for (k, s, e, a, _) in &list {
         let len = e - s;
         let u = format!("((t-{s:.3})/{len:.3})");
         let g = format!("between(t,{s:.3},{e:.3})");
@@ -368,6 +387,11 @@ fn fx_chain(fx: &[FxSpec], ow: f64, oh: f64, total: f64, input: String, parts: &
             "punch" => { cam = true; z += &format!("+{g}*{:.4}*if(lt({u},0.2),1-pow(1-{u}/0.2,3),0.5+0.5*cos(PI*({u}-0.2)/0.8))", a.clamp(0.02, 0.6)); }
             "zin" => { cam = true; z += &format!("+{g}*{:.4}*(0.5-0.5*cos(PI*{u}))", a.clamp(0.02, 0.8)); }
             "zout" => { cam = true; z += &format!("+{g}*{:.4}*(0.5+0.5*cos(PI*{u}))", a.clamp(0.02, 0.8)); }
+            "impact" => {   // choc sec : zoom et saut vertical amortis ; le saut reste sous la marge du zoom
+                cam = true;
+                let k = format!("{g}*{:.4}*pow(1-{u},3)", a.clamp(0.02, 0.35));
+                z += &format!("+{k}"); dy += &format!("+{k}*{:.1}*sin(6*PI*{u})", oh * 0.3);
+            }
             "shake" => {
                 cam = true;
                 let a = a.clamp(0.002, 0.05);
@@ -383,7 +407,7 @@ fn fx_chain(fx: &[FxSpec], ow: f64, oh: f64, total: f64, input: String, parts: &
     }
 
     // 2) flou de mouvement, glitch RVB, vignette, bandes cinema (filtres actives sur la fenetre de l'effet)
-    for (k, s, e, a) in &list {
+    for (k, s, e, a, b) in &list {
         let len = e - s;
         let en = format!("between(t,{s:.3},{e:.3})");
         let u = format!("((t-{s:.3})/{len:.3})");
@@ -393,6 +417,16 @@ fn fx_chain(fx: &[FxSpec], ow: f64, oh: f64, total: f64, input: String, parts: &
                 let d = (a * ow).round().clamp(2.0, 70.0) as i64;
                 fx_push(parts, &mut vl, &mut n, format!("rgbashift=rh=-{d}:bh={d}:enable='{en}*lt(mod(t,0.12),0.06)'"));
             }
+            "chroma" => { let d = (a.clamp(0.0005, 0.02) * ow).round().max(1.0) as i64; fx_push(parts, &mut vl, &mut n, format!("rgbashift=rh=-{d}:bh={d}:enable='{en}'")); }
+            // part de gris et contraste : memes nombres que les filtres `grayscale` et `contrast` de l'apercu (fxBw, effects.ts)
+            "bw" => {
+                let (p, c, r) = (a.clamp(0.0, 1.0), b.filter(|x| x.is_finite()).unwrap_or(1.15).clamp(0.8, 1.6), (len / 4.0).min(0.15));
+                let i = if *s <= 0.01 { "1".to_string() } else { format!("(t-{s:.3})/{r:.3}") };
+                let o = if *e >= total - 0.01 { "1".to_string() } else { format!("({e:.3}-t)/{r:.3}") };
+                let k = format!("clip(min({i},{o}),0,1)");
+                fx_push(parts, &mut vl, &mut n, format!("eq=contrast='1+{:.4}*{k}':saturation='(1+{:.4}*{k})*(1-{p:.4}*{k})':eval=frame:enable='{en}'", c - 1.0, c - 1.0));
+            }
+            "grain" => fx_push(parts, &mut vl, &mut n, format!("noise=c0s={:.0}:c0f=t:enable='{en}'", (a.clamp(0.0, 1.0) * GRAIN).max(1.0))),
             "vig" => {
                 let amax = a.clamp(0.1, 1.0) * std::f64::consts::PI / 3.0;   // angle fort = vignette forte ; 0 = aucun effet
                 fx_push(parts, &mut vl, &mut n, format!("vignette=angle='{amax:.4}*min(1,min({u}/0.25,(1-{u})/0.25))':eval=frame:enable='{en}'"));
@@ -409,16 +443,20 @@ fn fx_chain(fx: &[FxSpec], ow: f64, oh: f64, total: f64, input: String, parts: &
     }
 
     // 3) flash blanc et fondu au noir : calque de couleur dont l'opacite suit une enveloppe (fondu entrant puis sortant)
-    for (i, (k, s, e, a)) in list.iter().enumerate() {
+    for (i, (k, s, e, a, _)) in list.iter().enumerate() {
         let len = e - s;
-        let (col, op, din) = match k.as_str() {
-            "flash" => ("white", a.clamp(0.1, 1.0), (len * 0.15).min(0.04).max(0.01)),
-            "dip" => ("black", a.clamp(0.1, 1.0), len / 2.0),
-            _ => continue,
+        let (col, op) = match k.as_str() { "flash" => ("white", a.clamp(0.1, 1.0)), "dip" | "fadein" | "fadeout" => ("black", a.clamp(0.1, 1.0)), _ => continue };
+        let fades = match k.as_str() {
+            "fadein" => format!("fade=t=out:st={s:.3}:d={len:.3}:alpha=1"),
+            "fadeout" => format!("fade=t=in:st={s:.3}:d={len:.3}:alpha=1"),
+            _ => {
+                let din = if k == "flash" { (len * 0.15).min(0.04).max(0.01) } else { len / 2.0 };
+                format!("fade=t=in:st={s:.3}:d={din:.3}:alpha=1,fade=t=out:st={:.3}:d={:.3}:alpha=1", s + din, (len - din).max(0.01))
+            }
         };
-        let dout = (len - din).max(0.01);
-        parts.push(format!("color=c={col}:s={iw}x{ih}:r=60:d={total:.3},format=yuva420p,fade=t=in:st={s:.3}:d={din:.3}:alpha=1,fade=t=out:st={:.3}:d={dout:.3}:alpha=1,colorchannelmixer=aa={op:.3}[fk{i}]", s + din));
-        parts.push(format!("[{vl}][fk{i}]overlay=eof_action=pass[fo{i}]"));
+        parts.push(format!("color=c={col}:s={iw}x{ih}:r=60:d={total:.3},format=yuva420p,{fades},colorchannelmixer=aa={op:.3}[fk{i}]"));
+        // hors de sa fenetre, le calque ne coute rien et ne peut pas masquer l'image
+        parts.push(format!("[{vl}][fk{i}]overlay=eof_action=pass:enable='between(t,{s:.3},{:.3})'[fo{i}]", e + 0.02));
         vl = format!("fo{i}");
     }
     vl
@@ -672,7 +710,9 @@ async fn render(say: &(dyn Fn(f64) + Send + Sync), dir: PathBuf, spec: ShortSpec
         mix += &format!("[oa{k}]");
         cnt += 1;
     }
-    let loud = loud_chain(spec.loud).map(|f| format!(",{f}")).unwrap_or_default();   // sur le mixage final (jeu, musique, incrustations)
+    // sans normalisation, un limiteur evite la saturation quand musique et jeu s'additionnent ; les fondus d'ouverture et de fermeture passent en dernier
+    let limit = if cnt > 1 && loud_chain(spec.loud).is_none() { ",alimiter=limit=0.97:level=disabled" } else { "" };
+    let loud = loud_chain(spec.loud).map(|f| format!(",{f}")).unwrap_or_default() + limit + &edge_audio(&spec.fx, total);   // sur le mixage final (jeu, musique, incrustations)
     if cnt > 1 { parts.push(format!("{mix}amix=inputs={cnt}:duration=first:normalize=0{loud}[aout]")); }
     else { parts.push(format!("[{main_lab}]anull{loud}[aout]")); }
 
@@ -916,6 +956,55 @@ mod tests_lot {
         let bad = d.join("x.mp4part"); std::fs::write(&bad, b"rien").unwrap(); assert!(normalize::check_export(&bad, 2.0).await.is_err());
         std::fs::copy(&v, &bad).unwrap(); assert!(normalize::check_export(&bad, 6.0).await.is_ok() && normalize::check_export(&bad, 30.0).await.is_err());
         std::fs::remove_dir_all(d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests_effets {
+    use super::*;
+    const KINDS: [&str; 16] = ["punch", "impact", "zin", "zout", "shake", "flash", "dip", "fadein", "fadeout", "bw", "vig", "bars", "grain", "mblur", "chroma", "glitch"];
+    fn fx(kind: &str, s: f64, e: f64, a: f64, b: Option<f64>) -> FxSpec { FxSpec { kind: kind.into(), s, e, a, b } }
+    fn graph(l: &[FxSpec], total: f64) -> (String, String) { let mut p = Vec::new(); let v = fx_chain(l, 320.0, 180.0, total, "0:v".into(), &mut p); (p.join(";"), v) }
+    /// Moyennes R, V, B de chaque image, et taille, apres les effets ; None sans ffmpeg.
+    async fn frames(src: &str, l: &[FxSpec], total: f64) -> Option<Vec<Vec<u8>>> {
+        let (g, v) = graph(l, total);
+        let g = if g.is_empty() { "[0:v]null[z]".to_string() } else { format!("{g};[{v}]null[z]") };
+        let o = ffmpeg_cmd().args(["-v", "error", "-f", "lavfi", "-i", &format!("{src}{}s=320x180:r=30:d={total},format=yuv420p", if src.contains('=') { ":" } else { "=" }), "-filter_complex", &g, "-map", "[z]", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]).output().await.ok()?;
+        assert!(o.status.success(), "{g}\n{}", String::from_utf8_lossy(&o.stderr));
+        Some(o.stdout.chunks(320 * 180 * 3).map(<[u8]>::to_vec).collect())
+    }
+    fn mean(f: &[u8]) -> [f64; 3] { let mut m = [0.0; 3]; for p in f.chunks(3) { for c in 0..3 { m[c] += f64::from(p[c]); } } m.map(|x| x / (f.len() / 3) as f64) }
+    #[test]
+    fn sons_des_bords() {
+        assert_eq!(edge_audio(&[fx("fadein", 0.0, 0.5, 1.0, None), fx("fadeout", 9.2, 12.0, 1.0, None)], 10.0), ",afade=t=in:st=0.000:d=0.500:curve=tri,afade=t=out:st=9.200:d=0.800:curve=tri");
+        assert_eq!(edge_audio(&[fx("fadein", 3.0, 4.0, 1.0, None), fx("fadeout", 5.0, 6.0, 1.0, None), fx("dip", 0.0, 1.0, 1.0, None)], 10.0), "");   // au milieu : l'image seule
+        assert!(graph(&[fx("bw", 0.0, 2.0, f64::NAN, None), fx("inconnu", 0.0, 1.0, 1.0, None)], 5.0).0.is_empty());
+    }
+    #[tokio::test]
+    async fn chaque_effet_se_rend_sans_perdre_d_image() {
+        let Some(base) = frames("testsrc2", &[], 2.0).await else { return };
+        for k in KINDS {
+            for (s, e) in [(0.0, 2.0), (0.5, 1.5)] {
+                let f = frames("testsrc2", &[fx(k, s, e, if k == "bars" { 2.35 } else if matches!(k, "shake" | "glitch" | "mblur" | "chroma") { 0.02 } else { 0.8 }, Some(1.2))], 2.0).await.unwrap();
+                assert_eq!(f.len(), base.len(), "{k}");
+                if s > 0.0 { let d = mean(&f[3]).iter().zip(mean(&base[3])).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max); assert!(d < 1.5, "{k} agit hors de sa fenetre : {d}"); assert_ne!(f[24 - 1], base[24 - 1], "{k} sans effet"); }
+            }
+        }
+        let all: Vec<FxSpec> = KINDS.iter().map(|k| fx(k, 0.2, 1.8, 0.3, None)).collect();   // tout empile
+        assert_eq!(frames("testsrc2", &all, 2.0).await.unwrap().len(), base.len());
+    }
+    /// Memes nombres que l'apercu : gris = luminance bt709, contraste autour du gris moyen, voiles lineaires, bruit d'ecart-type 20.
+    #[tokio::test]
+    async fn valeurs_identiques_a_l_apercu() {
+        let Some(f) = frames("color=c=0xC86432", &[fx("bw", 0.0, 2.0, 1.0, Some(1.0))], 2.0).await else { return };
+        let g = mean(&f[20]); assert!(g.iter().all(|x| (x - g[0]).abs() < 3.5), "pas gris : {g:?}");
+        let f = frames("color=c=0xC0C0C0", &[fx("bw", 0.0, 2.0, 1.0, Some(1.5))], 2.0).await.unwrap(); let want = (192.0 - 127.5) * 1.5 + 127.5; assert!((mean(&f[20])[0] - want).abs() < 6.0, "{:?} {want}", mean(&f[20]));
+        let f = frames("color=c=0xC0C0C0", &[fx("fadeout", 1.0, 2.0, 1.0, None)], 2.0).await.unwrap(); let m = mean(&f[45])[0]; assert!((m - 96.0).abs() < 8.0, "{m}"); assert!(mean(&f[59])[0] < 12.0);
+        let f = frames("color=c=0xC0C0C0", &[fx("fadein", 0.0, 1.0, 1.0, None)], 2.0).await.unwrap(); assert!(mean(&f[0])[0] < 8.0 && (mean(&f[40])[0] - 192.0).abs() < 2.0);
+        let f = frames("color=c=0x808080", &[fx("grain", 0.0, 2.0, 1.0, None)], 2.0).await.unwrap(); let m = mean(&f[9])[0]; let sd = (f[9].chunks(3).map(|p| (f64::from(p[0]) - m).powi(2)).sum::<f64>() / f64::from(320 * 180)).sqrt();
+        println!("grain {sd:.1}"); assert!((m - 128.0).abs() < 2.0 && (sd - 20.0).abs() < 4.0, "grain : moyenne {m}, ecart-type {sd}"); assert_ne!(f[9], f[10]);
+        // le coup d'impact ne montre jamais un bord noir
+        let f = frames("color=c=white", &[fx("impact", 0.0, 1.0, 0.3, None)], 1.0).await.unwrap(); for x in &f { assert!(x.iter().all(|p| *p > 240)); }
     }
 }
 

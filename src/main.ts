@@ -1,7 +1,7 @@
 import { confirmDialog, contextMenu, inlineRename } from "./dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, prepareExport, fxDefaults, transKnown, pickMusicFile, EdGame } from "./editor";
+import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, prepareExport, autoDeps, pickMusicFile, EdGame } from "./editor";
 import { targetOf, type Target } from "./montage";
 import { CAP_KEY, CAP_LABEL, clock, elapsedMs, IDLE, loadCap, validExe, type AppSrc, type CapState, type Sources } from "./capture";
 import { leaveRecordPage, renderRecordPage, type RecordHost } from "./recordpage";
@@ -13,17 +13,16 @@ import { onSettled, tagsHtml, takeMontages } from "./highlightflow";
 import { pageChanged } from "./motion";
 import { bumpVideo, movePaths, mp4Html, newlyFailed, newlyReady, VIDEO_EXT, videoUrl, type Mp4Item } from "./mp4";
 import { chosenPreset, choosePreset, listPresets, getPreset } from "./presetstore";
-import { autoAssemble, Cancelled, type Deps, type MediaInfo, type MontagePlan } from "./autoassemble";
+import { autoAssemble, Cancelled, type MediaInfo, type MontagePlan } from "./autoassemble";
 import { addItem, patchItem, queueItems, setInGame, type MontageSource } from "./renderqueue";
 import { applyPar } from "./batch";
 import { exportReady, openBatch, type BatchHost, type Pick } from "./batchui";
-import { emptyData, loadData, readScreen } from "./screen";
 import { renderPresetsPage, leavePresetsPage, type PresetsHost, type Source } from "./presetspage";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { indicator } from "./autosave";
 import { label } from "./labels";
-import { prefs, savePrefs, resetPrefs, loadPrefs, applyPrefs, setSize, defaults, NAVS, PANELS, SIZE_BOUNDS } from "./prefs";
+import { prefs, savePrefs, resetPrefs, loadPrefs, setSize, commitScale, SCALE, defaults, NAVS, PANELS, SIZE_BOUNDS } from "./prefs";
 import { mountShare, copyWithFeedback, linkFor } from "./share";
 import { notify, jobStart, jobUpdate, jobEnd, jobRunning, bindActivity, openActivity, ACTIVITY_BTN, type Level, type NoteAct } from "./jobs";
 import { openKeyHelp } from "./keyhelp";
@@ -1003,24 +1002,6 @@ async function editClip(c: { path: string; name: string }) {
 }
 
 /* ---- Montage auto : une video -> le preset choisi -> le short exporte ---- */
-/** Ce dont le pipeline (autoassemble.ts) a besoin : sonde ffmpeg, lecture du score a l'ecran, silences, catalogues de l'editeur. */
-let reading: Promise<unknown> = Promise.resolve();
-const autoDeps: Deps = {
-  ready: video => invoke<string>("mp4_ensure", { video, repair: false }),
-  probe: video => invoke<MediaInfo>("media_info", { video }),
-  readEvents: (c, d) => {   // une lecture d'ecran a la fois : un lot de clips attend son tour au lieu d'echouer
-    const r = reading.catch(() => { /* la lecture precedente a deja signale son echec */ }).then(async () => (await readScreen(c.id, c.video, [[0, d]], loadData(c.id) ?? emptyData())).events);
-    reading = r; return r;
-  },
-  sound: async (video, db, min, d) => {
-    const out: [number, number][] = []; let t = 0;
-    for (const [a, b] of await invoke<[number, number][]>("silences", { video, db, min })) { if (a > t) out.push([t, Math.min(a, d)]); t = Math.max(t, b); }
-    if (t < d) out.push([t, d]);
-    return out;
-  },
-  labelOf: (c, e) => label(c as never, e as never).title, fxDef: fxDefaults, transOk: transKnown,
-  store: { get: lsGet, set: (k, x) => localStorage.setItem(k, x) },
-};
 /** Montage automatique : analyse en arriere-plan, puis le montage s'ouvre pret a retoucher (et s'exporte si demande).
  *  Si l'utilisateur est passe a autre chose entre-temps, rien ne s'ouvre tout seul : le montage l'attend dans la file (onglet Presets). */
 async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: string, exportAfter: boolean, quiet = false) {
@@ -1036,7 +1017,7 @@ async function launchAuto(name: string, load: () => Promise<EdGame>, presetId: s
       go("editor");
       openEditor(data, { toast, back: () => go("editor"), changed: () => { refresh(); } }, 0, null, { preset: plan.preset, export: exp, plan, itemId: it.id });
     };
-    patchItem(it.id, { status: "pret", pct: null, text: plan.notes.join(" · "), open: () => openPlan(false), source: { game: data, plan } });
+    patchItem(it.id, { status: "pret", pct: null, ...(plan.preset.name !== p.name ? { preset: `${p.name} → ${plan.preset.name}` } : {}), text: plan.notes.join(" · "), open: () => openPlan(false), source: { game: data, plan } });
     if (quiet) return;   // lot prepare en arriere-plan : chacun attend dans la file
     if (here === visit && !isEditorOpen() && !document.querySelector("#page :is(.pedit, .pgn)")) openPlan(exportAfter);   // jamais par-dessus un preset en cours d'edition
     else notify(`Montage prêt : ${name}`, { level: "ok", acts: [{ label: "Ouvrir", run: () => openPlan(exportAfter) }] });
@@ -1071,7 +1052,7 @@ const batchHost: BatchHost = {
       const p = getPreset(id) ?? chosenPreset(), k = x.key.slice(2);
       return { key: `${x.key}|${p.id}`, label: x.label, preset: p.name, name: `${x.label} - ${p.name}`, prepare: async o => {
         const c = clips.find(y => y.path === k), g = games.find(y => y.id === k); if (!c && !g) throw new Error("Cette vidéo n'existe plus");
-        const game = c ? await clipData(c) : await fullGame(g!), plan = await autoAssemble(game, p.id, autoDeps, o);
+        const game = c ? await clipData(c) : await fullGame(g!), plan = await autoAssemble(game, p.id, autoDeps, o); o.keep({ game, plan });
         return prepareExport({ game: { ...game, video: plan.video ?? game.video }, plan, ...o });
       } };
     } });
@@ -1409,8 +1390,8 @@ function renderSettings() {
     </div>
     <h3 class="sec">Accessibilité</h3>
     <div class="card" id="a11y">
-      <div class="set"><div><b>Échelle de l'interface</b><small>Agrandit ou réduit tout (texte compris) : ${prefs.a11y.scale} %.</small></div>
-        <input type="range" id="asc" min="80" max="160" step="10" value="${prefs.a11y.scale}" aria-label="Échelle de l'interface" style="width:180px"></div>
+      <div class="set"><div><b>Échelle de l'interface</b><small id="asch">Agrandit ou réduit tout, texte compris.</small></div>
+        <span class="zset"><output id="ascv" for="asc">${prefs.a11y.scale} %</output><input type="range" id="asc" min="${SCALE.min}" max="${SCALE.max}" step="${SCALE.step}" value="${prefs.a11y.scale}" aria-label="Échelle de l'interface" aria-describedby="asch"><button class="btn s" id="ascr" title="Revenir à la taille normale"${prefs.a11y.scale === SCALE.def ? " disabled" : ""}>100 %</button></span></div>
       <div class="set"><div><b>Contraste</b><small>« Élevé » : fond noir/blanc pur, bordures nettes.</small></div>
         <div class="seg" data-a="contrast">${[["normal", "Normal"], ["high", "Élevé"]].map(([v2, l]) => `<button data-v="${v2}" class="${prefs.a11y.contrast === v2 ? "on" : ""}">${l}</button>`).join("")}</div></div>
       <div class="set"><div><b>Couleur d'accent</b><small>Boutons, sélection, focus.</small></div>
@@ -1446,8 +1427,20 @@ function renderSettings() {
   $("#urst").onclick = async () => { const d = defaults(); prefs.nav = d.nav; prefs.panels = d.panels; prefs.sizes = d.sizes; await savePrefs(); toast("Layout réinitialisé"); renderSettings(); };
   $("#uall").onclick = async () => { await resetPrefs(); toast("Préférences réinitialisées"); renderSettings(); };
   const A = prefs.a11y, ac = $<HTMLInputElement>("#asc");
-  ac.oninput = () => { A.scale = Number(ac.value); applyPrefs(); };
-  ac.onchange = () => void persist("Échelle enregistrée");
+  // pendant le glisser, seul le chiffre change : l'echelle s'applique au relachement (voir commitScale)
+  const showScale = (moving = false) => {
+    $("#ascv").textContent = `${ac.value} %`; ac.setAttribute("aria-valuetext", `${ac.value} %`); $<HTMLButtonElement>("#ascr").disabled = !moving && prefs.a11y.scale === SCALE.def;
+    $("#asch").textContent = moving && Number(ac.value) !== prefs.a11y.scale ? "Relâche pour appliquer." : "Agrandit ou réduit tout, texte compris.";
+  };
+  const setScale = async (x: number) => {
+    const y = ac.getBoundingClientRect().top, ok = commitScale(x); ac.value = String(prefs.a11y.scale); showScale();
+    let sc: HTMLElement | null = ac.parentElement; while (sc && !(sc.scrollHeight > sc.clientHeight && /auto|scroll/.test(getComputedStyle(sc).overflowY))) sc = sc.parentElement;
+    if (sc) sc.scrollTop += (ac.getBoundingClientRect().top - y) / (prefs.a11y.scale / 100);   // la barre reste a la meme hauteur a l'ecran
+    if (await ok === false) toast("Enregistrement impossible");
+  };
+  ac.oninput = () => showScale(true); ac.onchange = () => void setScale(Number(ac.value));
+  ac.onpointercancel = () => { ac.value = String(prefs.a11y.scale); showScale(); };   // geste interrompu par Windows : rien ne change
+  $("#ascr").onclick = () => { ac.focus({ preventScroll: true }); void setScale(SCALE.def); };
   document.querySelectorAll<HTMLElement>("#a11y .seg[data-a] button").forEach(b => b.onclick = () => { A.contrast = b.dataset.v === "high" ? "high" : "normal"; void persist(); });
   $<HTMLInputElement>("#aac").onchange = e => { A.accent = (e.target as HTMLInputElement).value; void persist(); };
   $("#aacr").onclick = () => { A.accent = ""; void persist(); };
@@ -1502,7 +1495,7 @@ async function toggleAuto() {
 }
 const afterPref = async (ok: Promise<boolean>, msg: string) => { toast((await ok) ? msg : "Enregistrement impossible"); if (page === "settings" && !cur) void renderSettings(); };
 const setTheme = (t: "dark" | "light" | "auto") => { prefs.theme = t; return afterPref(savePrefs(), "Thème enregistré"); };
-const rescale = (d: number) => { prefs.a11y.scale = clamp(prefs.a11y.scale + d, 80, 160); applyPrefs(); return afterPref(savePrefs(), `Échelle de l'interface : ${prefs.a11y.scale} %`); };
+const rescale = (d: number) => { const ok = commitScale(prefs.a11y.scale + d).then(x => x !== false); return afterPref(ok, `Échelle de l'interface : ${prefs.a11y.scale} %`); };
 function registerApp() {
   const vis = prefs.nav.order.filter(x => x === "settings" || !prefs.nav.hidden.includes(x)), G = "Général";
   registerCmds("app", [

@@ -1,7 +1,7 @@
 /* Source unique des presets de montage : lecture, creation, modification, suppression, favoris et notification des ecrans ouverts.
    Le stockage reste celui de montage.ts (cle `vmont`) : les presets deja enregistres sont repris tels quels. Les favoris sont une liste
    d'identifiants a part (`vmont:fav`) : un preset integre, qui n'est jamais enregistre, peut donc etre favori lui aussi. Aucun DOM. */
-import { allPresets, blankPreset, BUILTIN, getAuto, getOne, loadPresets, onePreset, sanitizePreset, savePresets, setAuto, setOne, type MontagePreset } from "./montage";
+import { allPresets, AUTO_ID, blankPreset, BUILTIN, getAuto, getOne, loadPresets, onePreset, sanitizePreset, savePresets, setAuto, setOne, type MontagePreset } from "./montage";
 
 export const MAX_PRESETS = 40;
 const FAV = "vmont:fav", MAX = MAX_PRESETS;
@@ -20,10 +20,10 @@ function write(list: MontagePreset[]): boolean {
   try { return localStorage.getItem("vmont") === JSON.stringify(clean); } catch { return false; }
 }
 
-/** Tous les presets, favoris en premier (l'ordre d'origine est garde dans chaque groupe), avec `isFavorite`. */
+/** Tous les presets, favoris en premier puis « Automatique » (l'ordre d'origine est garde dans chaque groupe), avec `isFavorite`. */
 export function listPresets(): MontagePreset[] {
   const f = new Set(favs()), l = allPresets().map(p => ({ ...p, isFavorite: f.has(p.id) }));
-  return [...l.filter(p => p.isFavorite), ...l.filter(p => !p.isFavorite)];
+  const rank = (p: MontagePreset) => (p.isFavorite ? 0 : p.id === AUTO_ID ? 1 : 2); return l.sort((a, b) => rank(a) - rank(b));   // « Automatique » juste apres les favoris
 }
 export const getPreset = (id: string): MontagePreset | null => listPresets().find(p => p.id === id) ?? null;
 /** Preset choisi pour le montage auto, avec `isFavorite`. */

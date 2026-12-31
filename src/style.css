@@ -1509,3 +1509,15 @@ body.a-calm :is(.btn, .nav, .chip, .seg button, .switch, .sw-c, .caprun):active 
 .bx-p .pq { margin: 0; }
 .pq-i[data-s=pause] { --c: var(--warn); }
 :root[data-contrast=high] :is(.sheet > .dlg, .bx-l, .pc-t, .pc-c) { border-width: 2px; }
+
+/* Echelle de l'interface (Accessibilite) : largeurs fixes, le chiffre ne deplace jamais la barre pendant le glisser. */
+.zset { display: flex; align-items: center; gap: 10px; flex: none; } .zset input { width: 180px; accent-color: var(--gold); cursor: grab; touch-action: none; } .zset input:active { cursor: grabbing; }
+.zset output { width: 5ch; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--gold2); } #asch { display: block; min-height: 1.4em; }
+
+/* Rapport du montage automatique (.rap) et reglages d'effet d'un preset. */
+.rap .pc-h { margin-bottom: var(--sp4); }
+.rap-s { --c: var(--hex); padding: 10px 14px; border-left: 3px solid var(--c); background: color-mix(in srgb, var(--c) 7%, transparent); } .rap-s + .rap-s { margin-top: var(--sp2); }
+.rap-s[data-k=preset] { --c: var(--gold); } .rap-s[data-k=garde] { --c: var(--warn); }
+.rap-s h3 { margin: 0 0 4px; font-size: var(--fs-s); font-weight: 600; color: color-mix(in srgb, var(--c) 75%, var(--tx)); }
+.rap-s ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; } .rap-s li { line-height: 1.45; overflow-wrap: anywhere; }
+:is(#pn, .pedit) .mpfd input[type=range] { width: 46%; min-height: 0; padding: 0; accent-color: var(--gold); }

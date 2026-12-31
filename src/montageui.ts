@@ -1,11 +1,13 @@
 /* Panneau « Presets » de l'editeur : liste (un clic = montage automatique), edition d'une recette, capture du style actuel, import / export.
    Le formulaire sert aussi a l'onglet « Presets » (openPresetForm). Aucune logique de montage ici (voir montage.ts) et aucune ecriture directe
    (voir presetstore.ts) : ce module ne manipule que le DOM de son panneau. */
-import { autoName, blankPreset, defaultAuto, FALLBACKS, fromType, getAuto, loadPresets, LOOKS, sanitizePreset, RULE_BOUNDS, TARGETS, TYPES, uniqueName, FX_TARGETS, type AutoRecipe, type FxRule, type MontagePreset, type PFrame, type PMusic, type POverlay, type Target } from "./montage";
+import { autoName, blankPreset, defaultAuto, FALLBACKS, fromType, getAuto, loadPresets, LOOKS, sanitizePreset, RULE_BOUNDS, isAnchor, TARGETS, TYPES, uniqueName, FX_TARGETS, type AutoRecipe, type FxRule, type MontagePreset, type PFrame, type PMusic, type POverlay, type Target } from "./montage";
 import { choosePreset, chosenPreset, createPreset, deletePreset, duplicatePreset, isBuiltin, listPresets, savePreset, setFavorite, setOpenPreset } from "./presetstore";
 import { decodePreset, encodePreset, findClash, MAX_CODE, type Clash } from "./presetcode";
 import { describeRules, validateDraft, type Catalog } from "./promptpreset";
 import { openSheet } from "./dialog";
+import { FXD, isFx } from "./effects";
+import { TOPICS, type MontagePlan } from "./autoassemble";
 
 export interface MHost {
   /** Applique le preset au montage en cours (annulable d'un Ctrl+Z). Absent hors de l'editeur (onglet Presets). */ apply?(p: MontagePreset): void;
@@ -31,8 +33,8 @@ const CAL: [key: "offsetMs" | "cooldownMs" | "priority", label: string, div: num
   ["priority", "Priorité (0 à 10)", 1, 1, "5", "Si deux lignes posent le même effet au même endroit, la plus prioritaire le garde. Vide = 5."],
 ];
 const NONE: [string, string][] = [["", "Comme d'habitude"], ["skip", "Ignorer l'effet"], ["start", "Le poser au début"]];
-const anchored = (r: FxRule) => TARGETS.some(t => t[0] === r.on);
-const calSet = (r: FxRule) => CAL.some(([k]) => r[k] !== undefined) || r.fallbackPolicy === "start";
+const anchored = (r: FxRule) => isAnchor(r.on);
+const calSet = (r: FxRule) => r.a !== undefined || r.b !== undefined || r.len !== undefined || CAL.some(([k]) => r[k] !== undefined) || r.fallbackPolicy === "start";
 const calOpen = new WeakSet<FxRule>();   // volets « Calage » ouverts, gardes quand le formulaire est reaffiche
 
 let view: "list" | "pick" | "edit" = "list", draft: MontagePreset | null = null, isNew = false;
@@ -57,6 +59,7 @@ export function summary(p: MontagePreset, fxName: (k: string) => string = k => k
   if (p.overlay) out.push("Overlay perso");
   if (p.music) out.push(`Musique : ${p.music.name.slice(0, 24)}`);
   if (p.auto && p.auto.look !== "none") out.push(`Couleur : ${LOOKS.find(l => l[0] === p.auto!.look)?.[1] ?? p.auto.look}`);
+  if (p.auto?.pilot) out.unshift("🤖 Pilote");
   if (p.auto?.loud) out.push("Volume normalisé");
   if (p.auto?.captions) out.push("Sous-titres");
   if (p.auto && p.auto.fallback !== "auto") out.push(`Sans moment : ${(FALLBACKS.find(f => f[0] === p.auto!.fallback)?.[1] ?? p.auto.fallback).toLowerCase()}`);
@@ -128,6 +131,13 @@ export function importDialog(h: { toast(m: string): void; fxList(): [string, str
     s.close(); h.toast(k === "keep" ? `« ${r.name} » était déjà chez toi` : k === "replace" ? `Preset « ${r.name} » remplacé` : `Preset « ${r.name} » importé`); done(r);
   };
   txt.focus();
+}
+/** Fenetre « Pourquoi ce montage ? » : les decisions du montage automatique, par theme. */
+export function reportSheet(plan: Pick<MontagePlan, "preset" | "stats" | "report" | "cached">) {
+  const l = plan.report ?? [], st = plan.stats, s = openSheet({ title: "Pourquoi ce montage ?", cls: "rap", body: `<div class="pc-h"><span class="mpi" aria-hidden="true">${esc(plan.preset.ico)}</span><div><b>${esc(plan.preset.name)}</b><small>${st.moments} moment${st.moments > 1 ? "s" : ""} · ${st.segs} séquence${st.segs > 1 ? "s" : ""} · ${st.total.toFixed(1).replace(".", ",")} s · ${st.fx} effet${st.fx > 1 ? "s" : ""}</small></div></div>
+    ${l.length ? TOPICS.map(([k, t]) => { const x = l.filter(y => y.topic === k); return x.length ? `<section class="rap-s" data-k="${k}"><h3>${t}</h3><ul>${x.map(y => `<li>${esc(y.text)}</li>`).join("")}</ul></section>` : ""; }).join("") : `<p class="hint">Aucun détail pour ce montage.</p>`}
+    ${plan.cached ? `<p class="hint">Même vidéo, même preset : plan repris de la mémoire.</p>` : ""}<div class="dact"><button class="btn pri" data-x>Fermer</button></div>` });
+  s.$("[data-x]")!.onclick = s.close; s.$("[data-x]")!.focus();
 }
 /** Prepare le formulaire pour `p` : un preset integre est personnalise dans une copie. */
 function startEdit(p: MontagePreset) {
@@ -204,14 +214,20 @@ const get = (o: unknown, path: string): unknown => path.split(".").reduce<unknow
 function set(o: unknown, path: string, v: unknown) { const ks = path.split("."), last = ks.pop()!; const t = ks.reduce<Record<string, unknown>>((a, k) => a[k] as Record<string, unknown>, o as Record<string, unknown>); t[last] = v; }
 
 /** Vrai si l'etape « Automatisation » change quelque chose au montage. */
-const autoOn = (a: AutoRecipe | undefined) => !!a && (a.fallback !== "auto" || a.look !== "none" || a.loud !== 0 || a.captions);
+const autoOn = (a: AutoRecipe | undefined) => !!a && (!!a.pilot || a.fallback !== "auto" || a.look !== "none" || a.loud !== 0 || a.captions);
 
 function renderEdit(pn: HTMLElement, h: MHost) {
   const d = draft!, fxs = h.fxList(), trs = h.transList(), au = d.auto ?? defaultAuto();   // au : valeurs affichees, `d.auto` n'est cree qu'au premier changement
-  const cal = (r: FxRule, i: number) => `<details class="mpfd" data-cald="${i}"${calOpen.has(r) ? " open" : ""}><summary>Calage <small class="mu">${calSet(r) ? "personnalisé" : ""}</small></summary>
-    ${CAL.map(([k, l, div, step, ph, hint]) => line(l, `<input class="tx" type="number" min="${RULE_BOUNDS[k][0] / div}" max="${RULE_BOUNDS[k][1] / div}" step="${step}" placeholder="${ph}" data-cal="${i}.${k}" value="${r[k] === undefined ? "" : r[k] / div}" aria-label="${l}" title="${hint}">`)).join("")}
-    ${line("Si aucun moment", `<select data-cal="${i}.fallbackPolicy" aria-label="Si aucun moment pour cet effet">${opt(NONE, r.fallbackPolicy ?? "")}</select>`)}</details>`;
-  const fxRow = (r: FxRule, i: number) => `<div class="mpf"><select data-fx="${i}.kind" aria-label="Effet">${opt(fxs, r.kind)}</select><select data-fx="${i}.on" aria-label="Quand">${opt(FX_TARGETS, r.on)}</select><button class="btn s" data-fxdel="${i}" title="Retirer cet effet" aria-label="Retirer cet effet">×</button>${anchored(r) ? cal(r, i) : ""}</div>`;
+  const cal = (r: FxRule, i: number) => {
+    const e = isFx(r.kind) ? FXD[r.kind] : null, range = (k: "a" | "b", l: string, v: number, x: { lo: number; hi: number; step: number }, fmt: (n: number) => string) => line(`${l} : <b>${fmt(v)}</b>`, `<input type="range" min="${x.lo}" max="${x.hi}" step="${x.step}" value="${v}" data-fa="${i}.${k}" aria-label="${l}">`);
+    return `<details class="mpfd" data-cald="${i}"${calOpen.has(r) ? " open" : ""}><summary>Réglages <small class="mu">${calSet(r) ? "personnalisé" : ""}</small></summary>
+    ${e ? range("a", e.param, r.a ?? e.a, e, e.fmt) + (e.b ? range("b", e.b.param, r.b ?? e.b.def, e.b, e.b.fmt) : "") : ""}
+    ${r.on === "whole" && r.kind !== "dip" ? "" : line("Durée (s)", `<input class="tx" type="number" min="${RULE_BOUNDS.len[0]}" max="${RULE_BOUNDS.len[1]}" step="0.1" placeholder="${String(e?.len ?? 0.6).replace(".", ",")}" data-cal="${i}.len" value="${r.len ?? ""}" aria-label="Durée" title="Vide = durée habituelle de l'effet.">`)}
+    ${anchored(r) ? `${CAL.map(([k, l, div, step, ph, hint]) => line(l, `<input class="tx" type="number" min="${RULE_BOUNDS[k][0] / div}" max="${RULE_BOUNDS[k][1] / div}" step="${step}" placeholder="${ph}" data-cal="${i}.${k}" value="${r[k] === undefined ? "" : r[k] / div}" aria-label="${l}" title="${hint}">`)).join("")}
+    ${line("Si aucun moment", `<select data-cal="${i}.fallbackPolicy" aria-label="Si aucun moment pour cet effet">${opt(NONE, r.fallbackPolicy ?? "")}</select>`)}` : ""}
+    ${d.fx.length > 1 ? line("Ordre des calques", `<span class="edrow"><button class="btn s" data-fxmv="${i}:-1" title="Cet effet passe sous le précédent"${i ? "" : " disabled"}>↑ Plus tôt</button><button class="btn s" data-fxmv="${i}:1" title="Cet effet passe par-dessus le suivant"${i < d.fx.length - 1 ? "" : " disabled"}>↓ Plus tard</button></span>`) : ""}</details>`;
+  };
+  const fxRow = (r: FxRule, i: number) => `<div class="mpf"><select data-fx="${i}.kind" aria-label="Effet">${opt(fxs, r.kind)}</select><select data-fx="${i}.on" aria-label="Quand">${opt(FX_TARGETS, r.on)}</select><button class="btn s" data-fxdel="${i}" title="Retirer cet effet" aria-label="Retirer cet effet">×</button>${cal(r, i)}</div>`;
   pn.innerHTML = `<div class="grp"><div class="edrow"><button class="back" id="mback">← Presets</button></div>
     <div class="lbl">${isNew ? "Nouveau preset" : "Modifier le preset"}</div>
     ${d.type ? `<div class="mptype">Type de montage : <b>${esc(TYPES.find(t => t.id === d.type)?.label ?? "")}</b></div>` : ""}
@@ -243,6 +259,7 @@ function renderEdit(pn: HTMLElement, h: MHost) {
       <div class="edrow"><button class="btn s" id="mmpick">${d.music ? "Changer…" : "Choisir une musique…"}</button>${d.music ? `<button class="btn s" id="mmdel">Retirer</button>` : ""}</div></div></section>
     <section class="mps"><label class="mpsh"><input type="checkbox" data-b="export"${d.export ? " checked" : ""}><b>11 · Exporter ensuite</b><small>lance l'export dès que le montage est prêt (le « Montage auto » exporte toujours)</small></label></section>
     <section class="mps${autoOn(d.auto) ? " on" : ""}" id="mauts"><div class="mpsh"><b>12 · Automatisation</b><small>finitions et plan de secours</small></div><div class="mpsb">
+      <label class="chk"><input type="checkbox" data-au="pilot"${au.pilot ? " checked" : ""}><span>🤖 Pilote automatique <small class="mu">adapte seul marges, rythme, effets, son et cadrage à chaque vidéo, écarte les plans vides et explique ses choix. Décoché : ta recette est suivie à la lettre.</small></span></label>
       ${line("Si aucun moment", `<select data-au="fallback" aria-label="Si aucun moment">${opt(FALLBACKS, au.fallback)}</select>`)}
       ${au.fallback === "silence" ? line("Silence : sous (dB)", `<input class="tx" type="number" min="-80" max="-10" step="1" data-au="silence.db" value="${au.silence.db}" aria-label="Seuil de silence en décibels" title="Plus la valeur est basse, plus il faut que ce soit silencieux">`)
         + line("Silence : durée minimale (s)", `<input class="tx" type="number" min="0.2" max="10" step="0.1" data-au="silence.min" value="${au.silence.min}" aria-label="Durée minimale d'un silence en secondes">`) : ""}
@@ -285,23 +302,32 @@ function renderEdit(pn: HTMLElement, h: MHost) {
   }));
   pn.querySelectorAll<HTMLSelectElement>("[data-fx]").forEach(el => (el.onchange = () => {
     const [i, k] = el.dataset.fx!.split("."), r = d.fx[+i], was = anchored(r); (r as unknown as Record<string, string>)[k] = el.value;
+    if (k === "kind") { delete r.a; delete r.b; delete r.len; h.redraw(); pn.querySelector<HTMLElement>(`[data-fx="${i}.kind"]`)?.focus({ preventScroll: true }); refreshName(); return; }   // les bornes changent d'un effet a l'autre
     if (k === "on" && !anchored(r)) { for (const [c] of CAL) delete r[c]; delete r.fallbackPolicy; }   // debut, fin, toute la video : pas de moment, donc pas de calage
     refreshName();
     if (was !== anchored(r)) { h.redraw(); pn.querySelector<HTMLElement>(`[data-fx="${i}.on"]`)?.focus({ preventScroll: true }); }
   }));
   pn.querySelectorAll<HTMLDetailsElement>("[data-cald]").forEach(el => { const r = d.fx[+el.dataset.cald!]; el.ontoggle = () => { if (el.open) calOpen.add(r); else calOpen.delete(r); }; });
   pn.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-cal]").forEach(el => {
-    const [i, k] = el.dataset.cal!.split("."), r = d.fx[+i], c = CAL.find(x => x[0] === k);
+    const [i, k] = el.dataset.cal!.split("."), r = d.fx[+i], c = k === "len" ? (["len", "", 1] as const) : CAL.find(x => x[0] === k);
     const mark = () => { const s = el.closest("details")?.querySelector("summary small"); if (s) s.textContent = calSet(r) ? "personnalisé" : ""; };
     if (!c || !(el instanceof HTMLInputElement)) { el.onchange = () => { if (el.value === "skip" || el.value === "start") r.fallbackPolicy = el.value; else delete r.fallbackPolicy; mark(); }; return; }
     const [key, , div] = c, [lo, hi] = RULE_BOUNDS[key], show = () => { el.value = r[key] === undefined ? "" : String(r[key] / div); };
     el.oninput = () => {
       if (el.validity.badInput) return;   // « - » en cours de frappe : l'ancienne valeur reste
-      if (el.value === "") delete r[key]; else r[key] = Math.min(hi, Math.max(lo, Math.round(el.valueAsNumber * div)));
+      if (el.value === "") delete r[key]; else r[key] = Math.min(hi, Math.max(lo, key === "len" ? Math.round(el.valueAsNumber * 100) / 100 : Math.round(el.valueAsNumber * div)));
       mark();
     };
     el.onchange = show;   // a la sortie du champ : valeur ramenee dans ses bornes
   });
+  pn.querySelectorAll<HTMLInputElement>("[data-fa]").forEach(el => {
+    const [i, k] = el.dataset.fa!.split(".") as [string, "a" | "b"], r = d.fx[+i], e = FXD[r.kind as keyof typeof FXD], f = k === "a" ? e : e.b!;
+    el.oninput = () => { r[k] = Number(el.value); const b = el.closest(".srow")?.querySelector("b"); if (b) b.textContent = f.fmt(r[k]!); const s = el.closest("details")?.querySelector("summary small"); if (s) s.textContent = "personnalisé"; };
+  });
+  pn.querySelectorAll<HTMLElement>("[data-fxmv]").forEach(b => (b.onclick = () => {
+    const [i, by] = b.dataset.fxmv!.split(":").map(Number), j = i + by; if (!d.fx[j]) return; [d.fx[i], d.fx[j]] = [d.fx[j], d.fx[i]]; refreshName(); h.redraw();
+    (pn.querySelector<HTMLElement>(`[data-fxmv="${j}:${by}"]:not(:disabled)`) ?? pn.querySelector<HTMLElement>(`[data-fxmv="${j}:${-by}"]`))?.focus({ preventScroll: true });
+  }));
   pn.querySelectorAll<HTMLElement>("[data-fxdel]").forEach(b => (b.onclick = () => { d.fx.splice(+b.dataset.fxdel!, 1); refreshName(); h.redraw(); }));
   pn.querySelector<HTMLElement>("#mfxadd")!.onclick = () => { d.fx.push({ kind: fxs[0]?.[0] ?? "punch", on: "kill" }); refreshName(); h.redraw(); };
   pn.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-au]").forEach(el => {
@@ -310,6 +336,7 @@ function renderEdit(pn: HTMLElement, h: MHost) {
       if (numeric && !Number.isFinite(el.valueAsNumber)) return;   // champ vide pendant la saisie : l'ancienne valeur reste
       const a = (d.auto ??= defaultAuto());
       if (path === "loud") a.loud = (el as HTMLInputElement).checked ? -14 : 0;
+      else if (path === "pilot") { if ((el as HTMLInputElement).checked) a.pilot = true; else delete a.pilot; }
       else set(a, path, numeric ? Math.min(Number(el.max), Math.max(Number(el.min), el.valueAsNumber)) : el instanceof HTMLInputElement ? el.checked : el.value);
       pn.querySelector("#mauts")?.classList.toggle("on", autoOn(a));
     };

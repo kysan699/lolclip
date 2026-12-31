@@ -110,6 +110,14 @@ export function requiredGap(key: string, t: number, env: CastEnv, mode: CastMode
   return { need: min * GUESS[mode], why: "sort probablement en recharge" };
 }
 
+/** Instants ou le joueur a utilise le sort Flash. Lu a l'ecran quand c'est possible, sinon d'apres les touches. Vide si l'on ne sait pas sur quelle touche il est. */
+export function flashTimes(g: { champion: string; inputs?: readonly { t: number; k: string; x?: number }[]; loadout?: { spell_d: string; spell_f: string } }, read?: { casts: readonly { t: number; k: string }[]; spans: readonly (readonly [number, number])[] } | null): number[] {
+  const key = g.loadout?.spell_d === "SummonerFlash" ? "D" : g.loadout?.spell_f === "SummonerFlash" ? "F" : null; if (!key) return [];
+  const seen = (read?.casts ?? []).filter(c => c.k === key).map(c => c.t), known = (t: number) => !!read?.spans.some(([a, b]) => t >= a && t <= b);
+  const inputs = (g.inputs ?? []).filter(i => i.k === key && !known(i.t)), res = resolveCasts(inputs, { champ: g.champion, summ: { [key]: "SummonerFlash" } }, { mode: 1 });
+  return [...seen, ...inputs.filter((_, i) => res[i].keep).map((x, i) => res[i]?.at ?? x.t)].sort((a, b) => a - b);
+}
+
 /** Pour chaque appui : est-ce un vrai lancer, et quelle phase du sort. Ne modifie pas `inputs`. */
 export function resolveCasts(inputs: readonly { t: number; k: string; x?: number }[], env: CastEnv, opts: CastOpts): CastRes[] {
   const out: CastRes[] = inputs.map(() => ({ keep: true, ph: 0 }));

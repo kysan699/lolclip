@@ -6,6 +6,7 @@ import { label, LEv, LGame } from "./labels";
 import { videoUrl } from "./mp4";
 import { confirmDialog, contextMenu } from "./dialog";
 import { groupNear, grpTitle } from "./frise";
+import { edgeGain, FXD, fxActive, fxBw, fxCam, fxU, fxVeil, isFx, VEILS, type FxDef, type FxKind } from "./effects";
 import { queueDraft, stopDraft, indicator } from "./autosave";
 import { prefs, setSize } from "./prefs";
 import { Zf, Sp, clampZf, clampSp, zoomRect, spotRadii } from "./focus";
@@ -16,12 +17,12 @@ import { Shuttle } from "./shuttle";
 import { notify } from "./jobs";
 import { carve, clampZone, dragZone, insertSegs, layout as layTimeline, nearestEdge, nudgeBy, opOf, opVal, pasteTimes, pickSegs, removeRange, setZone, SIZES, slipBy, splitAt, stepSize, trimHead, trimTail, type Inserted, type Sized, type Zone } from "./edit";
 import swordUrl from "./assets/sword.png";
-import { resolveCasts, dropAttacks, deadSpans, type CastEnv, type CastMode, type SkillSnap } from "./casts";
+import { flashTimes, resolveCasts, dropAttacks, deadSpans, type CastEnv, type CastMode, type SkillSnap } from "./casts";
 import { AZERTY_LABELS, cancelScan, emptyData, fixLegacy, loadData, mergeScreen, readScreen, scan, type InputLike, type ScreenData, type Span } from "./screen";
 import { iconCandidates, phaseCount, phaseLabel, recastOf } from "./spells";
-import { applyMontage, captureStyle, defaultAuto, getAuto, LOOKS, planCut, TAG as MONT, TR_MIXED, type Look, type MEnv, type MEvent, type MontagePreset, type MResult, type MState, type PFrame, type PMusic, type POverlay } from "./montage";
-import { panelMontage, resetMontageUi, type MHost } from "./montageui";
-import type { MontagePlan } from "./autoassemble";
+import { applyMontage, AUTO_ID, isCue, isLong, captureStyle, defaultAuto, getAuto, LOOKS, planCut, TAG as MONT, TR_MIXED, type Look, type MEnv, type MEvent, type MontagePreset, type MResult, type MState, type PFrame, type PMusic, type POverlay, type Signals } from "./montage";
+import { panelMontage, reportSheet, resetMontageUi, type MHost } from "./montageui";
+import { autoAssemble, type ClipRef, type Deps, type MediaInfo, type MontagePlan } from "./autoassemble";
 import { listPresets, onPresets } from "./presetstore";
 import { activeItem, addItem, cancelItem, enqueueRender, onQueue, queueItems } from "./renderqueue";
 
@@ -88,7 +89,7 @@ const fmt = (t: number) => { const s = Math.max(0, Math.floor(t)); return `${Mat
 const fmt1 = (t: number) => `${fmt(t)}.${Math.floor((Math.max(0, t) % 1) * 10)}`;
 const FONTS = ["Impact", "Arial Black", "Segoe UI Black", "Bahnschrift", "Comic Sans MS"];
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
-const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu enchaîné"], ["fadewhite", "Flash blanc"], ["hblur", "Whip pan"], ["fadeblack", "Fondu au noir"], ["slideleft", "Glissement ←"], ["slideright", "Glissement →"], ["slideup", "Glissement ↑"], ["slidedown", "Glissement ↓"],
+const TRANS: [string, string][] = [["cut", "Coupe franche"], ["fade", "Fondu enchaîné"], ["fadewhite", "Flash blanc"], ["fadegrays", "Fondu gris"], ["hblur", "Whip pan"], ["fadeblack", "Fondu au noir"], ["slideleft", "Glissement ←"], ["slideright", "Glissement →"], ["slideup", "Glissement ↑"], ["slidedown", "Glissement ↓"],
   ["wipeleft", "Balayage"], ["circleopen", "Cercle"], ["zoomin", "Zoom"], ["pixelize", "Pixels"]];
 const STICKERS = ["🔥", "💀", "😂", "👑", "⚔️", "🎯", "❤️", "👀", "😮", "💯", "🏆", "🤯"];
 const DEF: Style = { font: "Impact", size: 84, color: "#ffffff", hl: "#ffe14a", outline: "#000000", outlineW: 6, shadow: 3, anim: "highlight", pos: 0.72 };
@@ -566,54 +567,26 @@ async function loadWave() {
 }
 
 /* ================= effets : camera, transitions rapides, VFX (piste « Effets ») ================= */
-type FxKind = "punch" | "zin" | "zout" | "shake" | "flash" | "dip" | "vig" | "bars" | "mblur" | "glitch";
-/** Effet place sur la timeline de SORTIE (comme un calque d'ajustement) : `a` = intensite propre a l'effet. */
-interface Fx { off?: boolean; tag?: string; kind: FxKind; s: number; e: number; a: number }
-interface FxDef { name: string; ico: string; len: number; a: number; lo: number; hi: number; step: number; param: string; fmt: (a: number) => string; col: string }
-const pct = (a: number) => `${Math.round(a * 100)} %`;
-const FXD: Record<FxKind, FxDef> = {
-  punch: { name: "Zoom punch", ico: "💥", len: 0.7, a: 0.18, lo: 0.04, hi: 0.5, step: 0.01, param: "Intensité du zoom", fmt: a => `+${pct(a)}`, col: "#5b8cff" },
-  zin: { name: "Zoom avant progressif", ico: "🔎", len: 2.5, a: 0.3, lo: 0.05, hi: 0.8, step: 0.01, param: "Zoom final", fmt: a => `+${pct(a)}`, col: "#5b8cff" },
-  zout: { name: "Zoom arrière progressif", ico: "🔍", len: 2.5, a: 0.3, lo: 0.05, hi: 0.8, step: 0.01, param: "Zoom de départ", fmt: a => `+${pct(a)}`, col: "#5b8cff" },
-  shake: { name: "Camera shake", ico: "📳", len: 0.6, a: 0.012, lo: 0.004, hi: 0.04, step: 0.001, param: "Amplitude", fmt: a => `${(a * 100).toFixed(1)} %`, col: "#5b8cff" },
-  flash: { name: "Flash d'impact", ico: "⚡", len: 0.3, a: 0.9, lo: 0.2, hi: 1, step: 0.05, param: "Opacité", fmt: pct, col: "#fbbf24" },
-  dip: { name: "Fondu au noir", ico: "🌑", len: 1, a: 1, lo: 0.3, hi: 1, step: 0.05, param: "Opacité", fmt: pct, col: "#94a3b8" },
-  vig: { name: "Vignette cinéma", ico: "◐", len: 3, a: 0.7, lo: 0.1, hi: 1, step: 0.05, param: "Intensité", fmt: pct, col: "#f472b6" },
-  bars: { name: "Bandes cinéma", ico: "🎬", len: 3, a: 21 / 9, lo: 1.6, hi: 3.6, step: 0.01, param: "Format", fmt: a => `${a.toFixed(2)}:1`, col: "#f472b6" },
-  mblur: { name: "Flou de mouvement", ico: "💨", len: 0.5, a: 0.02, lo: 0.005, hi: 0.06, step: 0.001, param: "Force", fmt: a => `${(a * 100).toFixed(1)} %`, col: "#34d399" },
-  glitch: { name: "Glitch RVB", ico: "👾", len: 0.4, a: 0.012, lo: 0.004, hi: 0.04, step: 0.001, param: "Décalage", fmt: a => `${(a * 100).toFixed(1)} %`, col: "#34d399" },
-};
+interface Fx { off?: boolean; tag?: string; kind: FxKind; s: number; e: number; a: number; /** Second reglage (contraste du noir et blanc). */ b?: number }
 let fxs: Fx[] = [], pWin = 2, pWhole = false;
-const fxU = (f: Fx, t: number) => (t - f.s) / Math.max(1e-6, f.e - f.s);
-const easeIO = (u: number) => 0.5 - 0.5 * Math.cos(Math.PI * u);
-const punchEnv = (u: number) => (u < 0.2 ? 1 - Math.pow(1 - u / 0.2, 3) : 0.5 + 0.5 * Math.cos((Math.PI * (u - 0.2)) / 0.8));
-const fxActive = (f: Fx, t: number) => t >= f.s && t <= f.e;
-/** Camera : zoom et decalage (px de sortie) cumules de tous les effets actifs a l'instant t. Memes formules que l'export (shorts.rs). */
-function fxCam(t: number): { z: number; dx: number; dy: number } {
-  let z = 1, dx = 0, dy = 0;
-  for (const f of fxs) {
-    if (f.off || !fxActive(f, t)) continue;
-    const u = fxU(f, t);
-    if (f.kind === "punch") z += clamp(f.a, 0.02, 0.6) * punchEnv(u);
-    else if (f.kind === "zin") z += clamp(f.a, 0.02, 0.8) * easeIO(u);
-    else if (f.kind === "zout") z += clamp(f.a, 0.02, 0.8) * (1 - easeIO(u));
-    else if (f.kind === "shake") {
-      const a = clamp(f.a, 0.002, 0.05), amp = a * OW * (1 - u);
-      z += 3.2 * a; dx += amp * (Math.sin(61 * t) + 0.6 * Math.sin(113 * t + 1)); dy += amp * (Math.sin(53 * t + 2) + 0.6 * Math.sin(97 * t));
-    }
-  }
-  return { z, dx, dy };
-}
-/** Opacite d'un flash (montee rapide puis decroissance) ou d'un fondu au noir (triangle), comme les fondus FFmpeg de l'export. */
-function fxOverlayAlpha(f: Fx, t: number): number {
-  const len = f.e - f.s, din = f.kind === "flash" ? Math.max(0.01, Math.min(0.04, len * 0.15)) : len / 2, dout = Math.max(len - din, 0.01), r = t - f.s;
-  return clamp(f.a, 0.1, 1) * (r < din ? r / din : Math.max(0, 1 - (r - din) / dout));
-}
 function fxBlur(sigmaPx: number) {   // flou de mouvement horizontal : moyenne de copies decalees (ecart-type = sigma)
   fxc.clearRect(0, 0, W, H); fxc.drawImage(cvEl, 0, 0);
   const n = 11, half = sigmaPx * 1.73;
   cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H);
   for (let i = 0; i < n; i++) { cv.globalAlpha = 1 / (i + 1); cv.drawImage(fxc.canvas, -half + (2 * half * i) / (n - 1), 0); }
+  cv.globalAlpha = 1;
+}
+/** Grain : bruit de luminosite, renouvele a chaque image. Trois tuiles pretes, posees a un endroit different : aucun calcul par pixel pendant la lecture. */
+let grainTiles: HTMLCanvasElement[] = [];
+function fxGrain(a: number, t: number) {
+  const S = 256;
+  if (!grainTiles.length) grainTiles = [0, 1, 2].map(() => {
+    const c = document.createElement("canvas"); c.width = c.height = S; const x = c.getContext("2d")!, d = x.createImageData(S, S);
+    for (let i = 0; i < d.data.length; i += 4) { const n = (Math.random() + Math.random() + Math.random() + Math.random() - 2) * 1.73; d.data[i] = d.data[i + 1] = d.data[i + 2] = n > 0 ? 255 : 0; d.data[i + 3] = Math.min(255, Math.abs(n) * 40); }   // ecart-type 20/255 a pleine quantite, comme l'export
+    x.putImageData(d, 0, 0); return c;
+  });
+  const n = Math.floor(t * 60), ox = -((n * 97) % S), oy = -((n * 61) % S); cv.globalAlpha = a;
+  for (let y = oy; y < H; y += S) for (let x = ox; x < W; x += S) cv.drawImage(grainTiles[n % 3], x, y);
   cv.globalAlpha = 1;
 }
 function fxRgb(d: number) {   // glitch : canaux rouge / bleu decales de part et d'autre du vert
@@ -648,7 +621,7 @@ const loudOf = (x: unknown) => (typeof x === "number" && Number.isFinite(x) && x
 function applyFx() {
   if (!fxs.length || !shown("fx")) return;
   const t = cursor, act = fxs.filter(f => !f.off && fxActive(f, t)); if (!act.length) return;
-  const f = W / OW, cam = fxCam(t);
+  const f = W / OW, cam = fxCam(act, t, OW, OH);
   if (cam.z !== 1 || cam.dx || cam.dy) {
     fxc.clearRect(0, 0, W, H); fxc.drawImage(cvEl, 0, 0);
     cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H);
@@ -658,6 +631,9 @@ function applyFx() {
     const u = fxU(x, t);
     if (x.kind === "mblur") fxBlur(clamp(x.a * OW, 2, 90) * f);
     else if (x.kind === "glitch") { if (t % 0.12 < 0.06) fxRgb(Math.round(clamp(x.a * OW, 2, 70)) * f); }
+    else if (x.kind === "chroma") fxRgb(Math.max(1, Math.round(clamp(x.a, 0.0005, 0.02) * OW)) * f);
+    else if (x.kind === "bw") { const k = fxBw(x, t, total); fxc.save(); fxc.clearRect(0, 0, W, H); fxc.filter = `grayscale(${k.gray.toFixed(3)}) contrast(${k.contrast.toFixed(3)})`; fxc.drawImage(cvEl, 0, 0); fxc.restore(); cv.drawImage(fxc.canvas, 0, 0); }
+    else if (x.kind === "grain") fxGrain(clamp(x.a, 0, 1), t);
     else if (x.kind === "vig") {
       const ang = clamp(x.a, 0.1, 1) * (Math.PI / 3) * Math.min(1, u / 0.25, (1 - u) / 0.25), R = Math.hypot(W / 2, H / 2);
       const gr = cv.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, R);
@@ -667,13 +643,13 @@ function applyFx() {
       const bh = Math.max(0, Math.round((OH - OW / clamp(x.a, 1.6, 3.6)) / 4) * 2) * f; cv.fillStyle = "#000"; cv.fillRect(0, 0, W, bh); cv.fillRect(0, H - bh, W, bh);
     }
   }
-  for (const x of act) if (x.kind === "flash" || x.kind === "dip") { cv.globalAlpha = fxOverlayAlpha(x, t); cv.fillStyle = x.kind === "flash" ? "#fff" : "#000"; cv.fillRect(0, 0, W, H); cv.globalAlpha = 1; }
+  for (const x of act) if (VEILS.includes(x.kind)) { cv.globalAlpha = fxVeil(x, t); cv.fillStyle = x.kind === "flash" ? "#fff" : "#000"; cv.fillRect(0, 0, W, H); cv.globalAlpha = 1; }
 }
 function loadFx() { try { fxs = (JSON.parse(localStorage.getItem(`vfx:${g.id}`) ?? "[]") as Fx[]).filter(f => f && FXD[f.kind] && Number.isFinite(f.s) && Number.isFinite(f.e)); } catch { fxs = []; } }
 function saveFx() { try { localStorage.setItem(`vfx:${g.id}`, JSON.stringify(fxs)); } catch { /* stockage indisponible */ } }
 function addFx(kind: FxKind, at = cursor, len?: number): number {
   const d = FXD[kind], st = clamp(at, 0, Math.max(0, total - 0.3)), e = Math.max(st + 0.3, Math.min(Math.max(total, st + 0.3), st + (len ?? d.len)));
-  fxs.push({ kind, s: st, e, a: d.a }); const i = fxs.length - 1;
+  fxs.push({ kind, s: st, e, a: d.a, ...(d.b ? { b: d.b.def } : {}) }); const i = fxs.length - 1;
   selItem = { k: "fx", i }; actSel = new Set(); tab = "fx"; saveFx(); drawMaster(); renderPanel(); dirty = true; return i;
 }
 /** Temps de sortie d'un instant de la source (null s'il est coupe du montage). */
@@ -695,11 +671,16 @@ const PRESET_GROUPS: [string, string, FxPreset[]][] = [
     { id: "s:ramp", name: "Speed ramp", sub: "accélère puis impact au ralenti", ico: "🚀" }]],
   ["cam", "Caméra · mouvement", [
     { id: "punch", name: "Zoom punch", sub: "impact, retour fluide", ico: "💥" }, { id: "zin", name: "Zoom avant", sub: "ease-in-out", ico: "🔎" },
-    { id: "zout", name: "Zoom arrière", sub: "ease-in-out", ico: "🔍" }, { id: "shake", name: "Camera shake", sub: "tremblement d'impact", ico: "📳" }]],
+    { id: "zout", name: "Zoom arrière", sub: "ease-in-out", ico: "🔍" }, { id: "shake", name: "Camera shake", sub: "tremblement d'impact", ico: "📳" }, { id: "impact", name: "Coup d'impact", sub: "choc sec, retour rapide", ico: "🥊" }]],
   ["trans", "Transitions (à la coupe)", [
     { id: "t:fade", name: "Fondu enchaîné", sub: "cross dissolve", ico: "🌗" }, { id: "t:fadeblack", name: "Fondu au noir", sub: "dip to black", ico: "🌑" },
     { id: "t:fadewhite", name: "Flash blanc", sub: "outplays", ico: "⚡" }, { id: "t:pixelize", name: "Glitch", sub: "pixelisation", ico: "👾" },
-    { id: "t:hblur", name: "Whip pan", sub: "balayage rapide", ico: "↔" }]],
+    { id: "t:hblur", name: "Whip pan", sub: "balayage rapide", ico: "↔" }, { id: "t:slideleft", name: "Glissement", sub: "le plan suivant pousse", ico: "⬅" }, { id: "t:fadegrays", name: "Fondu gris", sub: "passe par le noir et blanc", ico: "🎞️" }]],
+  ["mood", "Ambiance · image", [
+    { id: "bw", name: "Noir et blanc", sub: "désaturation et contraste", ico: "🎞️" }, { id: "grain", name: "Grain de pellicule", sub: "texture argentique", ico: "📽️" },
+    { id: "chroma", name: "Aberration légère", sub: "liseré coloré discret", ico: "🌈" }]],
+  ["edge", "Entrée et sortie", [
+    { id: "fadein", name: "Ouverture", sub: "image et son montent", ico: "🌅" }, { id: "fadeout", name: "Fermeture", sub: "image et son descendent", ico: "🌇" }]],
   ["vfx", "Effets visuels", [
     { id: "flash", name: "Flash d'impact", sub: "à la tête de lecture", ico: "⚡" }, { id: "dip", name: "Fondu au noir", sub: "dans le plan", ico: "🌑" },
     { id: "vig", name: "Vignette cinéma", sub: "bords assombris", ico: "◐" }, { id: "bars", name: "Bandes cinéma", sub: "format 21:9", ico: "🎬" },
@@ -746,13 +727,15 @@ function applyTransition(tr: string, T: number) {
   lay(); update(); seekOut(starts[j]); renderPanel(); ctx.toast("Transition appliquée à la coupe");
 }
 function applyFxPreset(id: string, T = cursor) {
-  if (id.startsWith("s:")) applySpeed(id.slice(2), T); else if (id.startsWith("t:")) applyTransition(id.slice(2), T); else if (id in FXD) addFx(id as FxKind, T);
+  if (id.startsWith("s:")) applySpeed(id.slice(2), T); else if (id.startsWith("t:")) applyTransition(id.slice(2), T); else if (isFx(id)) addFx(id, id === "fadein" ? 0 : id === "fadeout" ? Math.max(0, total - FXD.fadeout.len) : T);
 }
 function panelFx(pn: HTMLElement) {
   const sf = selItem?.k === "fx" ? fxs[selItem.i] : null, i = selItem?.i ?? -1;
   const insp = sf ? (() => { const d = FXD[sf.kind]; return `<div class="grp"><div class="lbl">${d.ico} ${d.name}</div>
     <div class="lgrid"><label>Début (s)<input id="fxs" type="number" step="0.05" min="0" value="${sf.s.toFixed(2)}"></label><label>Fin (s)<input id="fxe" type="number" step="0.05" min="0" value="${sf.e.toFixed(2)}"></label></div>
     ${row(`${d.param} : <b id="fxav">${d.fmt(sf.a)}</b>`, `<input id="fxa" type="range" min="${d.lo}" max="${d.hi}" step="${d.step}" value="${sf.a}">`)}
+    ${d.b ? row(`${d.b.param} : <b id="fxbv">${d.b.fmt(sf.b ?? d.b.def)}</b>`, `<input id="fxb" type="range" min="${d.b.lo}" max="${d.b.hi}" step="${d.b.step}" value="${sf.b ?? d.b.def}">`) : ""}
+    ${fxs.length > 1 ? row("Ordre", `<span class="edrow"><button class="btn s" id="fxdn" title="Appliqué plus tôt : les autres effets passent par-dessus"${i <= 0 ? " disabled" : ""}>↓ Dessous</button><button class="btn s" id="fxup" title="Appliqué plus tard : passe par-dessus les autres effets"${i >= fxs.length - 1 ? " disabled" : ""}>↑ Dessus</button></span>`) : ""}
     <div class="edrow"><button class="btn s" id="fxdup">Dupliquer</button><button class="btn s" id="fxdel">Supprimer</button></div></div>`; })()
     : `<p class="hint">Clique un effet de la piste « Effets » pour régler sa durée et son intensité.</p>`;
   pn.innerHTML = `${insp}<div class="grp"><div class="lbl">Rendu couleur</div>
@@ -773,6 +756,9 @@ function panelFx(pn: HTMLElement) {
     fs.onchange = () => { if (Number.isFinite(fs.valueAsNumber)) { sf.s = clamp(fs.valueAsNumber, 0, sf.e - 0.1); touch(); renderPanel(); } };
     fe.onchange = () => { if (Number.isFinite(fe.valueAsNumber)) { sf.e = Math.max(sf.s + 0.1, fe.valueAsNumber); touch(); renderPanel(); } };
     fa.oninput = () => { sf.a = Number(fa.value); $("#fxav").textContent = FXD[sf.kind].fmt(sf.a); touch(); };
+    const fb = pn.querySelector<HTMLInputElement>("#fxb"); if (fb) fb.oninput = () => { sf.b = Number(fb.value); $("#fxbv").textContent = FXD[sf.kind].b!.fmt(sf.b); touch(); };
+    const swap = (j: number) => { if (!fxs[j]) return; [fxs[i], fxs[j]] = [fxs[j], fxs[i]]; selItem = { k: "fx", i: j }; touch(); renderPanel(); };
+    const dn = pn.querySelector<HTMLElement>("#fxdn"), up = pn.querySelector<HTMLElement>("#fxup"); if (dn) dn.onclick = () => swap(i - 1); if (up) up.onclick = () => swap(i + 1);
     pn.querySelector<HTMLElement>("#fxdup")!.onclick = () => { const len = sf.e - sf.s; fxs.push({ ...sf, s: sf.e, e: sf.e + len }); selItem = { k: "fx", i: fxs.length - 1 }; touch(); renderPanel(); };
     pn.querySelector<HTMLElement>("#fxdel")!.onclick = () => { fxs.splice(i, 1); selItem = null; touch(); renderPanel(); };
   }
@@ -1563,7 +1549,7 @@ function bindGizmo() {
 
 /* ================= ouverture / fermeture ================= */
 export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null = null, auto: AutoMontage | null = null) {
-  closeEditor(); session++; curExp = null; restoreNext = restore; resetMontageUi(); look = "none"; loud = 0;
+  closeEditor(); session++; curExp = null; lastPlan = null; restoreNext = restore; resetMontageUi(); look = "none"; loud = 0;
   g = game; ctx = c; alive = true; SFPS = game.fps && game.fps > 0 ? game.fps : 60; layout = "blur"; active = "A"; tab = "seq"; tool = "sel"; tz = 1; rects = { gameplay: { x: 0, y: 0.2, w: 1, h: 0.6 }, background: { x: 0, y: 0, w: 1, h: 1 } }; bgCrop = { x: 0, y: 0, w: 1, h: 1 }; blurSigma = 5; cropMode = false; layerLock = { gameplay: true, background: true }; selectedLayer = "gameplay";
   peaks = []; manual = []; caps = []; txts = []; stks = []; auds = []; ovls = []; mainVol = 1; sel = 0; ci = 0; cursor = 0; selItem = null; exporting = false; dirty = true; fxs = []; wave = null; zone = null; loadActEd(); loadFx(); loadTrk(); void loadWave(); kbSel = false;
   try { lib = JSON.parse(localStorage.getItem("vlib") ?? "[]"); } catch { lib = []; }
@@ -1654,7 +1640,7 @@ export function openEditor(game: EdGame, c: Ctx, at = 0, restore: string | null 
     else {   // preset choisi « a l'ouverture » (jamais d'export automatique) ; sans evenements (video importee), on lit d'abord le score
       const ap = listPresets().find(x => x.id === getAuto());
       if (ap && ap.cut.on && !g.events.length && kb.screen) void autoMontage({ preset: ap, export: false });
-      else { if (ap) runMontage({ ...ap, export: false }); scheduleScreen(300); }
+      else { if (ap) void applyMont({ ...ap, export: false }); scheduleScreen(300); }
     }
   };
   v.onseeked = () => { dirty = true; if (seekPend !== null) { const t = seekPend; seekPend = null; v.currentTime = t; } };
@@ -1742,18 +1728,20 @@ function tick() {
       else if (shut && shut.rate > 0) { shut.stop(); seekOut(total); }   // navette : on s'arrete au bout
       else seekOut(0);
     }
-    v.volume = segs[ci]?.off ? 0 : gameVol(); syncAudio(); syncOvl(true);
+    v.volume = segs[ci]?.off ? 0 : gameVol() * edge(); syncAudio(); syncOvl(true);
   }
   if (!v.paused || dirty) {
     if (v.paused && ovls.length) syncOvl(false); try { draw(); drawGizmo(); } catch (e) { console.error(e); } playhead(); dirty = false; }
   raf = requestAnimationFrame(tick);
 }
+/** Le son de l'apercu suit l'ouverture et la fermeture en fondu, comme dans l'export. */
+const edge = () => (shown("fx") ? edgeGain(fxs, cursor, total) : 1);
 function syncAudio() {
   for (const a of auds) {
     const rel = cursor - a.at, el = a.el; if (el.playbackRate !== playRate) el.playbackRate = playRate;
     if (!a.off && rel >= 0 && rel < a.len) {
       const f = Math.min(a.fi > 0 ? rel / a.fi : 1, a.fo > 0 ? (a.len - rel) / a.fo : 1, 1);   // fondus d'entree / sortie
-      el.volume = audible("aud") ? clamp(a.vol * Math.max(0, f), 0, 1) : 0;
+      el.volume = audible("aud") ? clamp(a.vol * Math.max(0, f) * edge(), 0, 1) : 0;
       const want = a.src_in + rel;
       if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
       else if (Math.abs(el.currentTime - want) > 0.35 * playRate) el.currentTime = want;
@@ -1764,7 +1752,7 @@ function syncOvl(playing: boolean) {
   for (const o of ovls) {
     const rel = cursor - o.at, el = o.el; if (el.playbackRate !== playRate) el.playbackRate = playRate;
     if (o.off || rel < 0 || rel >= o.len) { if (!el.paused) el.pause(); continue; }
-    const want = o.src_in + rel; el.volume = clamp(o.vol, 0, 1);
+    const want = o.src_in + rel; el.volume = clamp(o.vol * edge(), 0, 1);
     if (playing) {
       if (el.paused) { el.currentTime = want; el.play().catch(() => {}); }
       else if (Math.abs(el.currentTime - want) > 0.3 * playRate) el.currentTime = want;
@@ -1882,7 +1870,7 @@ function registerEditorCmds() {
     ...Object.keys(ASP).map((a): Cmd => ({ id: "f." + a, group: "Format", label: `Format de sortie ${a}`, kw: "ratio aspect", run: () => { const sl = document.querySelector<HTMLSelectElement>("#asp"); if (sl) sl.value = a; setAspect(a); } })),
     ...TABS.map(([k, l]): Cmd => ({ id: "t." + k, group: "Panneau", label: `Panneau : ${l}`, run: click(`#tabs [data-t="${k}"]`) })),
     ...PRESET_GROUPS.flatMap(([, gn, items]) => items.map((it): Cmd => ({ id: "x." + it.id, group: gn, label: it.name, kw: `${it.sub} effet preset`, run: () => applyFxPreset(it.id) }))),
-    ...listPresets().map((p): Cmd => ({ id: "m." + p.id, group: "Presets de montage", label: `${p.isFavorite ? "★ " : ""}Preset de montage : ${p.name}`, kw: `montage automatique recette ${p.desc}`, run: () => void runMontage(p) })),
+    ...listPresets().map((p): Cmd => ({ id: "m." + p.id, group: "Presets de montage", label: `${p.isFavorite ? "★ " : ""}Preset de montage : ${p.name}`, kw: `montage automatique recette ${p.desc}`, run: () => void applyMont(p) })),
     { id: "m.cap", group: "Presets de montage", label: "Enregistrer mon montage actuel comme preset", kw: "capturer style recette", run: () => { tab = "pre"; resetMontageUi(); renderPanel(); document.querySelector<HTMLElement>("#mcap")?.click(); } },
   ];
   registerCmds("editor", list);
@@ -1940,9 +1928,9 @@ function paintTransition() {
   cu.clearRect(0, 0, W, H); cu.drawImage(cv.canvas, 0, 0);
   cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H);
   if (hasSnap && st.a > 0) { cv.globalAlpha = st.a; cv.drawImage(trCv.snap!.canvas, st.ax * W, st.ay * H); }
-  cv.globalAlpha = st.b; cv.drawImage(cu.canvas, st.bx * W, st.by * H); cv.globalAlpha = st.black ? st.black : 0;
-  if (st.black) { cv.fillStyle = "#000"; cv.fillRect(0, 0, W, H); }
-  cv.globalAlpha = 1;
+  cv.globalAlpha = st.b; cv.drawImage(cu.canvas, st.bx * W, st.by * H); cv.globalAlpha = 1;
+  if (st.gray) { fxc.save(); fxc.clearRect(0, 0, W, H); fxc.filter = `grayscale(${st.gray.toFixed(3)})`; fxc.drawImage(cvEl, 0, 0); fxc.restore(); cv.drawImage(fxc.canvas, 0, 0); }
+  if (st.black || st.white) { cv.globalAlpha = st.black || st.white || 0; cv.fillStyle = st.white ? "#fff" : "#000"; cv.fillRect(0, 0, W, H); cv.globalAlpha = 1; }
 }
 function draw() {
   if (v.readyState < 2) return;
@@ -2619,7 +2607,43 @@ const montEnv = (): MEnv => ({
 });
 const montState = (): MState => ({ segs: structuredClone(segs), fxs: structuredClone(fxs), txts: structuredClone(txts), caps: structuredClone(caps), look, loud, aspect: asp, layout, kb: { on: kb.on, scale: kb.scale } });
 function setLayoutTo(l: Layout) { layout = l; active = "A"; resetBoxes(); selectedLayer = layout === "blur" ? "gameplay" : null; buildBoxes(); saveComposition(); dirty = true; }
-/** Applique un preset de montage au montage en cours. Faux si rien n'a ete applique. */
+/** Ce dont le pipeline (autoassemble.ts) a besoin : sonde ffmpeg, lecture du score a l'ecran, silences, catalogues de l'editeur. */
+let reading: Promise<unknown> = Promise.resolve();
+export const autoDeps: Deps = {
+  ready: video => invoke<string>("mp4_ensure", { video, repair: false }),
+  probe: video => invoke<MediaInfo>("media_info", { video }),
+  readEvents: (c, d) => {   // une lecture d'ecran a la fois : un lot de clips attend son tour au lieu d'echouer
+    const r = reading.catch(() => { /* la lecture precedente a deja signale son echec */ }).then(async () => (await readScreen(c.id, c.video, [[0, d]], loadData(c.id) ?? emptyData())).events);
+    reading = r; return r;
+  },
+  sound: async (video, db, min, d) => {
+    const out: [number, number][] = []; let t = 0;
+    for (const [a, b] of await invoke<[number, number][]>("silences", { video, db, min })) { if (a > t) out.push([t, Math.min(a, d)]); t = Math.max(t, b); }
+    if (t < d) out.push([t, d]);
+    return out;
+  },
+  signals: (video, spans) => invoke<Signals>("signals", { video, spans }), beats: async path => (await invoke<{ beats: number[] }>("music_beats", { path })).beats,
+  flashes: c => flashTimes(c as unknown as EdGame, loadData(c.id)),
+  labelOf: (c, e) => label(c as never, e as never).title, fxDef: k => fxDefaults(k), transOk: k => transKnown(k),
+  store: { get: k => localStorage.getItem(k), set: (k, x) => localStorage.setItem(k, x) },
+};
+/** Vrai si le preset a besoin de mesurer la video avant (pilote, choix automatique, reperes du son ou de la musique). */
+const needsAnalysis = (p: MontagePreset) => p.id === AUTO_ID || ((!!p.auto?.pilot || p.fx.some(r => isCue(r.on))) && !(p.cut.on && p.cut.scope === "range"));
+let lastPlan: MontagePlan | null = null, thinking = false;
+/** Applique un preset a la demande. Avec analyse : meme chemin que le montage automatique, donc meme resultat. */
+async function applyMont(p: MontagePreset): Promise<boolean> {
+  if (!needsAnalysis(p)) return runMontage(p);
+  if (thinking) { ctx.toast("Analyse déjà en cours…"); return false; }
+  const ses = session, still = () => alive && session === ses; thinking = true; ctx.toast(`🤖 « ${p.name} » : analyse de ta vidéo…`);
+  try {
+    if (!ownEvents.length && !isLong(dur())) await readScreenNow(); if (!still()) return false;
+    const plan = await autoAssemble({ ...g, duration: dur(), events: g.events } as unknown as ClipRef, p, autoDeps, { cancelled: () => !still() });
+    if (!still() || !runPlan(plan)) return false;
+    if (p.export) void exportNow(); return true;
+  } catch (e) { if (still()) ctx.toast("Montage : " + String(e).replace(/^\w*(Error|Cancelled): /, "")); return false; }
+  finally { thinking = false; }
+}
+/** Applique un preset de montage au montage en cours, sans analyse. Faux si rien n'a ete applique. */
 function runMontage(p: MontagePreset): boolean {
   if (!alive) return false;
   const env = montEnv(), r = applyMontage(p, montState(), env), all: [number, number] = [Math.min(...segs.map(x => x.s)), Math.max(...segs.map(x => x.e))];
@@ -2633,7 +2657,8 @@ function runPlan(plan: MontagePlan): boolean {
   const st = structuredClone(plan.state), d = dur(), mine = <T extends { tag?: string }>(a: T[]) => structuredClone(a.filter(x => x.tag !== MONT));
   st.fxs = [...mine(fxs), ...st.fxs]; st.txts = [...mine(txts), ...st.txts]; st.caps = [...mine(caps), ...(st.caps ?? [])].sort((a, b) => a.s - b.s);
   for (const x of st.segs) if (x.e > d && d - x.s >= 0.2) x.e = d;   // duree lue par ffmpeg et par le lecteur : quelques millisecondes d'ecart
-  return applyResult(plan.preset, { state: st, notes: plan.notes.slice(), stats: plan.stats, export: false });
+  if (!applyResult(plan.preset, { state: st, notes: plan.notes.slice(), stats: plan.stats, export: false })) return false;
+  lastPlan = plan; return true;
 }
 /** Pose un resultat de montage : un seul pas d'annulation (Ctrl+Z), version de securite « Avant preset », puis resume. */
 function applyResult(p: MontagePreset, r: MResult): boolean {
@@ -2672,7 +2697,7 @@ const currentFrame = (): PFrame => ({ layout, asp, A: { ...boxes.A }, B: { ...bo
 const currentOverlay = (): POverlay => ({ x: kb.x, y: kb.y, orient: kb.orient, gap: kb.gap, opacity: kb.opacity, dur: kb.dur, hist: kb.hist, rc: kb.rc, letters: kb.letters, cats: { ...kb.cats } });
 const pickMusic = () => pickMusicFile(m => ctx.toast(m));
 const montHost: MHost = {
-  apply: p => void runMontage(p), toast: m => ctx.toast(m), frame: currentFrame, overlay: currentOverlay, pickMusic,
+  apply: p => void applyMont(p), toast: m => ctx.toast(m), frame: currentFrame, overlay: currentOverlay, pickMusic,
   capture: name => {
     const music = auds.find(a => !a.off);
     return { ...captureStyle(montState(), { events: montEnv().events, duration: dur() }, name), frame: currentFrame(), overlay: currentOverlay(), ...(music ? { music: { path: music.path, name: music.name, dur: music.fdur, vol: music.vol } } : {}),
@@ -2683,8 +2708,8 @@ const montHost: MHost = {
 /** Menu rapide de la barre du haut : un preset = un clic. */
 function montMenu(e: MouseEvent) {
   const list = listPresets();
-  contextMenu(e, [...list.map(p => ({ label: `${p.isFavorite ? "★ " : ""}${p.ico}  ${p.name}`, hint: getAuto() === p.id ? "auto" : undefined, run: () => void runMontage(p) })), { sep: true, label: "" },
-    { label: "Gérer mes presets…", run: () => { tab = "pre"; resetMontageUi(); renderPanel(); } }]);
+  contextMenu(e, [...list.map(p => ({ label: `${p.isFavorite ? "★ " : ""}${p.ico}  ${p.name}`, hint: getAuto() === p.id ? "auto" : undefined, run: () => void applyMont(p) })), { sep: true, label: "" },
+    ...(lastPlan ? [{ label: "Rapport du dernier montage auto…", run: () => reportSheet(lastPlan!) }] : []), { label: "Gérer mes presets…", run: () => { tab = "pre"; resetMontageUi(); renderPanel(); } }]);
 }
 
 /* ---- montage en un geste : lire la video (sorts, score), appliquer le preset, exporter ---- */
@@ -2722,7 +2747,7 @@ async function autoMontage({ preset, export: doExport, plan, itemId }: AutoMonta
       done(); return ctx.toast("Montage auto : aucun moment fort trouvé dans cette partie. Choisis les passages à la main, puis applique ton preset.");
     }
     say("montage avec ton preset…");
-    runMontage({ ...preset, export: false });
+    await applyMont({ ...preset, export: false }); if (!still() || stop) return done();
   }
   await readScreenNow();   // partie complete : les nouvelles sequences sont lues avant l'export
   if (!still() || stop) return done();
@@ -2731,7 +2756,7 @@ async function autoMontage({ preset, export: doExport, plan, itemId }: AutoMonta
   await new Promise(res => window.setTimeout(res, 100));   // l'apercu est a jour avant de calculer l'overlay
   const out = still() && !stop ? await exportNow(itemId) : null;
   if (!still()) return;
-  if (out) { over = true; box.querySelector("b")!.textContent = "✅ Montage auto terminé"; say("ta vidéo est prête."); box.querySelector("button")!.textContent = "Fermer"; box.querySelector("button")!.addEventListener("click", () => box.remove()); }
+  if (out) { over = true; box.querySelector("b")!.textContent = "✅ Montage auto terminé"; say("ta vidéo est prête."); if (lastPlan) { const b = document.createElement("button"); b.className = "btn s"; b.textContent = "Rapport"; b.onclick = () => { if (lastPlan) reportSheet(lastPlan); }; box.insertBefore(b, box.querySelector("button")); } box.querySelector<HTMLElement>("button:last-of-type")!.textContent = "Fermer"; box.querySelector("button:last-of-type")!.addEventListener("click", () => box.remove()); }
   else done();
 }
 
@@ -3226,7 +3251,7 @@ async function buildSpec() {
     kb_icons: kbIcons, kb: kbOut,
     video: g.video, out_w: OW, out_h: OH, fg_rect: rects.gameplay, bg_rect: rects.background, bg_crop: bgCrop, blur_sigma: blurSigma, layout, a: boxes.A, b: layout === "split" ? boxes.B : null, pip_top: pipTop, pip_ratio: pipRatio, ass: buildAss(), ass_top: buildAssTop(),
     segs: segs.map(s => ({ start: s.s, end: s.e, speed: s.speed, zoom: s.zoom, anim: s.anim, tr: s.tr, trd: s.trd, off: !!s.off, zf: clampZf(s.zf), sp: clampSp(s.sp) })),
-    main_vol: gameVol(), stickers: [] as object[], fx: shown("fx") ? fxs.filter(f => !f.off).map(f => ({ kind: f.kind, s: f.s, e: f.e, a: f.a })) : [],
+    main_vol: gameVol(), stickers: [] as object[], fx: shown("fx") ? fxs.filter(f => !f.off).map(f => ({ kind: f.kind, s: f.s, e: f.e, a: f.a, ...(f.b === undefined ? {} : { b: f.b }) })) : [],
     audios: (audible("aud") ? auds.filter(a => !a.off) : []).map(a => ({ path: a.path, at: a.at, vol: a.vol, src_in: a.src_in, len: a.len, fi: a.fi, fo: a.fo, duck: a.duck })),
     look: look === "none" ? "" : look, loud,
     overlays: (shown("ovl") ? ovls.filter(o => !o.off) : []).map(o => ({ path: o.path, src_in: o.src_in, len: o.len, at: o.at, x: o.x, y: o.y, w: o.w, vol: o.vol, ...(opOf(o) < 1 ? { op: opOf(o) } : {}) })),

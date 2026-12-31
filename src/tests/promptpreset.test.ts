@@ -1,6 +1,7 @@
 import { mem, disk } from "./storage";
 import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { FXD, isFx } from "../effects";
 import { applyMontage, blankPreset, sanitizePreset, type FxDefLite, type FxRule, type MEvent } from "../montage";
 import { anchorIssues, compilePrompt, describeRules, EXAMPLES, removeRule, ruleId, validateDraft, type Catalog } from "../promptpreset";
 import { createPreset, getPreset, listPresets, savePreset, setFavorite } from "../presetstore";
@@ -82,7 +83,7 @@ test("moteur : décalage, délai, priorité, plan B ; règle d'avant inchangée"
   const k = [ev(10), ev(13), ev(30)], flash = (o: Partial<FxRule>): FxRule => ({ kind: "flash", on: "kill", ...o });
   assert.deepEqual(at(run([flash({})], k)), [9.95, 12.95, 29.95]); assert.deepEqual(at(run([flash({ offsetMs: 0 })], k)), [10, 13, 30]); assert.deepEqual(at(run([flash({ offsetMs: -1000 })], k)), [9, 12, 29]);
   assert.deepEqual(at(run([flash({ offsetMs: 0, cooldownMs: 5000 })], k)), [10, 30]); assert.deepEqual(at(run([flash({ offsetMs: 5000 })], [ev(58)])), []);   // hors du montage
-  const two = [flash({ offsetMs: 0 }), { kind: "flash", on: "multikill", offsetMs: 0, a: 1 } as FxRule], evs = [ev(10), ev(10.1, "multikill")]; assert.equal(run(two, evs).state.fxs.length, 2);
+  const two = [flash({ offsetMs: 0 }), { kind: "flash", on: "multikill", offsetMs: 0, a: 1 } as FxRule], evs = [ev(10), ev(10.1, "multikill")]; assert.equal(run(two, evs).state.fxs.length, 1);   // deux flashs colles : un seul (securite visuelle)
   two[1].priority = 6; assert.deepEqual(run(two, evs).state.fxs.map(f => f.a), [1]);
   assert.deepEqual(at(run([flash({ fallbackPolicy: "start" })], [])), [0]); const none = run([flash({ fallbackPolicy: "skip" })], []); assert.equal(none.state.fxs.length, 0); assert.match(none.notes[0], /Kills/); assert.deepEqual(run([flash({})], []).notes, []);
 });
@@ -94,4 +95,11 @@ test("enregistré : visible dans la liste commune, favori en tête, nouvelle emp
   const clip = { id: "c", video: "c.mp4", champion: "Sylas", events: [ev(20)] }, a = await autoAssemble(clip, p.id, deps); assert.deepEqual(a.state.fxs.map(f => f.kind), ["punch", "flash"]);
   assert.equal((await autoAssemble(clip, p.id, deps)).cached, true); savePreset(c); assert.equal((await autoAssemble(clip, p.id, deps)).cached, undefined);
   assert.equal(ruleId(d.preset.fx[0]), "fx:punch:kill:0");
+});
+test("nouveaux effets et repères : noir et blanc local ou global, rythme, pics du son, sort Flash, pilote", () => {
+  const all = { fx: (k: string) => (isFx(k) ? FXD[k] : null), trans: () => true }, L = (t: string) => { const d = compilePrompt(t, all); return [d.preset.fx.map(f => `${f.kind}@${f.on}`).join(), d.preset.auto?.look ?? "none", !!d.preset.auto?.pilot, d.issues.filter(i => i.level === "warn").length]; };
+  assert.deepEqual(L("noir et blanc sur chaque mort pendant 2 secondes et un zoom sur chaque kill"), ["bw@death,punch@kill", "none", false, 0]); assert.deepEqual(L("à chaque mort, passe en noir et blanc"), ["bw@death", "none", false, 0]);
+  assert.deepEqual(L("tout en noir et blanc, format vertical"), ["", "nb", false, 0]); assert.deepEqual(L("un zoom punch sur le rythme de la musique et un flash sur chaque multikill"), ["punch@beat,flash@multikill", "none", false, 0]);
+  assert.deepEqual(L("un coup d'impact sur chaque pic du son, pilote auto"), ["impact@peak_audio", "none", true, 0]); assert.deepEqual(L("un tremblement quand j'utilise mon sort flash"), ["shake@flash", "none", false, 0]);
+  assert.deepEqual(L("grain de pellicule, aberration chromatique, ouverture en fondu et fermeture en fondu"), ["grain@whole,chroma@whole,fadein@start,fadeout@end", "none", false, 0]);
 });
