@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use crate::{fsutil::{blocking, io_msg, write_atomic}, AppState};
 
-pub const NAV: [&str; 6] = ["games", "clips", "editor", "presets", "record", "settings"];
+pub const NAV: [&str; 5] = ["games", "clips", "editor", "presets", "settings"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)] #[serde(default)]
 pub struct SharePrefs { pub limit_mb: f64, pub link_mode: String, pub template: String }
@@ -96,7 +96,7 @@ mod tests {
         p.nav.order = vec!["clips".into(), "clips".into(), "bidon".into()]; p.nav.hidden = vec!["settings".into(), "games".into(), "zzz".into()];
         let s = p.sanitize();
         assert_eq!((s.theme.as_str(), s.share.limit_mb, s.share.link_mode.as_str()), ("dark", 10.0, "path"));
-        assert_eq!(s.nav.order, vec!["games", "clips", "editor", "presets", "record", "settings"]);
+        assert_eq!(s.nav.order, vec!["games", "clips", "editor", "presets", "settings"]);
         assert_eq!(s.nav.hidden, vec!["games"]);                       // « settings » jamais masque
         p2_bornes();
         assert_eq!(UiPrefs { share: SharePrefs { limit_mb: 9999.0, ..Default::default() }, ..Default::default() }.sanitize().share.limit_mb, 500.0);
@@ -112,7 +112,7 @@ mod tests {
     fn nouvelle_page_a_sa_place() {
         let order = |v: &[&str]| { let mut p = UiPrefs::default(); p.nav.order = v.iter().map(|s| s.to_string()).collect(); p.sanitize().nav.order };
         assert_eq!(order(&["games", "clips", "editor", "settings"]), NAV);
-        assert_eq!(order(&["settings", "editor", "clips", "games"]), ["settings", "editor", "presets", "record", "clips", "games"]);   // ordre personnel garde
+        assert_eq!(order(&["settings", "record", "editor", "clips", "games"]), ["settings", "editor", "presets", "clips", "games"]);   // ordre personnel garde, page « Enregistrer » d'une version precedente retiree
     }
     #[test]
     fn json_partiel_ok() { let p: UiPrefs = serde_json::from_str(r#"{"theme":"light"}"#).unwrap_or_default(); assert_eq!(p.theme, "light"); assert!(p.clean); }

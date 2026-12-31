@@ -1291,7 +1291,7 @@ pre.log { max-height: 240px; overflow: auto; margin-top: 8px; padding: 10px; bor
 .side > * { flex-shrink: 0; } .side > .grow { flex: 1 0 0; }
 @container side (max-height: 640px) {
   .side > .brand { padding: 0 10px 8px; } .side > .nav { padding-top: 6px; padding-bottom: 6px; }
-  .side > :is(.rec, .svind, .caprun) { padding-top: 5px; padding-bottom: 5px; }
+  .side > :is(.rec, .svind) { padding-top: 5px; padding-bottom: 5px; }
 }
 /* --- indicateur : un seul element, sous le texte des onglets --- */
 .navind { position: absolute; z-index: -1; top: 0; left: 12px; right: 12px; border-radius: 8px; background: linear-gradient(90deg, rgba(200,170,110,.16), rgba(200,170,110,.03)); box-shadow: inset 2px 0 0 var(--gold); transform-origin: 0 0; pointer-events: none; }
@@ -1300,82 +1300,21 @@ pre.log { max-height: 240px; overflow: auto; margin-top: 8px; padding: 10px; bor
 :root[data-contrast=high] .navind { background: var(--hover); box-shadow: inset 4px 0 0 var(--gold); }
 @media (forced-colors: active) { .navind { border-left: 4px solid Highlight; } }
 /* --- appui : 1,5 % en 90 ms ; `scale` ne deplace rien autour et ne remplace aucun `transform` --- */
-.switch, .sw-c, .caprun { transition: background-color .15s, border-color .15s, box-shadow .15s, scale 90ms ease-out; }
-:is(.btn, .nav, .chip, .seg button, .switch, .sw-c, .caprun):active:not(:disabled) { scale: .985; } :is(.chip, .switch, .seg button):active:not(:disabled) { scale: .98; }
-body.a-calm :is(.btn, .nav, .chip, .seg button, .switch, .sw-c, .caprun):active { scale: none !important; }
-@media (prefers-reduced-motion: reduce) { :is(.btn, .nav, .chip, .seg button, .switch, .sw-c, .caprun):active { scale: none !important; } }
+.switch, .sw-c { transition: background-color .15s, border-color .15s, box-shadow .15s, scale 90ms ease-out; }
+:is(.btn, .nav, .chip, .seg button, .switch, .sw-c):active:not(:disabled) { scale: .985; } :is(.chip, .switch, .seg button):active:not(:disabled) { scale: .98; }
+body.a-calm :is(.btn, .nav, .chip, .seg button, .switch, .sw-c):active { scale: none !important; }
+@media (prefers-reduced-motion: reduce) { :is(.btn, .nav, .chip, .seg button, .switch, .sw-c):active { scale: none !important; } }
 /* onglets internes : fondu du fond (CSS seul) */
 .ed .tabs button { transition: background-color .18s, color .18s, box-shadow .18s; }
 /* --- « Sons » coupes : icone et texte changent deja, le cadre pointille le confirme --- */
 .mutebtn[aria-pressed=true] { color: color-mix(in srgb, var(--warn) 55%, var(--tx)); outline: 1px dashed color-mix(in srgb, var(--warn) 65%, var(--line)); outline-offset: -1px; }
 .mutebtn[aria-pressed=true]:focus-visible { outline: 2px solid var(--gold); }
-/* --- pastille d'etat, commune au rappel du menu et a la page Enregistrer : une FORME par etat --- */
-:is(.rc, .caprun) { --c: var(--mu); } :is(.rc, .caprun)[data-s=starting], :is(.rc, .caprun)[data-s=paused] { --c: var(--gold); } :is(.rc, .caprun)[data-s=recording] { --c: var(--bad); } :is(.rc, .caprun)[data-s=finishing] { --c: var(--hex); }
-.rc-dot, .caprun::before { content: ""; flex: none; display: inline-block; box-sizing: border-box; width: 12px; height: 12px; border: 2px solid var(--c); border-radius: 50%; }
-[data-s=starting] .rc-dot, .caprun[data-s=starting]::before { border-style: dashed; }
-[data-s=recording] .rc-dot, .caprun[data-s=recording]::before { background: var(--c); box-shadow: 0 0 0 4px color-mix(in srgb, var(--c) 28%, transparent); }
-[data-s=paused] .rc-dot, .caprun[data-s=paused]::before { border-width: 0 4px; border-radius: 1px; }
-[data-s=finishing] .rc-dot, .caprun[data-s=finishing]::before { border-radius: 2px; background: linear-gradient(90deg, var(--c) 50%, transparent 50%); }
-.caprun { display: flex; align-items: center; gap: 9px; padding: 9px 8px 9px 13px; border: 1px solid color-mix(in srgb, var(--c) 60%, var(--line)); border-radius: 8px; background: color-mix(in srgb, var(--c) 12%, var(--side)); color: var(--tx); font-size: var(--fs-s); font-weight: 600; line-height: 1.35; text-align: left; font-variant-numeric: tabular-nums; }
-.caprun:hover { border-color: var(--c); } .caprun[hidden] { display: none; }
-@media (prefers-reduced-motion: no-preference) {
-  body:not(.a-calm) :is([data-s=recording] .rc-dot, .caprun[data-s=recording]::before) { animation: rcp 1.4s ease-in-out infinite; }
-  body:not(.a-calm) :is([data-s=starting] .rc-dot, .caprun[data-s=starting]::before) { animation: spin 1.6s linear infinite; }
-}
-@keyframes rcp { 50% { opacity: .55; box-shadow: 0 0 0 1px color-mix(in srgb, var(--c) 28%, transparent); } }
-
-/* =====================================================================================================
-   PAGE « ENREGISTRER » (.rc)
-   ===================================================================================================== */
-.rc { container: rc / inline-size; max-width: 1080px; border: 1px solid var(--edge); border-radius: var(--r-l); background: linear-gradient(180deg, var(--sheen), transparent 60px), var(--panel); }
-.rc[data-s=recording] { border-color: var(--c); box-shadow: 0 0 0 1px var(--c); } .rc[data-s=paused] { border-style: dashed; border-color: var(--c); }
-.rc [hidden], .rc-files [hidden] { display: none !important; }
-.rc > * { padding: var(--sp4) 20px; } .rc > * + * { border-top: 1px solid var(--line); }
-.rc .lbl { display: block; flex-basis: 100%; margin: 0; font-size: var(--fs-m); font-weight: 650; color: var(--tx); }
-.rc :is(select, input[type=text], .btn) { min-height: var(--hit); } .rc .btn.s { min-height: 28px; }
-.rc :is(select, input[type=text]) { min-width: 0; border-color: color-mix(in srgb, var(--mu) 55%, var(--line)); text-overflow: ellipsis; }
-.rc-src { display: flex; flex-wrap: wrap; align-items: center; gap: 10px var(--sp3); }
-.rc-src .seg button { min-height: 30px; padding: 6px 16px; } .rc-src > select { flex: 1 1 200px; }
-.rc-aud { display: grid; gap: 10px; } .rc-aud > :is(select, input) { justify-self: start; width: min(100%, 340px); }
-/* une source : nom + etat a gauche, puis vu-metre au-dessus du volume ; l'etat a toujours sa ligne, rien ne saute */
-.rc-l { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: var(--r-m); overflow: hidden; } .rc-l:empty { display: none; }
-.rc-a { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 48px max-content; grid-template-rows: auto auto; gap: 4px var(--sp3); align-items: center; padding: 9px 10px 9px 14px; }
-.rc-a + .rc-a { border-top: 1px solid var(--line); }
-.rc-a > b { grid-area: 1 / 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rc-a > b + small { grid-area: 2 / 1; min-height: 1.4em; color: var(--mu); font-size: var(--fs-s); line-height: 1.4; overflow-wrap: anywhere; }
-.rc-a > .rc-m { grid-area: 1 / 2; } .rc-a > .rc-g { grid-area: 2 / 2; width: 100%; min-width: 0; margin: 0; }
-.rc-a > .rc-g ~ small { grid-area: 2 / 3; color: var(--tx2); font-size: var(--fs-s); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; } .rc-a > .btn { grid-area: 1 / 4 / span 2; }
-.rc-g, .edrow.xa input[type=range] { accent-color: var(--gold); min-height: 22px; }
-/* vu-metre (-60 a 0 dB) : normal jusqu'a -18 dB, fort jusqu'a -6 dB, trop fort au-dela. Deux traits marquent les zones : lisible sans la couleur */
-.rc-m { --m1: color-mix(in srgb, var(--ok) 88%, var(--tx)); --m2: var(--warn); --m3: var(--bad); container-type: inline-size; position: relative; height: 12px; border-radius: 3px; overflow: hidden; background: linear-gradient(90deg, transparent 70%, color-mix(in srgb, var(--m2) 22%, transparent) 70% 90%, color-mix(in srgb, var(--m3) 34%, transparent) 90%), color-mix(in srgb, var(--tx) 12%, transparent); }
-.rc-m > i { display: block; height: 100%; max-width: 100%; background: linear-gradient(90deg, var(--m1) 70%, var(--m2) 70% 90%, var(--m3) 90%) 0 0 / 100cqw 100% no-repeat; transition: width 90ms linear; }
-.rc-m::after { content: ""; position: absolute; inset: 0; background: linear-gradient(var(--panel), var(--panel)) 70% 0 / 2px 100% no-repeat, linear-gradient(var(--panel), var(--panel)) 90% 0 / 2px 100% no-repeat; }
-.rc-out { display: flex; flex-wrap: wrap; align-items: center; gap: 10px var(--sp4); } .rc-out > input[type=text], .rc-out > #rcname { flex: 1 1 240px; }
-.rc-out .dchk { margin: 0; } .rc-out .dchk input { accent-color: var(--gold); }
-/* barre d'action : toujours visible, meme avec beaucoup de sources */
-.rc > .rc-bar { position: sticky; bottom: -28px; /* marge basse de #page */ z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 10px var(--sp3); border-radius: 0 0 var(--r-l) var(--r-l); background: var(--panel); }
-.rc-done:empty { display: none; } .rc-done .edrow { margin: 0; } .rc-aud > .hint { margin: 0; } .rc-aud > .hint:empty { display: none; }
-.rc .rc-bar .btn { min-height: 48px; padding: 10px 20px; font-size: 15px; }
-#rcgo { min-width: 190px; font-size: 16px; } #rcgo::before { content: ""; display: inline-block; width: 13px; height: 13px; margin-right: 10px; border-radius: 50%; background: #8d1226; vertical-align: -1px; }
-.rc-t { margin-left: auto; font-size: 30px; font-weight: 700; line-height: 1.1; letter-spacing: .01em; font-variant-numeric: tabular-nums; } .rc[data-s=idle] .rc-t { color: var(--mu); }
-.rc-st { display: inline-flex; align-items: center; gap: 11px; min-width: 132px; padding: 5px 4px; font-weight: 600; color: color-mix(in srgb, var(--c) 45%, var(--tx)); }
-.rc-err { margin: 0; color: color-mix(in srgb, var(--bad) 75%, var(--tx)); font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; } .rc-err::before { content: "⚠ " / ""; } .rc-err:empty { display: none; }
-@container rc (max-width: 700px) { .rc .rc-bar .btn { min-height: 42px; padding: 8px 14px; } .rc .rc-bar #rcgo { min-width: 150px; } .rc-t { font-size: 24px; } .rc-st { min-width: 0; } }
-@container rc (max-width: 420px) { .rc > .rc-bar { position: static; } }
-@container rc (max-width: 560px) {
-  .rc-a { grid-template-columns: minmax(0, 1fr) 48px max-content; } .rc-a > b { grid-area: 1 / 1 / auto / span 2; } .rc-a > .btn { grid-area: 1 / 3; } .rc-a > b + small { grid-area: 2 / 1 / auto / span 3; } .rc-a > .rc-m { grid-area: 3 / 1 / auto / span 3; } .rc-a > .rc-g { grid-area: 4 / 1 / auto / span 2; } .rc-a > .rc-g ~ small { grid-area: 4 / 3; }
-  .rc-t { margin-left: 0; }
-}
-/* liste des enregistrements */
-.rc-files { max-width: 1080px; margin-top: var(--sp5); } .rc-files > ul { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: var(--r-m); background: var(--panel); overflow: hidden; } .rc-files > ul:empty { display: none; }
-.rc-f { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--sp2); min-height: 48px; padding: 8px 10px 8px 14px; } .rc-f + .rc-f { border-top: 1px solid var(--line); }
-.rc-f b { flex: 1 1 200px; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rc-f small { margin-right: var(--sp2); color: var(--mu); font-size: var(--fs-s); font-variant-numeric: tabular-nums; }
 
 /* =====================================================================================================
    REGLAGES DES SONS : cartes de switch, essai, switch perso ; application ajoutee au son du jeu (.edrow.xa)
    ===================================================================================================== */
 #snd [hidden], #xaud [hidden] { display: none !important; }
-#snd input[type=range] { accent-color: var(--gold); } #snd input:focus-visible, .rc input:focus-visible, #xaud input:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+#snd input[type=range] { accent-color: var(--gold); } #snd input:focus-visible, #xaud input:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .sw-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 180px), 1fr)); gap: 10px; padding: var(--sp3) 0; }
 .sw-c { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; padding: 11px 38px 11px 13px; border: 1px solid color-mix(in srgb, var(--mu) 40%, var(--line)); border-radius: var(--r-m); background: var(--bg); color: var(--tx); text-align: left; }
 .sw-c:hover { border-color: var(--gold); background: var(--hover); }
@@ -1385,7 +1324,7 @@ body.a-calm :is(.btn, .nav, .chip, .seg button, .switch, .sw-c, .caprun):active 
 .sw-c::after { content: ""; position: absolute; top: 11px; right: 11px; width: 18px; height: 18px; display: grid; place-items: center; border: 1.5px solid color-mix(in srgb, var(--mu) 80%, var(--line)); border-radius: 50%; font: 800 11px/1 "Segoe UI", system-ui, sans-serif; }
 .sw-c[aria-checked=true] { border-color: var(--gold); box-shadow: inset 0 0 0 1px var(--gold); background: color-mix(in srgb, var(--gold) 13%, var(--bg)); } .sw-c[aria-checked=true] b { color: var(--gold2); }
 .sw-c[aria-checked=true]::after { content: "✓" / ""; border-color: var(--gold); background: var(--gold); color: var(--ink); }
-:is(.sw-c, .sw-ed .btn, .sw-lib .btn, .sw-f button, .rc .btn, .rc-files .btn, .caprun, .seg button):focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+:is(.sw-c, .sw-ed .btn, .sw-lib .btn, .sw-f button, .seg button):focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .kbtest { padding: var(--sp3) 0; } .kbtest textarea, textarea.kbtest, .kbtest > [tabindex] { display: block; width: 100%; min-height: 64px; padding: 11px 13px; resize: vertical; border: 1px dashed color-mix(in srgb, var(--mu) 70%, var(--line)); border-radius: var(--r-m); background: var(--bg); color: var(--tx); font: inherit; line-height: 1.5; }
 .kbtest ::placeholder, .kbtest::placeholder { color: var(--mu); opacity: 1; } .kbtest textarea:focus, textarea.kbtest:focus { border-style: solid; }
 .sw-ed { display: grid; gap: var(--sp3); margin: var(--sp2) 0 var(--sp4); padding: 14px; border: 1px solid var(--edge); border-radius: var(--r-m); background: color-mix(in srgb, var(--gold) 4%, var(--bg)); } .sw-ed .edrow, .sw-ed .set { margin: 0; } .sw-ed :is(input[type=text], select) { min-width: 0; min-height: 32px; background: var(--panel); }
@@ -1402,15 +1341,15 @@ body.a-calm :is(.btn, .nav, .chip, .seg button, .switch, .sw-c, .caprun):active 
 #snd { container: snd / inline-size; } #snd .set:not(.col) { flex-wrap: wrap; gap: 8px 20px; } #snd .set:not(.col) > div:first-child { flex: 1 1 170px; min-width: 0; } #snd .snd-c { max-width: 100%; flex-wrap: wrap; }
 #xaud .edrow:not(.xa) { flex-wrap: wrap; } #xaud .edrow:not(.xa) > :is(select, input) { flex: 1 1 180px; min-width: 0; }
 @container snd (max-width: 460px) { .sw-r { grid-template-columns: minmax(0, 1fr); } }
+.edrow.xa input[type=range] { accent-color: var(--gold); min-height: 22px; }
 /* application ajoutee : nom, volume, valeur, bouton alignes d'une ligne a l'autre */
 .edrow.xa { display: grid; grid-template-columns: minmax(0, 1fr) minmax(90px, 1fr) 48px max-content; gap: var(--sp3); align-items: center; margin: 0; padding: 7px 8px 7px 12px; border: 1px solid var(--line); border-radius: var(--r-s); background: var(--bg); }
 .edrow.xa > span { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .edrow.xa > input { width: 100%; min-width: 0; } .edrow.xa > small { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* --- themes --- */
-:root[data-theme=light] .seg { background: color-mix(in srgb, var(--bg) 95%, #000); box-shadow: inset 0 1px 2px rgba(0,0,0,.12); } :root[data-theme=light] :is(.rc, .rc-files, #snd) .btn.danger-t { color: color-mix(in srgb, var(--lose) 50%, var(--tx)); }
-:root[data-theme=light] .rc-m { --m1: #0f8a5f; --m2: #b26a00; --m3: #c81e4a; } :root[data-theme=light] .rc .btn.pri { --gold: var(--gold3); }
-:root[data-theme=light] :is(.rc, .caprun)[data-s=recording] { --c: #c81e4a; } :root[data-theme=light] .rc-err { color: color-mix(in srgb, var(--bad) 45%, var(--tx)); } :root[data-theme=light] .mutebtn[aria-pressed=true] { color: color-mix(in srgb, var(--warn) 35%, var(--tx)); }
-:root[data-contrast=high] :is(.rc, .rc-l, .rc-files > ul, .sw-c, .sw-ed, .sw-map, .caprun, .edrow.xa) { border-width: 2px; } :root[data-contrast=high] .sw-c[aria-checked=true] { box-shadow: inset 0 0 0 2px var(--gold); }
-@media (forced-colors: active) { .rc-m { border: 1px solid; } .rc-m > i { background: Highlight; } .sw-c[aria-checked=true] { outline: 3px solid Highlight; } }
+:root[data-theme=light] .seg { background: color-mix(in srgb, var(--bg) 95%, #000); box-shadow: inset 0 1px 2px rgba(0,0,0,.12); }
+:root[data-theme=light] .mutebtn[aria-pressed=true] { color: color-mix(in srgb, var(--warn) 35%, var(--tx)); }
+:root[data-contrast=high] :is(.sw-c, .sw-ed, .sw-map, .edrow.xa) { border-width: 2px; } :root[data-contrast=high] .sw-c[aria-checked=true] { box-shadow: inset 0 0 0 2px var(--gold); }
+@media (forced-colors: active) { .sw-c[aria-checked=true] { outline: 3px solid Highlight; } }
 
 /* =====================================================================================================
    MODE « MOMENTS » : carte des Reglages (#hls), clips en attente (#hlp), etiquettes d'un clip (.hl-tags)

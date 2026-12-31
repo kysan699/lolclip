@@ -14,7 +14,7 @@ export const SIZE_BOUNDS = { evw: [220, 560], lw: [220, 700], pw: [250, 1000], b
 /** Echelle de l'interface (%) : memes bornes que `sanitized` cote Rust. */
 export const SCALE = { min: 80, max: 160, step: 10, def: 100 } as const;
 export const clampScale = (x: unknown): number => { const n = typeof x === "number" ? x : NaN; return Number.isFinite(n) ? Math.min(SCALE.max, Math.max(SCALE.min, Math.round(n / SCALE.step) * SCALE.step)) : SCALE.def; };
-export const NAVS: [string, string][] = [["games", "Parties"], ["clips", "Clips"], ["editor", "Éditeur"], ["presets", "Presets"], ["record", "Enregistrer"], ["settings", "Réglages"]];
+export const NAVS: [string, string][] = [["games", "Parties"], ["clips", "Clips"], ["editor", "Éditeur"], ["presets", "Presets"], ["settings", "Réglages"]];
 export const PANELS: [keyof Prefs["panels"], string][] = [["events", "Moments forts"], ["zoom", "Zoom et filtres de la timeline"], ["hints", "Astuces et raccourcis"], ["events_left", "Moments forts à gauche"]];
 export const defaults = (): Prefs => ({ v: 1, theme: "dark", clean: true, share: { limit_mb: 10, link_mode: "path", template: "" },
   nav: { order: NAVS.map(n => n[0]), hidden: [] }, panels: { events: true, zoom: true, hints: false, events_left: false }, sizes: { evw: 0, lw: 0, pw: 0, bh: 0 },

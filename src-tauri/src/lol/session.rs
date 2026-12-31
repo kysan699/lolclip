@@ -35,7 +35,7 @@ fn current() -> MutexGuard<'static, RecState> { STATE.lock().unwrap_or_else(|e| 
 #[tauri::command]
 pub fn rec_state() -> RecState { current().clone() }
 /// Enregistrement ou finalisation en cours : pas de travail lourd pendant ce temps.
-pub fn busy() -> bool { BUSY.load(Ordering::SeqCst) || crate::capture::active() || crate::highlight::simulating() }
+pub fn busy() -> bool { BUSY.load(Ordering::SeqCst) || crate::highlight::simulating() }
 pub fn request_stop() { STOP.store(true, Ordering::SeqCst); }
 fn stopping() -> bool { STOP.load(Ordering::SeqCst) }
 /// Attend la fin d'un enregistrement (bornee : on ne bloque jamais la fermeture indefiniment).

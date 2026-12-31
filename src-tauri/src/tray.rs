@@ -45,7 +45,6 @@ fn shutdown(app: &AppHandle) {
     set_tooltip(app, "LoL Clip · fermeture…");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        crate::capture::finish(Duration::from_secs(25)).await;
         crate::lol::session::wait_idle(Duration::from_secs(25)).await;
         app.exit(0);
     });

@@ -26,7 +26,7 @@ impl RecorderConfig {
     pub fn from_settings(s: &Settings) -> Self {
         let (fps, bitrate_k) = s.quality.video();
         Self { fps, bitrate_k, monitor: 0, audio: s.audio, colors: s.colors, capture: s.capture,
-            extra: s.extra_audio.iter().map(|x| Track { id: x.exe.clone(), input: Input::App(x.exe.clone()), gain: f32::from(x.gain) / 100.0 }).collect() }
+            extra: s.extra_audio.iter().map(|x| Track { input: Input::App(x.exe.clone()), gain: f32::from(x.gain) / 100.0 }).collect() }
     }
 }
 
@@ -285,56 +285,6 @@ pub async fn finalize(video: &Path) {
     if !(ok && std::fs::rename(&tmp, video).is_ok()) { let _ = std::fs::remove_file(&tmp); }
 }
 
-/* ---------- enregistreur manuel (capture.rs) ---------- */
-/// Image a enregistrer. `id` : identifiant Windows de la fenetre ou de l'ecran.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Picture { Window(u64), Screen { id: u64, idx: u32 } }
-
-fn picture_graph(p: &Picture, gfx: bool, fps: u32) -> String {
-    if cfg!(not(windows)) { return format!("testsrc=s=640x360:r={fps},realtime,format=yuv420p[v]"); }   // developpement : mire
-    exact(&match p {
-        Picture::Window(h) => format!("gfxcapture=hwnd={h}:capture_cursor=1:max_framerate={fps},fps={fps}"),
-        Picture::Screen { id, .. } if gfx => format!("gfxcapture=hmonitor={id}:capture_cursor=1:max_framerate={fps},fps={fps}"),
-        Picture::Screen { idx, .. } => format!("ddagrab=output_idx={idx}:framerate={fps}:draw_mouse=1"),
-    })
-}
-
-/// Un morceau d'enregistrement : ffmpeg ne sait pas se mettre en pause, chaque reprise ecrit donc un nouveau morceau.
-pub struct Part { child: Child, log: PathBuf }
-impl Part {
-    /// `audio` reste ouvert d'un morceau a l'autre. Sans image : fichier son (AAC).
-    pub async fn start(c: &RecorderConfig, pic: Option<&Picture>, audio: Option<&AudioCapture>, out: &Path) -> Result<Self> {
-        let log = out.with_extension("log");
-        let au = match audio { Some(a) => Some(AudioIn { fmt: a.fmt, port: free_port()? }), None => None };
-        let a = match pic {
-            Some(p) => { let mut a = args(picture_graph(p, has_gfx().await, c.fps), encoder(c).await, c, out, au.as_ref()); a.insert(a.len() - 1, "-shortest".into()); a }   // fenetre fermee : le son ne continue pas seul
-            None => {
-                let x = au.as_ref().ok_or_else(|| anyhow::anyhow!("rien à enregistrer"))?;
-                let mut a = strs(&["-hide_banner", "-loglevel", "error", "-y", "-analyzeduration", "0", "-probesize", "32", "-f", "f32le", "-ar"]);
-                a.extend([x.fmt.rate.to_string(), "-ac".into(), x.fmt.channels.to_string(), "-i".into(), format!("tcp://127.0.0.1:{}?listen=1", x.port)]);
-                a.extend(strs(&["-c:a", "aac", "-b:a", "192k", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-f", "mp4"]));
-                a.push(out.to_string_lossy().into_owned());
-                a
-            }
-        };
-        let mut child = ffmpeg_cmd().args(a).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::from(std::fs::File::create(&log)?)).kill_on_drop(true).spawn()?;
-        if let (Some(a), Some(x)) = (audio, &au) { if let Some(s) = connect(x.port, &mut child).await { a.attach(s); } }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let mut me = Self { child, log };
-        if !me.alive() { let why = me.why(); let _ = std::fs::remove_file(&me.log); bail!("{why}"); }
-        Ok(me)
-    }
-    pub fn alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
-    /// Fin normale (fenetre fermee) ou panne : dernieres lignes de ffmpeg, vide si tout va bien.
-    pub fn why(&self) -> String { crate::applog::tail(&self.log, 400).trim().to_string() }
-    pub async fn stop(mut self) {
-        if let Some(mut i) = self.child.stdin.take() { let _ = i.write_all(b"q").await; let _ = i.flush().await; }
-        if timeout(Duration::from_secs(10), self.child.wait()).await.is_err() { let _ = self.child.kill().await; }
-        let _ = std::fs::remove_file(&self.log);
-    }
-}
-pub async fn window_capture() -> bool { has_gfx().await }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,10 +294,10 @@ mod tests {
         if cfg!(windows) || ffmpeg_cmd().arg("-version").stdout(Stdio::null()).status().await.is_err() { return; }
         let out = std::env::temp_dir().join(format!("lolclip_av_{}.mp4", std::process::id()));
         let c = RecorderConfig::from_settings(&Settings::default());
-        let a = AudioCapture::mixed(vec![Track { id: "x".into(), input: Input::Mic, gain: 1.0 }]).unwrap();
+        let a = AudioCapture::mixed(vec![Track { input: Input::Pid(1), gain: 1.0 }]).unwrap();
         let port = free_port().unwrap();
         let t0 = Instant::now();
-        let mut ch = ffmpeg_cmd().args(["-progress", "pipe:1", "-stats_period", "0.1"]).args(args(picture_graph(&Picture::Window(1), true, 60), Encoder::Software, &c, &out, Some(&AudioIn { fmt: a.fmt, port })))
+        let mut ch = ffmpeg_cmd().args(["-progress", "pipe:1", "-stats_period", "0.1"]).args(args("testsrc=s=640x360:r=60,realtime,format=yuv420p[v]".into(), Encoder::Software, &c, &out, Some(&AudioIn { fmt: a.fmt, port })))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn().unwrap();
         let f = first_frame(ch.stdout.take().unwrap(), t0);
         a.attach(connect(port, &mut ch).await.unwrap());
@@ -361,11 +311,5 @@ mod tests {
         assert!(lat - attached < 0.3, "l'image attend le son : {lat} {attached}");
         assert!((stop - lat - len).abs() < 0.35, "delai mal mesure : {stop} {lat} {len}");
         let _ = std::fs::remove_file(out);
-    }
-    #[test]
-    fn graphe_selon_la_source() {
-        if cfg!(not(windows)) { return; }
-        assert!(picture_graph(&Picture::Window(42), true, 60).starts_with("gfxcapture=hwnd=42:"));
-        assert!(picture_graph(&Picture::Screen { id: 7, idx: 1 }, true, 30).contains("hmonitor=7") && picture_graph(&Picture::Screen { id: 7, idx: 1 }, false, 30).contains("output_idx=1"));
     }
 }

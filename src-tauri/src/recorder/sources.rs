@@ -1,12 +1,9 @@
-//! Ce qu'on peut enregistrer : applications qui jouent du son, fenetres visibles, ecrans. Lecture seule, rien n'est modifie sur le PC.
+//! Applications dont le son peut etre ajoute a celui du jeu : celles qui jouent du son ou ont une fenetre. Lecture seule, rien n'est modifie sur le PC.
 use serde::Serialize;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-#[derive(Serialize, Clone, Debug, PartialEq)] pub struct Screen { pub id: u64, pub idx: u32, pub name: String }
-#[derive(Serialize, Clone, Debug, PartialEq)] pub struct Window { pub id: u64, pub title: String, pub exe: String }
 /// `sound` : l'application joue du son en ce moment.
 #[derive(Serialize, Clone, Debug, PartialEq)] pub struct App { pub exe: String, pub name: String, pub sound: bool }
-#[derive(Serialize, Clone, Debug, Default)] pub struct Sources { pub screens: Vec<Screen>, pub windows: Vec<Window>, pub apps: Vec<App>, /** Capture d'une fenetre possible (ffmpeg recent). */ pub window_capture: bool }
 
 /// Executables sans interet (services de Windows, nous-memes).
 const HIDDEN: [&str; 9] = ["svchost.exe", "audiodg.exe", "lolclip.exe", "msedgewebview2.exe", "textinputhost.exe", "applicationframehost.exe", "systemsettings.exe", "shellexperiencehost.exe", "searchhost.exe"];
@@ -36,57 +33,44 @@ fn merge(list: Vec<(String, bool)>) -> Vec<App> {
     out
 }
 
-pub fn list(window_capture: bool) -> Sources {
+fn list() -> Vec<App> {
     let mut s = System::new();
     s.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     let exe = |pid: u32| s.process(sysinfo::Pid::from_u32(pid)).map(|p| p.name().to_string_lossy().into_owned());
-    let windows: Vec<Window> = sys::windows().into_iter().filter_map(|(id, title, pid)| Some(Window { id, title, exe: exe(pid)? }))
-        .filter(|w| !HIDDEN.iter().any(|h| w.exe.eq_ignore_ascii_case(h))).collect();
     let mut apps: Vec<(String, bool)> = sys::sessions().into_iter().filter_map(|(pid, on)| Some((exe(pid)?, on))).collect();
-    apps.extend(windows.iter().map(|w| (w.exe.clone(), false)));
-    let screens = sys::screens().into_iter().enumerate().map(|(i, (id, w, h, main))| Screen { id, idx: i as u32, name: format!("Écran {}{} · {w}×{h}", i + 1, if main { " (principal)" } else { "" }) }).collect();
-    Sources { screens, windows, apps: merge(apps), window_capture }
+    apps.extend(sys::windows().into_iter().filter_map(|pid| Some((exe(pid)?, false))));
+    merge(apps)
 }
+/// Applications proposees dans Reglages > « Ajouter une application au son du jeu ».
+#[tauri::command]
+pub async fn sound_apps() -> Result<Vec<App>, String> { crate::fsutil::blocking(|| Ok(list())).await }
 
 #[cfg(windows)]
 mod sys {
     use windows::{core::Interface, Win32::{
-        Foundation::{BOOL, HWND, LPARAM, RECT, TRUE},
-        Graphics::{Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED}, Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO}},
+        Foundation::{BOOL, HWND, LPARAM, TRUE},
+        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
         Media::Audio::{eRender, AudioSessionStateActive, Endpoints::IAudioMeterInformation, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE},
         System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
         UI::WindowsAndMessaging::{EnumWindows, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW},
     }};
 
-    /// Fenetres visibles avec un titre : (identifiant, titre, processus).
-    pub fn windows() -> Vec<(u64, String, u32)> {
+    /// Processus des fenetres visibles avec un titre.
+    pub fn windows() -> Vec<u32> {
         unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
-            let out = &mut *(l.0 as *mut Vec<(u64, String, u32)>);
+            let out = &mut *(l.0 as *mut Vec<u32>);
             let (mut t, mut cloaked, mut pid) = ([0u16; 256], 0u32, 0u32);
             let n = GetWindowTextW(h, &mut t).max(0) as usize;
             let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
             let tool = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
             if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && n > 0 && cloaked == 0 && !tool {
                 GetWindowThreadProcessId(h, Some(&mut pid));
-                out.push((h.0 as usize as u64, String::from_utf16_lossy(&t[..n]), pid));
+                out.push(pid);
             }
             TRUE
         }
         let mut v = Vec::new();
         unsafe { let _ = EnumWindows(Some(each), LPARAM(&mut v as *mut _ as isize)); }
-        v
-    }
-    /// Ecrans : (identifiant, largeur, hauteur, principal), le principal d'abord.
-    pub fn screens() -> Vec<(u64, i32, i32, bool)> {
-        unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
-            let out = &mut *(l.0 as *mut Vec<(u64, i32, i32, bool)>);
-            let mut i = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(m, &mut i).as_bool() { let r = i.rcMonitor; out.push((m.0 as usize as u64, r.right - r.left, r.bottom - r.top, i.dwFlags & 1 != 0)); }
-            TRUE
-        }
-        let mut v: Vec<(u64, i32, i32, bool)> = Vec::new();
-        unsafe { let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut v as *mut _ as isize)); }
-        v.sort_by_key(|x| !x.3);
         v
     }
     /// Applications connues du melangeur de Windows : (processus, joue du son).
@@ -114,8 +98,7 @@ mod sys {
 }
 #[cfg(not(windows))]
 mod sys {
-    pub fn windows() -> Vec<(u64, String, u32)> { vec![(1, "Fenêtre de test".into(), std::process::id())] }
-    pub fn screens() -> Vec<(u64, i32, i32, bool)> { vec![(1, 1920, 1080, true)] }
+    pub fn windows() -> Vec<u32> { vec![std::process::id()] }
     pub fn sessions() -> Vec<(u32, bool)> { vec![(std::process::id(), true)] }
 }
 

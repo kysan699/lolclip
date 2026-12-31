@@ -66,7 +66,7 @@ type Ctx = AudioContext & { setSinkId?: (id: string) => Promise<void>; sinkId?: 
 interface Graph { ctx: Ctx; all: GainNode; ui: GainNode; key: GainNode }
 interface Voice { src: AudioBufferSourceNode; g: GainNode }
 const MAX_VOICES = 24, IDLE_MS = 20000, LATE_MS = 150, /** Le compresseur demarre en fondu : seul le tout premier son attend ces 60 ms, sinon il serait etouffe. */ WARM_S = 0.06;
-let p: SoundPrefs = readSound(null), held = false, wired = false, stored = true;
+let p: SoundPrefs = readSound(null), wired = false, stored = true;
 let G: Graph | null = null, retryAt = 0, asleep = false, idle = 0, voices: Voice[] = [], preview: Voice[] = [], previewId = 0;
 const quiet = <T>(f: () => T): T | undefined => { try { return f(); } catch { return undefined; } };
 const store = () => quiet(() => localStorage.getItem(SOUND_KEY)) ?? null;
@@ -86,9 +86,6 @@ export function initSound() {
   window.addEventListener("pointerdown", onPointer, o);
   quiet(() => navigator.mediaDevices?.addEventListener("devicechange", () => { if (p.sink) applySink(true); }));
 }
-/** Coupe les sons sans toucher aux reglages (enregistrement du son du PC en cours). */
-export function holdSounds(on: boolean) { held = on; if (on) stopAll(); }
-export const soundsHeld = () => held;
 
 /* ---------- moteur ---------- */
 function build(): Graph {
@@ -104,7 +101,7 @@ const OUT_TRIM = 0.72;
 function softCurve() { const n = 2049, c = new Float32Array(n); for (let i = 0; i < n; i++) { const x = i / (n - 1) * 2 - 1, a = Math.abs(x); c[i] = Math.sign(x) * (a < 0.7 ? a : 0.7 + 0.27 * Math.tanh((a - 0.7) / 0.27)); } return c; }
 /** Moteur pret a jouer, cree au premier son (donc apres un geste). Null : sons coupes ou audio indisponible. */
 function engine(): Graph | null {
-  if (held || p.mute) return null;
+  if (p.mute) return null;
   try {
     if (G?.ctx.state === "closed") { G = null; voices = []; }
     if (!G) { if (performance.now() < retryAt) return null; retryAt = performance.now() + 5000; G = build(); asleep = false; sinkTried = ""; applySink(); }
@@ -159,7 +156,6 @@ function preload() { const c = p.key.on && !p.mute && p.custom.find(x => x.id ==
 
 /* ---------- declencheurs ---------- */
 function strike(code: string, phase: Phase) {
-  if (held) return;
   try {
     const c = chooseSound(p, code, phase, Math.random()); if (!c) return; const rate = rateFor(p, Math.random());
     if ("sw" in c) { const b = switchBuffer(c.sw, code, phase); if (b) fire(b, "key", rate); return; }
@@ -172,23 +168,23 @@ const CLICKABLE = "button,a[href],[role=button],[role=switch],[role=tab],[role=r
 const SILENT = "#tl,#mt,#cvw,canvas,video,input:not([type=checkbox],[type=radio],[type=button]),textarea,[contenteditable=true],[role=slider],[role=separator],[data-quiet]";
 function onPointer(e: PointerEvent) {
   if (!G && p.key.on) engine();   // moteur pret avant la premiere frappe
-  if (e.button !== 0 || held || p.mute || !p.ui.on || !(e.target instanceof Element)) return;
+  if (e.button !== 0 || p.mute || !p.ui.on || !(e.target instanceof Element)) return;
   const el = e.target.closest<HTMLElement>(CLICKABLE); if (!el || e.target.closest(SILENT) || e.target.closest(":disabled,[aria-disabled=true]")) return;
   if (el.matches("label")) { const c = (el as HTMLLabelElement).control; if (!c || c.matches(":disabled") || !c.matches("input[type=checkbox],input[type=radio]")) return; }
   if (el.matches(".nav[data-p]")) playTab(); else playClick();
 }
 let uiAt = -Infinity;
 /** Son d'interface, sauf s'il suit de trop pres le precedent. */
-function ui(b: () => AudioBuffer, rate = 1, delay = 0) { const t = performance.now(); if (!p.ui.on || p.mute || held || t - uiAt < UI_GAP_MS) return; uiAt = t; quiet(() => fire(b(), "ui", rate, delay)); }
+function ui(b: () => AudioBuffer, rate = 1, delay = 0) { const t = performance.now(); if (!p.ui.on || p.mute || t - uiAt < UI_GAP_MS) return; uiAt = t; quiet(() => fire(b(), "ui", rate, delay)); }
 /** Une des 3 variantes, a peine plus grave ou plus aigue (±3 %) et decalee de 0 a 4 ms : deux clics ne sonnent jamais tout a fait pareil. */
 export function playClick() { const i = Math.floor(Math.random() * 3); ui(() => cached("click" + i, () => renderClick(i)), 0.97 + Math.random() * 0.06, Math.random() * 0.004); }
 export function playTab() { ui(() => cached("tab", renderTab), 0.98 + Math.random() * 0.04); }
 
 /* ---------- preecoutes (reglages) ---------- */
-/** « mute » / « held » : rien n'a ete joue, et pourquoi. */
-export type Heard = "ok" | "mute" | "held" | "error";
+/** « mute » : rien n'a ete joue, et pourquoi. */
+export type Heard = "ok" | "mute" | "error";
 function begin(): number { const old = preview; preview = []; old.forEach(cut); return ++previewId; }
-const blocked = (): Heard | null => (p.mute ? "mute" : held ? "held" : null);
+const blocked = (): Heard | null => (p.mute ? "mute" : null);
 /** Petite frappe de 4 touches, meme si les sons de clavier sont desactives. */
 export async function previewSwitch(id: string): Promise<Heard> {
   const no = blocked(); if (no) return no; if (!engine()) return "error";

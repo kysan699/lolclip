@@ -22,7 +22,7 @@ Lui seul modifie les contrats partagés entre lecteur, éditeur et presets :
 - Presets et montage auto : `src/presetstore.ts` (source unique), `src/autoassemble.ts` (clip + preset → plan, cache, choix du preset, pilote, contrôles, rapport), `src/renderqueue.ts` (file d'export, 1 ou 2 rendus), `src/batch.ts` (export groupé), `src/presetcode.ts` (code de preset `LCP1!…`)
 - Génération par texte ou voix : `src/promptpreset.ts` (phrase → brouillon, règles et mots-clés, sans IA ni clé ; `validateDraft` avant tout enregistrement), `src/voice.ts` (dictée) ; champs d'ancrage de `FxRule` (`offsetMs`, `cooldownMs`, `priority`, `fallbackPolicy`)
 - Replays en MP4 : `src-tauri/src/normalize.rs` (contrôle, conversion, archivage, registre), `src-tauri/src/import.rs`, `src/mp4.ts` (état affiché, `videoUrl`)
-- Enregistreur manuel : `src-tauri/src/capture.rs`, `src-tauri/src/recorder/` (`audio.rs` mélangeur, `sources.rs` applications/fenêtres/écrans), `src/capture.ts` (types, état)
+- Enregistrement : `src-tauri/src/recorder/` (`audio.rs` son du jeu et applications ajoutées, `sources.rs` liste des applications)
 - Mode « Moments seulement » : `src-tauri/src/highlight.rs` (déclencheurs, fenêtres, `pending` → gardé / effacé), `src/highlights.ts` (types, textes)
 - Sons : `src/switches.ts` (catalogue : une ligne par switch), `src/soundprefs.ts` (préférences, bornes, choix du son), `src-tauri/src/sounds.rs` (fichiers importés)
 - Données et commandes : `src-tauri/src/models.rs`, `src-tauri/src/media.rs`, `src-tauri/src/main.rs`

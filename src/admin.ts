@@ -7,6 +7,10 @@ import { confirmDialog } from "./dialog";
 import { bytes } from "./listing";
 
 export type Quality = "high" | "standard" | "light";
+/** Application qui peut etre ajoutee au son du jeu (sources.rs). */
+export interface AppSrc { exe: string; name: string; /** Joue du son en ce moment. */ sound: boolean }
+/** Nom d'executable saisi a la main : jamais un chemin. Meme regle que `valid_exe` (sources.rs). */
+export const validExe = (s: string) => !!s.trim() && s.length <= 100 && !/[<>:"/\\|?*\u0000-\u001f]/.test(s);
 export interface Settings { audio: "game" | "global"; colors: "exact" | "fast"; capture: "window" | "screen"; quality: Quality; auto: boolean; cap_gb: number; attack_key: string; /** Applications melangees au son du jeu. */ extra_audio?: { exe: string; gain: number }[]; /** Mode « Moments seulement ». */ highlight?: import("./highlights").HlSettings }
 /** (valeur, nom, detail, octets pour une partie de 30 min) : memes debits que le moteur (models.rs). */
 export const QUALITY: [Quality, string, string, number][] = [

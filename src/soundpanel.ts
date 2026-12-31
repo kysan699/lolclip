@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { confirmDialog } from "./dialog";
-import { canPickOutput, listOutputs, outputOk, previewFile, previewSwitch, setSound, soundPrefs, soundsHeld, soundStored, type Heard, type Output } from "./sound";
+import { canPickOutput, listOutputs, outputOk, previewFile, previewSwitch, setSound, soundPrefs, soundStored, type Heard, type Output } from "./sound";
 import { addSwitch, assign, GROUPS, removeFile, removeSwitch, validTarget, type CustomSwitch, type Phase, type SoundFile, type SoundPrefs } from "./soundprefs";
 import { findSwitch, KIND_LABEL, SWITCHES } from "./switches";
 export interface SoundHost { toast(m: string, l?: "ok" | "err" | "warn" | "info"): void }
@@ -93,12 +93,12 @@ function draw(...to: string[]) {
 }
 let warned = false;
 function save(next: SoundPrefs) { setSound(next); if (soundStored()) warned = false; else if (!warned) { warned = true; host.toast("Réglage actif, mais non enregistré : l'espace de stockage de l'application est plein.", "warn"); } }
-const heard = (h: Heard) => { if (h !== "ok") host.toast(h === "mute" ? "Tous les sons sont coupés : réactive-les pour écouter." : h === "held" ? "Sons en pause pendant l'enregistrement du son du PC." : "Ce son n'a pas pu être lu.", h === "error" ? "err" : "info"); };
+const heard = (h: Heard) => { if (h !== "ok") host.toast(h === "mute" ? "Tous les sons sont coupés : réactive-les pour écouter." : "Ce son n'a pas pu être lu.", h === "error" ? "err" : "info"); };
 
 /* ---------- actions ---------- */
 function choose(id: string) {
   stopBind(); pick = null; errs = []; const p = soundPrefs(); save({ ...p, key: { ...p.key, sw: id } }); draw(`[data-sw="${id}"]`);
-  if (!soundPrefs().mute && !soundsHeld()) void previewSwitch(id).then(heard);   // coupe : la ligne sous la grille le dit deja
+  if (!soundPrefs().mute) void previewSwitch(id).then(heard);   // coupe : la ligne sous la grille le dit deja
 }
 const patch = (id: string, c: Partial<CustomSwitch>) => { const p = soundPrefs(); save({ ...p, custom: p.custom.map(x => (x.id === id ? { ...x, ...c } : x)) }); };
 /** Choisit des fichiers, les convertit un par un, puis les associe a la touche demandee (s'il y en a une). */
@@ -143,7 +143,7 @@ async function askOutputs() {
 function paintOutputs() { const s = root?.querySelector<HTMLSelectElement>("#sndout"), t = root?.querySelector("#sndoutt"); if (s) s.innerHTML = outOptions(soundPrefs()); if (t) t.textContent = outText(); }
 async function chooseOutput(id: string) {
   const p = soundPrefs(); save({ ...p, sink: id, sinkName: id ? outs.find(o => o.id === id)?.name ?? p.sinkName : "" });
-  if (!p.mute && !soundsHeld()) void previewSwitch(p.key.sw); outBad = !(await outputOk()); paintOutputs(); if (outBad) host.toast("Cette sortie est introuvable : le son passe par celle de Windows.", "warn");
+  if (!p.mute) void previewSwitch(p.key.sw); outBad = !(await outputOk()); paintOutputs(); if (outBad) host.toast("Cette sortie est introuvable : le son passe par celle de Windows.", "warn");
 }
 async function removeMine() {
   const c = mine(soundPrefs()); if (!c) return;
@@ -189,8 +189,8 @@ export function bindSound(r: HTMLElement, h: SoundHost) {
   };
   r.onchange = e => {
     const i = e.target as HTMLInputElement | HTMLSelectElement, c = mine(soundPrefs());
-    if (i.id === "sndout") void chooseOutput(i.value); else if (i.id === "swbase" && c) { patch(c.id, { base: i.value }); draw(); if (!soundPrefs().mute && !soundsHeld()) void previewSwitch(c.id); }
-    else if (["kvol", "kvary", "kpitch"].includes(i.id) && !soundPrefs().mute && !soundsHeld()) void previewSwitch(soundPrefs().key.sw);
+    if (i.id === "sndout") void chooseOutput(i.value); else if (i.id === "swbase" && c) { patch(c.id, { base: i.value }); draw(); if (!soundPrefs().mute) void previewSwitch(c.id); }
+    else if (["kvol", "kvary", "kpitch"].includes(i.id) && !soundPrefs().mute) void previewSwitch(soundPrefs().key.sw);
   };
   r.onkeydown = e => {
     const g = (e.target as Element).closest<HTMLElement>(".sw-c"); if (g && !e.ctrlKey && !e.altKey && !e.metaKey) {

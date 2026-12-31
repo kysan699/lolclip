@@ -426,13 +426,8 @@ Dossier des replays : Videos\LoLClip (parties) et Videos\LoLClip\Clips (clips).
 - Replay qui ne se lit pas : bouton « Reparer la video ». La raison exacte est notee dans lolclip.log (Reglages > Diagnostic).
 
 ======================================================================
- V12 : ENREGISTREUR, SONS ET ANIMATIONS
+ V12 : SONS ET ANIMATIONS
 ======================================================================
-ENREGISTRER (onglet « Enregistrer »)
-- Image : son seul, un ecran ou une fenetre. Son : une ou plusieurs applications (ex. Mecha Key), tout le PC, le micro.
-- Parle ou tape : les barres de niveau montrent ce qui sera enregistre. Pause, reprise et arret quand tu veux.
-- « Ajouter a mes parties » : la video arrive dans « Parties », prete pour le lecteur et Montage. Sinon elle est dans LoLClip\Enregistrements.
-- Une application absente de la liste ? Fais-lui jouer un son, puis « Rafraichir », ou tape son nom (ex. MechaKeys.exe).
 MECHA KEY DANS TES PARTIES
 - Reglages > Enregistrement > « Ajouter une application au son du jeu ». Tes clips garderont le bruit du clavier, sans Discord.
 SONS DE L'APPLICATION (Reglages > Sons)

@@ -351,21 +351,6 @@ async fn process(app: &AppHandle, dir: &Path, src: &Path, force: bool) -> Result
     r
 }
 
-/// Range une video produite par l'application (enregistreur manuel) dans « Parties » et renvoie son MP4. En cas d'echec elle revient a sa place.
-pub async fn adopt(app: &AppHandle, dir: &Path, video: &Path) -> Result<PathBuf, String> {
-    let stem = video.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let at = unique_path(dir, &stem, "mp4");
-    // sous le verrou des conversions : la surveillance du dossier ne peut pas s'en saisir entre-temps
-    let _one = WORK.lock().await;
-    if session::busy() { return Err("Une partie ou un enregistrement est en cours : réessaie après".into()); }
-    std::fs::rename(video, &at).map_err(|e| io_msg(&e))?;
-    CANCEL.store(false, Ordering::SeqCst);
-    match normalize(dir, &at, false, &|_| {}, &|| CANCEL.load(Ordering::SeqCst)).await {
-        Ok(d) => { let _ = app.emit("game-saved", d.path.file_stem().map(|s| s.to_string_lossy().into_owned())); Ok(d.path) }
-        Err(e) => { let _ = std::fs::rename(&at, video); Err(e.text()) }
-    }
-}
-
 /// Surveille le dossier des replays : au demarrage, puis toutes les 10 secondes (simple liste de fichiers).
 pub async fn watch(app: AppHandle, dir: PathBuf) {
     resume(&dir);

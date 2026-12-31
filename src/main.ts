@@ -3,9 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openEditor, closeEditor, isEditorOpen, endDraft, editorImport, prepareExport, autoDeps, pickMusicFile, EdGame } from "./editor";
 import { targetOf, type Target } from "./montage";
-import { CAP_KEY, CAP_LABEL, clock, elapsedMs, IDLE, loadCap, validExe, type AppSrc, type CapState, type Sources } from "./capture";
-import { leaveRecordPage, renderRecordPage, type RecordHost } from "./recordpage";
-import { holdSounds, initSound, setSound, soundPrefs } from "./sound";
+import { initSound, setSound, soundPrefs } from "./sound";
 import { bindSound, soundHtml } from "./soundpanel";
 import { HL_IDLE, hlDefaults, stateText, type Highlight, type HlHost, type HlState, type Settled } from "./highlights";
 import { bindPanel, drawPending, updatePanel } from "./highlightpanel";
@@ -32,7 +30,7 @@ import { Shuttle } from "./shuttle";
 import { ROLL_MODES, MAX_ROLL, rollFor, spanOf, mergeSpans, bestEvent, clipName, type RollMode, type Roll } from "./clipplan";
 import { type View, zoomView, panView, centerView, outsideCore, fitView, scrubTime, snapTo, snapThreshold, rulerTicks, rulerLabel, groupMarks, timeAt, fracOf, viewLen } from "./scrub";
 import { pickGames, pickClips, matches, bytes, GAME_FILTERS, GAME_SORTS, CLIP_KINDS, CLIP_SORTS, type GameFilter, type GameSort, type ClipKind, type ClipSort } from "./listing";
-import { QUALITY, storageHtml, autostartHtml, diagHtml, bindAdmin, refreshAdmin, autoBackup, loadDiag, diagNow, unseenError, type Settings, type AdminCtx } from "./admin";
+import { QUALITY, storageHtml, autostartHtml, diagHtml, bindAdmin, refreshAdmin, autoBackup, loadDiag, diagNow, unseenError, validExe, type AppSrc, type Settings, type AdminCtx } from "./admin";
 import "@fontsource-variable/cinzel/wght.css";
 import "./style.css";
 
@@ -43,7 +41,7 @@ interface Game { title?: string | null; id: string; video: string; started_at: n
   players?: { name: string; champion: string; team: string }[]; my_team?: string | null;
   favorite?: boolean; recovered?: boolean; imported?: boolean; fps?: number | null; size?: number }
 interface ClipInfo { path: string; name: string; created: number; size: number; short: boolean; highlight?: Highlight | null }
-type Page = "games" | "clips" | "editor" | "presets" | "record" | "settings";
+type Page = "games" | "clips" | "editor" | "presets" | "settings";
 interface QItem { a: number; b: number; name?: string }
 interface BatchEv { done: number; total: number; path?: string | null; error?: string | null; cancelled?: boolean; name?: string | null }
 
@@ -55,7 +53,6 @@ const ICON = {
   editor: '<svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M10 9l4 3-4 3z"/></svg>',
   presets: '<svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>',
   settings: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>',
-  record: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg>',
   sound: '<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>',
   mute: '<svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4zM16 9l6 6M22 9l-6 6"/></svg>',
 };
@@ -104,12 +101,10 @@ $("#app").innerHTML = `
       <button class="nav" data-p="clips">${ICON.clips}Clips</button>
       <button class="nav" data-p="editor">${ICON.editor}Éditeur</button>
       <button class="nav" data-p="presets">${ICON.presets}Presets</button>
-      <button class="nav" data-p="record">${ICON.record}Enregistrer</button>
       <button class="nav" data-p="settings">${ICON.settings}Réglages</button>
       <span class="grow"></span>
       ${ACTIVITY_BTN}
       <button class="nav mutebtn" id="mutebtn" aria-pressed="false"></button>
-      <button class="caprun" id="caprun" hidden></button>
       <div class="rec" id="rec"><span class="dot"></span><span id="rect"></span></div>
       ${indicator()}
     </nav>
@@ -144,7 +139,7 @@ function setRec(st: { recording: boolean; since: number }) {
 let visit = 0;   // change a chaque changement de page : un montage pret ne s'ouvre pas par-dessus autre chose
 let started = false;
 function go(p: Page) {
-  visit++; if (page === "presets") leavePresetsPage(); if (page === "record") leaveRecordPage();
+  visit++; if (page === "presets") leavePresetsPage();
   const was = started ? page : null; started = true;
   closeEditor();
   if (cur && v) detachPlayer();
@@ -153,7 +148,7 @@ function go(p: Page) {
   page = p; cur = null;
   document.querySelectorAll<HTMLElement>(".nav").forEach(b => b.classList.toggle("on", b.dataset.p === p));
   paintRec();
-  if (p === "games") renderGames(); else if (p === "clips") renderClips(); else if (p === "editor") renderEditorHome(); else if (p === "presets") renderPresetsPage($("#page"), presetsHost); else if (p === "record") renderRecordPage($("#page"), recordHost); else renderSettings();
+  if (p === "games") renderGames(); else if (p === "clips") renderClips(); else if (p === "editor") renderEditorHome(); else if (p === "presets") renderPresetsPage($("#page"), presetsHost); else renderSettings();
   if (was !== p) pageChanged(was, p);
 }
 
@@ -1084,15 +1079,6 @@ const presetsHost: PresetsHost = {
     return n;
   },
 };
-/** Ce que la page « Enregistrer » demande a l'application. */
-const recordHost: RecordHost = {
-  toast: (t, l) => toast(t, undefined, l), reveal: path => void invoke("reveal", { path }).catch(e => toast(String(e), undefined, "err")),
-  play: (path, name) => playClip({ path, name, created: 0, size: 0, short: true }),
-  openGame: id => void withGame(id, g => openGame(g)),
-  editGame: id => void withGame(id, async g => openEditor(await fullGame(g), { toast, back: () => go("record"), changed: () => { refresh(); } }, 0)),
-};
-async function withGame(id: string, f: (g: Game) => unknown) { await refresh(); const g = games.find(x => x.id === id); if (g) await f(g); else toast("Cette partie n'existe plus", undefined, "warn"); }
-/* Enregistrement manuel : visible partout dans le menu, et sons de l'application coupes si le son du PC est capture. */
 /* Mode « Moments seulement » : etat en direct, clips en attente de decision, montages a preparer. */
 let hl: HlState = HL_IDLE;
 async function paintHighlights() { const box = document.getElementById("hlp"); if (box) await drawPending(box, hl, hlHost); }
@@ -1103,12 +1089,6 @@ const hlHost: HlHost = {
   montage: (path, name) => void launchAuto(name, () => clipData({ path, name: name + ".mp4" }), chosenPreset().id, false, true),
 };
 function onHl(s: HlState) { hl = s; paintRec(); updatePanel(s); if (s.phase === "idle") void paintHighlights(); }
-let cap: CapState = IDLE, capT = 0;
-function onCap(s: CapState) {
-  cap = s; const b = $("#caprun"), on = s.status !== "idle"; b.hidden = !on; b.dataset.s = s.status; clearInterval(capT);
-  const paint = () => { b.textContent = `${CAP_LABEL[s.status]}${s.status === "recording" || s.status === "paused" ? ` · ${clock(elapsedMs(cap, Date.now()))}` : ""}`; }; paint(); if (s.status === "recording") capT = window.setInterval(paint, 500);
-  holdSounds(on && loadCap(lsGet(CAP_KEY)).audio.some(a => a.kind === "system"));
-}
 function paintMute() { const b = $("#mutebtn"), off = soundPrefs().mute; b.setAttribute("aria-pressed", String(off)); b.innerHTML = `${off ? ICON.mute : ICON.sound}${off ? "Sons coupés" : "Sons"}`; b.title = off ? "Réactiver les sons de l'application" : "Couper tous les sons de l'application"; }
 let importing = false, preparing = false;   // preparing : l'export groupe utilise l'editeur
 /** Videos deposees ou choisies : deja dans la bibliotheque, elles sont montees directement ; sinon elles y sont copiees d'abord. */
@@ -1341,7 +1321,7 @@ async function drawExtraAudio(apps?: AppSrc[]) {
   };
   const name = box.querySelector<HTMLInputElement>("#xname")!; name.onkeydown = e => { if (e.key === "Enter" && name.value.trim()) add(name.value); };
   sel.onchange = () => { name.hidden = sel.value !== "?"; if (sel.value === "?") name.focus(); else if (sel.value) add(sel.value); };
-  const load = async () => { const s = await invoke<Sources | null>("cap_sources").catch(() => null); void drawExtraAudio(s?.apps ?? []); };
+  const load = async () => void drawExtraAudio(await invoke<AppSrc[] | null>("sound_apps").catch(() => null) ?? []);
   box.querySelector<HTMLElement>("#xref")!.onclick = () => void load(); if (!apps) void load();
 }
 function renderSettings() {
@@ -1582,7 +1562,7 @@ async function recover() {
 /* ---- Demarrage ---- */
 async function refresh() {
   [games, clips] = await Promise.all([invoke<Game[]>("list_games"), invoke<ClipInfo[]>("list_clips")]);
-  if (!cur && !isEditorOpen() && page !== "presets" && page !== "record" && page !== "settings") go(page);   // l'onglet Presets lit la bibliotheque lui-meme : ne pas interrompre une saisie
+  if (!cur && !isEditorOpen() && page !== "presets" && page !== "settings") go(page);   // l'onglet Presets lit la bibliotheque lui-meme : ne pas interrompre une saisie
 }
 /** Avancement d'un lot de clips (tache de fond). */
 function onBatch(e: { payload: BatchEv }) {
@@ -1605,12 +1585,9 @@ wirePalette();
 // les ecouteurs d'abord : la reprise d'une video interrompue peut finir tres tot apres le demarrage
 initSound(); paintMute(); addEventListener("sound-prefs", paintMute);
 $("#mutebtn").onclick = () => { setSound({ ...soundPrefs(), mute: !soundPrefs().mute }); paintMute(); if (page === "settings" && !cur) renderSettings(); };
-$("#caprun").onclick = () => go("record");
-void invoke<CapState | null>("cap_state").then(s => { if (s) onCap(s); }).catch(() => { /* hors de l'application */ });
 void invoke<HlState | null>("hl_state").then(s => { if (s) onHl(s); }).catch(() => { /* hors de l'application */ });
 const subs = Promise.all([
   listen<HlState>("hl-state", e => onHl(e.payload)), listen<Settled>("hl-done", e => { void refresh(); void onSettled(e.payload, hlHost); }),
-  listen<CapState>("cap-state", e => onCap(e.payload)),
   listen<Mp4Item[]>("mp4-state", e => onMp4(e.payload)),
   listen<number>("import-progress", e => jobUpdate("import", { pct: e.payload, text: `Conversion en MP4 : ${Math.round(e.payload * 100)} %` })),
   listen("game-saved", refresh),
